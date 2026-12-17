@@ -44,15 +44,24 @@ def require(condition, message):
 
 
 def verify_live_login(metadata, base, user, password, subject, root):
+    # Browsers treat HTTP loopback as a trustworthy origin. Python's default
+    # CookieJar does not send Secure cookies there. This exception is strictly
+    # limited to the disposable test harness, never application authentication.
+    parsed = urllib.parse.urlsplit(base)
+    require(parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' and parsed.port,
+            'Test harness requires local loopback')
+    cookies = http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(
+        secure_protocols=('https', 'wss', 'http')))
     browser = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), NoRedirect(),
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        urllib.request.HTTPCookieProcessor(cookies))
 
     def request(url, fields=None):
         require(url.startswith(base + '/'), 'Unexpected identity origin')
         data = None if fields is None else urllib.parse.urlencode(fields).encode('ascii')
         try:
-            response = browser.open(urllib.request.Request(url, data=data), timeout=15)
+            response = browser.open(urllib.request.Request(url, data=data,
+                headers={'Origin': base} if data is not None else {}), timeout=15)
         except urllib.error.HTTPError as error:
             response = error
         with response:
@@ -71,8 +80,19 @@ def verify_live_login(metadata, base, user, password, subject, root):
     form.feed(body.decode('utf-8'))
     require(form.action is not None, 'Login form unavailable')
     action = urllib.parse.urljoin(base, form.action)
-    status, _, headers = request(action, dict(form.hidden, username=user, password=password, credentialId=''))
-    require(status in (302, 303), 'Fixture user authentication failed')
+    status, login_body, headers = request(action, dict(form.hidden, username=user, password=password, credentialId=''))
+    if status not in (302, 303):
+        # Only allowlisted markers and cookie names; never log HTML, URLs, credentials or tokens.
+        markers = [label for label, marker in (
+            ('invalid_credentials', b'Invalid username or password'),
+            ('cookie_missing', b'Cookie not found'),
+            ('cookie_restart', b'cookie'),
+            ('expired_page', b'Login timeout'),
+            ('login_form', b'kc-form-login'),
+            ('update_profile', b'kc-update-profile-form'),
+            ('required_action', b'required-action'),
+            ('otp_form', b'kc-otp-login-form')) if marker.lower() in login_body.lower()]
+        raise RuntimeError(f'Fixture user authentication failed: HTTP {status}, markers={markers}, cookie names={[c.name for c in cookies]}')
     target = urllib.parse.urlsplit(headers.get('Location', ''))
     require(target._replace(query='', fragment='').geturl() == redirect, 'Unexpected login callback')
     params = urllib.parse.parse_qs(target.query)
