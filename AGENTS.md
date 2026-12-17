@@ -4,7 +4,7 @@ Read `PROJECT_STATUS.md`, `ARCHITECTURE.md`, `DECISIONS.md`, `REQUIREMENTS.md`, 
 
 ## Current gate
 
-The foundation slice is not runtime-verified. First run the existing foundation checks (`.github/workflows/foundation.yml` or `python scripts/verify-foundation.py` on a local .NET 10 SDK / Docker Compose host). Examine actual outputs, fix defects, and repeat. Do not start identity or later features until this slice passes. Do not claim a green test result unless it was actually observed. A foundation pass is not approval of the entire core phase or production readiness.
+The foundation slice passed GitHub Actions run 50047779809 on 17 December 2026 (10 unit tests and all integration checks). Phase 1B identity/access foundations are next; preserve and rerun the foundation regression suite with each increment. Provider and cross-organization membership policies remain pending approval; provider-neutral access policy work may proceed. Do not claim a green test result unless actually observed. A foundation pass is not approval of the entire core phase or production readiness.
 
 ## Continuous development
 
