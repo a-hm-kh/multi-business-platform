@@ -11,3 +11,7 @@ Created documentation and source traceability register. Recorded founder develop
 ## GitHub handoff preparation (0.2 foundation)
 - Added `AGENTS.md` for project continuity and enabled manual dispatch of the existing foundation checks.
 - No application behavior changed; runtime gate remains open. Remote publication and CI execution are not verified.
+
+## GitHub migration (0.2 foundation)
+- Imported the complete verified 45-file source snapshot into the private remote, plus the original Git history bundle. Original local commit ancestry is archived, not rewritten onto main.
+- Initial Foundation checks and retry both failed; logs unavailable from GitHub (404 BlobNotFound). No runtime gate pass or application functionality changes.

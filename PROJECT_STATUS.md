@@ -21,3 +21,9 @@ Second runtime attempt remains BLOCKED: dotnet, docker and psql absent; SDK retr
 
 ## GitHub handoff (prepared locally; not published)
 Founder requested the complete project and its Git history be transferred to GitHub and verified there before development continues. Added `AGENTS.md` to carry the existing requirements, approval boundaries and test gate into coding-agent sessions; enabled manual dispatch of the existing foundation workflow. No application code changed. No remote creation, push or Actions run has been verified. This handoff is not a gate pass. Next: publish the complete history to a new private repository, run Foundation checks on the exact commit, repair and rerun if necessary; then advance only after a verified pass.
+
+## GitHub migration — 17 December 2026
+- Private repository `a-hm-kh/multi-business-platform`, branch `main`, import commit `b0ab4f9da875daf6cf35df7336888c0373b01fe1`.
+- All 45 source files matched their original Git blob hashes and the original source tree `a9de27dd064cdf0737548974e90c4aed94c6e0f6`. The complete four-commit local history is preserved byte-for-byte in `docs/archive/Platform_GitHub_Ready.git.bundle` (original tip `f9b18684d31f5cf5b6f2e465bced7cdedf854acc`); it is an archive, not the ancestry of main. The remote initial commit was retained. No application source or requirements changed during import.
+- GitHub Actions Foundation checks run #1 (50046837855) failed, and the failed job was rerun and also failed. Both job-log requests returned 404 BlobNotFound and step summaries were empty. No individual build, test, database or API check can be claimed passed; the root cause is not yet available.
+- Foundation runtime gate remains OPEN. Next action: obtain the actual job logs or run the same workflow in a working runner, diagnose, fix and rerun before starting any next module. Track in GitHub issue #1.
