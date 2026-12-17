@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Disposable Keycloak development integration gate. Never use production data."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def http(url, fields=None):
+    data = None if fields is None else urllib.parse.urlencode(fields).encode('ascii')
+    request = urllib.request.Request(url, data=data)
+    try:
+        response = HTTP.open(request, timeout=10)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        return response.status, response.read(), response.headers
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def wait_json(url, timeout=180):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            status, body, _ = http(url)
+            if status == 200:
+                return json.loads(body)
+        except (OSError, ValueError):
+            pass
+        time.sleep(2)
+    raise RuntimeError('Identity endpoint did not become ready')
+
+
+def auth_request(endpoint, fields):
+    return http(endpoint + '?' + urllib.parse.urlencode(fields))
+
+
+def is_oauth_error(status, headers):
+    if status == 400:
+        return True
+    if status in (302, 303):
+        target = urllib.parse.urlsplit(headers.get('Location', ''))
+        return 'error' in urllib.parse.parse_qs(target.query)
+    return False
+
+
+def main():
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(('COMPOSE_', 'IDENTITY_'))}
+    passwords = {name: secrets.token_hex(32) for name in
+                 ('IDENTITY_BOOTSTRAP_PASSWORD', 'IDENTITY_DB_PASSWORD', 'IDENTITY_ADMIN_PASSWORD')}
+    env.update(passwords)
+    # Reserve two distinct local ports before choosing them.
+    with socket.socket() as a, socket.socket() as b:
+        a.bind(('127.0.0.1', 0))
+        b.bind(('127.0.0.1', 0))
+        env['IDENTITY_HTTP_PORT'] = str(a.getsockname()[1])
+        env['IDENTITY_HEALTH_PORT'] = str(b.getsockname()[1])
+    base = 'http://127.0.0.1:' + env['IDENTITY_HTTP_PORT']
+    health = 'http://127.0.0.1:' + env['IDENTITY_HEALTH_PORT']
+    project = 'identityverify' + uuid.uuid4().hex[:12]
+    # Do not let a local .env or existing Compose project affect this gate.
+    with tempfile.TemporaryDirectory(prefix='identityverify-') as tmp:
+        empty_env = Path(tmp) / 'empty.env'
+        empty_env.touch()
+        prefix = ['docker', 'compose', '--env-file', str(empty_env), '-p', project,
+                  '-f', str(ROOT / 'compose.identity.yaml')]
+
+        def run(*args, timeout=180, check=True):
+            result = subprocess.run([*prefix, *args], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=timeout)
+            if check and result.returncode:
+                error = result.stderr
+                for secret in passwords.values():
+                    error = error.replace(secret, '[REDACTED]')
+                raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
+            return result
+
+        endpoint = env.get('DOCKER_HOST') if not env.get('DOCKER_CONTEXT') else None
+        if not endpoint:
+            result = subprocess.run(['docker', 'context', 'inspect', '--format',
+                                     '{{.Endpoints.docker.Host}}'], env=env,
+                                    capture_output=True, text=True, timeout=15, check=True)
+            endpoint = result.stdout.strip()
+        require(endpoint.startswith(('unix://', 'npipe://')), 'Use a local Docker Engine')
+        started = False
+        try:
+            run('config', '--quiet')
+            started = True
+            run('up', '-d', timeout=600)
+            ready = wait_json(health + '/health/ready')
+            require(ready.get('status') == 'UP', 'Keycloak readiness failed')
+            business = wait_json(base + '/realms/business/.well-known/openid-configuration')
+            admin = wait_json(base + '/realms/platform-admin/.well-known/openid-configuration')
+            for name, metadata in [('business', business), ('platform-admin', admin)]:
+                require(metadata['issuer'] == base + '/realms/' + name, 'Unexpected issuer')
+                require('S256' in metadata['code_challenge_methods_supported'], 'PKCE S256 unavailable')
+                jwks = wait_json(metadata['jwks_uri'])
+                require(any(k.get('kid') and k.get('use') == 'sig' for k in jwks['keys']),
+                        'Signing keys unavailable')
+            require(business['issuer'] != admin['issuer'], 'Issuers are not separated')
+            print('PASS: independent realms, readiness, OIDC discovery and signing keys')
+
+            verifier = secrets.token_urlsafe(48)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).decode('ascii').rstrip('=')
+            fields = {'client_id': 'business-native', 'response_type': 'code',
+                      'scope': 'openid', 'redirect_uri': 'http://127.0.0.1:49152/callback',
+                      'state': secrets.token_urlsafe(24), 'nonce': secrets.token_urlsafe(24),
+                      'code_challenge': challenge, 'code_challenge_method': 'S256'}
+            status, body, _ = auth_request(business['authorization_endpoint'], fields)
+            require(status == 200 and b'username' in body and b'password' in body,
+                    'Valid PKCE authorization did not reach login')
+            missing = {k: v for k, v in fields.items() if not k.startswith('code_challenge')}
+            status, _, headers = auth_request(business['authorization_endpoint'], missing)
+            require(is_oauth_error(status, headers), 'Missing PKCE unexpectedly accepted')
+            status, _, headers = auth_request(business['authorization_endpoint'],
+                                              dict(fields, code_challenge_method='plain'))
+            require(is_oauth_error(status, headers), 'Plain PKCE unexpectedly accepted')
+            status, _, headers = auth_request(business['authorization_endpoint'],
+                                              dict(fields, redirect_uri='https://invalid.example/callback'))
+            require(status == 400 and not headers.get('Location'), 'Unregistered redirect accepted')
+            status, _, headers = auth_request(admin['authorization_endpoint'],
+                                              dict(fields, client_id='platform-admin-native'))
+            require(is_oauth_error(status, headers), 'Unverified admin login client enabled')
+            status, body, _ = http(business['token_endpoint'],
+                                   {'grant_type': 'password', 'client_id': 'business-native',
+                                    'username': 'nonexistent-test-user', 'password': secrets.token_hex(24)})
+            require(status in (400, 401) and json.loads(body).get('error') == 'unauthorized_client',
+                    'Password grant was not denied')
+            print('PASS: PKCE required, exact redirect, admin client disabled, password grant denied')
+
+            result = run('exec', '-T', 'identity-db', 'sh', '-ec',
+                         'export PGPASSWORD="$IDENTITY_DB_PASSWORD"; exec psql -X -h 127.0.0.1 -U keycloak_runtime -d platform_identity -v ON_ERROR_STOP=1 -Atc "SELECT rolsuper,rolcreatedb,rolcreaterole,rolbypassrls FROM pg_roles WHERE rolname=current_user"')
+            require(result.stdout.strip() == 'f|f|f|f', 'Keycloak DB role has excessive privileges')
+            result = run('exec', '-T', 'identity-db', 'sh', '-ec',
+                         'export PGPASSWORD="$IDENTITY_DB_PASSWORD"; exec psql -X -h 127.0.0.1 -U keycloak_runtime -d postgres -Atc "SELECT 1"', check=False)
+            require(result.returncode != 0 and 'permission denied' in result.stderr.lower(),
+                    'Keycloak role unexpectedly accessed maintenance DB')
+            print('PASS: dedicated database and non-superuser identity role')
+            run('restart', 'keycloak')
+            wait_json(health + '/health/ready')
+            recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
+            require(recovered['issuer'] == business['issuer'], 'Realm did not recover')
+            print('PASS: Keycloak restart and persisted realm')
+        finally:
+            if started:
+                run('down', '-v', '--remove-orphans')
+                print('PASS: disposable identity environment removed')
+
+
+if __name__ == '__main__':
+    main()

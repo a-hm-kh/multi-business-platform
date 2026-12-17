@@ -1,0 +1,49 @@
+# Isolated LOCAL DEVELOPMENT / CI only. Never deploy this file to production.
+name: business-platform-identity-dev
+services:
+  identity-db:
+    image: postgres:17.12
+    environment:
+      POSTGRES_DB: platform_identity
+      POSTGRES_USER: keycloak_bootstrap
+      POSTGRES_PASSWORD: ${IDENTITY_BOOTSTRAP_PASSWORD:?Use the identity verification script}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?Use the identity verification script}
+    volumes:
+      - identity_data:/var/lib/postgresql/data
+      - ./infrastructure/keycloak/01-identity-db.sh:/docker-entrypoint-initdb.d/01-identity-db.sh:ro
+    networks: [identity-db]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, keycloak_bootstrap, -d, platform_identity]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.3
+    command: [start-dev, --import-realm]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://identity-db:5432/platform_identity
+      KC_DB_USERNAME: keycloak_runtime
+      KC_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?Use the identity verification script}
+      KC_BOOTSTRAP_ADMIN_USERNAME: local-bootstrap
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${IDENTITY_ADMIN_PASSWORD:?Use the identity verification script}
+      KC_HOSTNAME: http://127.0.0.1:${IDENTITY_HTTP_PORT:-5081}
+      KC_HEALTH_ENABLED: 'true'
+    depends_on:
+      identity-db:
+        condition: service_healthy
+    volumes:
+      - ./infrastructure/keycloak/realms:/opt/keycloak/data/import:ro
+    ports:
+      - '127.0.0.1:${IDENTITY_HTTP_PORT:-5081}:8080'
+      - '127.0.0.1:${IDENTITY_HEALTH_PORT:-5091}:9000'
+    networks: [identity-db, identity-front]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    mem_limit: 1536m
+volumes:
+  identity_data:
+networks:
+  identity-db:
+    internal: true
+  identity-front: {}
