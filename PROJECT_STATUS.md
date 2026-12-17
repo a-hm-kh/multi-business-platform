@@ -1,5 +1,5 @@
 # Project status / حالة المشروع
-Revision 0.2.0 — Phase 1A, foundation implementation, **gate OPEN**.
+Revision 0.2.x — Phase 1A foundation **PASS**; Phase 1B identity/access **OPEN**. Latest dated entries below supersede historical blockers.
 Source: specification v1.0, 17 December 2026 (docs/). Founders Ahmad and Mohammad.
 ## Approved decisions
 DEC-001–002: founders + AI, ordinary technical decisions delegated. DEC-003–005: foundational architecture, .NET/PostgreSQL and restaurant-first sequence approved explicitly on 17 December 2026. Other significant decisions remain pending (DECISIONS.md).
@@ -38,3 +38,6 @@ The owner supplied the Runner availability diagnostic run #1 summary (run 500477
 
 ## Foundation gate PASS — 17 December 2026
 Owner temporarily changed repository visibility to public to unblock hosted Actions. Runner probe 50047779824 succeeded. Foundation checks 50047779809, job 154291642045, tested diagnostic branch commit 0dfe83e78414270f186de286f64fdcd27ba424b2 (application and test sources identical to the imported foundation; only diagnostic workflow added). All steps succeeded: restore, Release build (0 warnings/errors), xUnit 10 passed/0 failed/0 skipped, secret setup, Compose config/build/start, live and database readiness, OpenAPI, reference data and least privilege, migration repeat, outage and recovery, cleanup. Actual job logs reviewed. CI action Node 20 deprecation warning remains a maintenance item. Phase 1A foundation slice passed; full Phase 1 remains open. Next: Phase 1B identity/access foundations; provider and cross-organization membership policy still require approval before affected implementation. No production deployment. Public visibility exposes source and historical documents; owner should restore private visibility when a private runner is available.
+
+## Identity access policy — verified and merged
+PR #2 merged as 3319f3a9ea0a70c85a72536af0a1ed38be6a33c1 after successful push and PR checks (runs 50050360533 and 50050393303). Push job 154294920020 logs confirm build with 0 errors/warnings, 38 xUnit cases passed (28 new; 0 failed/skipped) and all previous smoke checks and cleanup passed. The customer policy is a pure prerequisite, not actual authentication or tenant routing. Next identity registry increment opened as draft PR #3 (head 856d1fc4d16a32de7abdd6e8d188ec88a5d7db7c); migration 0002, read-only mappings, readiness and real DB constraint tests authored. CI run 50051262623 started; no pass claimed until observed. Full identity phase remains OPEN. Provider, enrollment/recovery, MFA and cross-organization membership decisions remain deferred. No real credentials or customer data added.
