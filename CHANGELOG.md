@@ -20,3 +20,8 @@ Created documentation and source traceability register. Recorded founder develop
 - Phase 1A verified; PR #2 merged after 38 passing unit cases and successful PostgreSQL/API regression suite.
 - Added provider-neutral customer organization eligibility checks; no authentication provider or login endpoint yet.
 - Identity registry migration and database constraint tests proposed in PR #3; not merged while verification is pending.
+
+## Keycloak and bearer authentication — 17 December 2026
+- PR #4: verified and merged isolated self-hosted Keycloak infrastructure, PostgreSQL, OIDC discovery, realm separation and PKCE restrictions.
+- PR #5: verified and merged JWT bearer adapter and default-deny policies. 63 tests passed; pinned corrected cryptography dependency and upgraded test host without suppressing checks.
+- PR #6: live fixture login and token verification in progress; application login UI, internal account binding, MFA, branch/tenant authorization remain pending.
