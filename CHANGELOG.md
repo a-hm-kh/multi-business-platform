@@ -15,3 +15,8 @@ Created documentation and source traceability register. Recorded founder develop
 ## GitHub migration (0.2 foundation)
 - Imported the complete verified 45-file source snapshot into the private remote, plus the original Git history bundle. Original local commit ancestry is archived, not rewritten onto main.
 - Initial Foundation checks and retry both failed; logs unavailable from GitHub (404 BlobNotFound). No runtime gate pass or application functionality changes.
+
+## Identity access policy — 17 December 2026
+- Phase 1A verified; PR #2 merged after 38 passing unit cases and successful PostgreSQL/API regression suite.
+- Added provider-neutral customer organization eligibility checks; no authentication provider or login endpoint yet.
+- Identity registry migration and database constraint tests proposed in PR #3; not merged while verification is pending.
