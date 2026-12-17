@@ -46,3 +46,6 @@ PR #5: push 50056482681 and PR 50056493796 passed; 63 unit/middleware tests (25 
 
 ## Live login initial failure
 PR #6 initial runs 50057363358 and 50057398285: build and 63 tests passed; all seven foundation smoke groups passed. Identity infrastructure job failed at fixture browser sign-in before token exchange. Retry d3657026a8e57f3418fc4034bc96ecf562754a07, runs 50058319695 and 50058327250: loopback-only browser cookie policy and redacted diagnostics. No weakening of Keycloak configuration or bearer validation. Await full green runs before merge; no later phase started.
+
+## Live login verification passed
+PR #6 runs 50058319695 and 50058327250 both passed: 63 cases, seven foundation smoke groups, actual Keycloak browser-protocol login and authorization code with PKCE, access-token verification against live JWKS, ID/tampered/missing token rejection, default-deny business access, refresh rotation and replay denial, restart and cleanup. Merged 1a2b9cd6ed564273f23473493e61280df96fd6a4. PR #7 adds real PostgreSQL external identity mapping constraint tests; complete CI and resolver functional tests remain pending.
