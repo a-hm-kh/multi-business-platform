@@ -23,3 +23,8 @@ Use unit, integration (real PostgreSQL), E2E and adversarial tests. Store comman
 
 ## Mandatory progression rule (founder instruction)
 Run build, unit, integration, applicable end-to-end/security/regression and recovery checks for each increment/phase; record actual results. A failed or blocked required test keeps the gate open. Fix and rerun before continuing; do not require routine founder approval after a passed gate. Major unresolved decisions and launch approvals remain separate. Static validation and test-source creation are not runtime evidence. See docs/evidence/foundation-recheck.txt.
+
+## CI runner diagnostic — 17 December 2026
+- Created isolated branch `ci/foundation-runner-diagnostic` at commit `0dfe83e78414270f186de286f64fdcd27ba424b2`. Added a minimal Ubuntu runner probe with no checkout, dependencies, application code, or credentials. Existing Foundation checks remain unchanged.
+- Runner probe run 50047779824 and Foundation run 50047779809 both completed with failure. Both jobs have empty step summaries and log download returns 404 BlobNotFound. No artifacts were available on the earlier run. This strongly suggests a runner/startup or account-level problem, not an observed application test failure; exact cause remains unconfirmed. No runtime tests can be credited.
+- Next: inspect run summary annotations in the GitHub UI (owner access), including any Actions billing/quota or account restrictions. Do not incur charges or expose repository publicly. Alternatively use the existing local disposable verification runner on the founders' Windows machine with .NET 10 and Docker. Gate remains OPEN; no new application features started.
