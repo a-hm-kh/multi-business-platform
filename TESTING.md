@@ -34,3 +34,6 @@ GitHub Actions run 50047779809, job 154291642045, commit 0dfe83e78414270f186de28
 
 ## Identity access policy verification
 Run 50050360533 (job 154294920020), PR #2 head 2e23905242512aa7219a0bedb214ea6d15b3b9a0: Release build succeeded with 0 errors/warnings; 38 unit cases passed, 0 failed/skipped; all six original PostgreSQL/API smoke groups and cleanup passed. Pull request run 50050393303 and post-merge runs 50050975932/50050868947 also concluded success. PR #2 merged. This verifies policy logic and foundation regression, not live login or isolated tenant DB access. Registry migration tests are under draft PR #3, with push/PR runs 50051262623 and 50051273059; full results pending.
+
+## Identity registry verification
+PR #3 push 50051262623 and pull request 50051273059 both succeeded. Each: 38 unit tests passed, zero failed/skipped; Release build 0 warnings/errors; seven smoke groups passed including actual PostgreSQL composite membership foreign key, time constraints, inactive defaults, duplicate and referenced membership restrictions, runtime write denial and rollback; cleanup passed. Merged as 2c5f55d70363dc992fb9b832a68a7cfbaf959a6a. This does not verify live login or independent tenant databases. CI maintenance warning remains for Node 20 action versions.
