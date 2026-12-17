@@ -50,6 +50,28 @@ def runtime_sql(sql, database='platform_control'):
                    'sh', database, sql, check=False)
 
 
+def identity_registry_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=2")
+    assert result.returncode == 0 and result.stdout.strip() == 'identity_registry'
+    for table in ('identity_accounts', 'organization_memberships', 'customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Expected disposable empty identity registry'
+        result = runtime_sql(f'DELETE FROM control.{table} WHERE false')
+        assert result.returncode != 0 and '42501' in result.stderr, 'Runtime identity write unexpectedly permitted'
+
+    # Feed the checked-in rollback-only fixture through stdin; no secret is printed.
+    fixture = (ROOT / 'database/platform/tests/identity_registry.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Identity constraint fixture failed: ' + result.stderr
+    for table in ('identity_accounts', 'organization_memberships', 'customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Fixture was not rolled back'
+    print('PASS: identity registry constraints, runtime read-only access and rollback')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -72,6 +94,7 @@ def main():
     compose('run', '--rm', 'migrate')
     wait_status('/health/ready', 200, 'healthy')
     print('PASS: migration can be rerun')
+    identity_registry_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')

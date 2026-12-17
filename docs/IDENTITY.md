@@ -4,9 +4,9 @@ Source traceability: SRC-0073, SRC-0102–0105, SRC-0148–0153, SRC-0334–0338
  
 | Acceptance criterion | Evidence required | Current scope |
 |---|---|---|
-| An active customer session is eligible only for its server-bound active organization and account membership | Positive and adversarial unit tests | Implemented policy; CI pending |
-| Missing, suspended, mismatched, expired or revoked records fail closed | Negative unit tests | Implemented policy; CI pending |
-| Admin, public and unknown session audiences cannot use customer access policy | Negative unit tests | Implemented policy; CI pending |
+| An active customer session is eligible only for its server-bound active organization and account membership | Positive and adversarial unit tests | Implemented; 28 policy unit cases passed (run 50050360533) |
+| Missing, suspended, mismatched, expired or revoked records fail closed | Negative unit tests | Implemented; 28 policy unit cases passed (run 50050360533) |
+| Admin, public and unknown session audiences cannot use customer access policy | Negative unit tests | Implemented; 28 policy unit cases passed (run 50050360533) |
 | Requests cannot supply trusted account/session state | Authenticated adapter and direct API integration tests | Pending |
 | Individual login, secure password hashing, password change, throttling and session revocation | Provider and persistence design; integration tests | Pending |
 | Admin authentication boundary and MFA | Separate admin audience and integration tests | Pending |
@@ -23,3 +23,6 @@ Source traceability: SRC-0073, SRC-0102–0105, SRC-0148–0153, SRC-0334–0338
 
 ## Verification
 Run unchanged Foundation workflow, including all earlier Docker/PostgreSQL/API regressions, plus the new xUnit cases. Record actual CI commit and results before merging. Do not start a later phase on the basis of policy tests alone.
+
+## Identity registry increment
+Migration 0002 adds inactive-by-default account and membership metadata and a customer-only session table. The composite membership foreign key rejects sessions that reference an unrelated organization; invalid time ranges, duplicate membership and deletion of referenced membership are constrained. The schema can represent multiple memberships without approving that business policy or exposing any way to create them. No provider identifiers, passwords, bearer tokens or admin sessions are stored. No write permission is granted to the ordinary API runtime; no login/session issuance endpoint is added. A separate authorized writer and a verified authentication adapter are required later. Health checks verify both migrations and mappings. The existing disposable smoke suite now exercises constraints and runtime write denial against actual PostgreSQL with rollback-only test data. CI pending.

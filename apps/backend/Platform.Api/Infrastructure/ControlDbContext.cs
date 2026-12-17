@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Platform.Api.Modules.Organizations;
+using Platform.Api.Modules.Identity;
 
 namespace Platform.Api.Infrastructure;
 
@@ -20,6 +21,10 @@ internal sealed class ControlDbContext : DbContext
     public DbSet<BusinessTemplate> Templates => Set<BusinessTemplate>();
     public DbSet<OrganizationRecord> Organizations => Set<OrganizationRecord>();
     public DbSet<TenantDatabaseRecord> TenantDatabases => Set<TenantDatabaseRecord>();
+
+    public DbSet<IdentityAccountRecord> IdentityAccounts => Set<IdentityAccountRecord>();
+    public DbSet<OrganizationMembershipRecord> Memberships => Set<OrganizationMembershipRecord>();
+    public DbSet<CustomerSessionRecord> CustomerSessions => Set<CustomerSessionRecord>();
 
     protected override void OnModelCreating(ModelBuilder model)
     {
@@ -58,5 +63,32 @@ internal sealed class ControlDbContext : DbContext
         databases.HasIndex(x => x.CredentialRef).IsUnique();
         databases.HasOne<OrganizationRecord>().WithOne().HasForeignKey<TenantDatabaseRecord>(x => x.OrganizationId)
             .OnDelete(DeleteBehavior.Restrict);
+        var accounts = model.Entity<IdentityAccountRecord>();
+        accounts.ToTable("identity_accounts").HasKey(x => x.Id);
+        accounts.Property(x => x.Id).HasColumnName("id").ValueGeneratedNever();
+        accounts.Property(x => x.IsActive).HasColumnName("is_active");
+        accounts.Property(x => x.CreatedAt).HasColumnName("created_at");
+
+        var memberships = model.Entity<OrganizationMembershipRecord>();
+        memberships.ToTable("organization_memberships").HasKey(x => new { x.AccountId, x.OrganizationId });
+        memberships.Property(x => x.AccountId).HasColumnName("account_id");
+        memberships.Property(x => x.OrganizationId).HasColumnName("organization_id");
+        memberships.Property(x => x.IsActive).HasColumnName("is_active");
+        memberships.Property(x => x.CreatedAt).HasColumnName("created_at");
+        memberships.HasOne<IdentityAccountRecord>().WithMany().HasForeignKey(x => x.AccountId)
+            .OnDelete(DeleteBehavior.Restrict);
+        memberships.HasOne<OrganizationRecord>().WithMany().HasForeignKey(x => x.OrganizationId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        var sessions = model.Entity<CustomerSessionRecord>();
+        sessions.ToTable("customer_sessions").HasKey(x => x.Id);
+        sessions.Property(x => x.Id).HasColumnName("id").ValueGeneratedNever();
+        sessions.Property(x => x.AccountId).HasColumnName("account_id");
+        sessions.Property(x => x.OrganizationId).HasColumnName("organization_id");
+        sessions.Property(x => x.IssuedAt).HasColumnName("issued_at");
+        sessions.Property(x => x.ExpiresAt).HasColumnName("expires_at");
+        sessions.Property(x => x.RevokedAt).HasColumnName("revoked_at");
+        sessions.HasOne<OrganizationMembershipRecord>().WithMany()
+            .HasForeignKey(x => new { x.AccountId, x.OrganizationId }).OnDelete(DeleteBehavior.Restrict);
     }
 }
