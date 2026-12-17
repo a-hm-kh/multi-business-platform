@@ -22,42 +22,35 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
     private readonly RSA signingRsa = RSA.Create(2048);
     private readonly RSA otherRsa = RSA.Create(2048);
 
-    private TestServer CreateServer(string? authority = Issuer)
+    private async Task<WebApplication> CreateServer(string? authority = Issuer)
     {
         var key = new RsaSecurityKey(signingRsa) { KeyId = "test-key" };
-        return new TestServer(new WebHostBuilder()
-            .ConfigureServices(services =>
-            {
-                services.AddRouting();
-                services.AddCustomerBearerAuthentication(authority);
-                services.PostConfigure<JwtBearerOptions>(CustomerBearerAuthentication.Scheme, options =>
-                {
-                    var configuration = new OpenIdConnectConfiguration { Issuer = Issuer };
-                    configuration.SigningKeys.Add(key);
-                    options.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(configuration);
-                });
-            })
-            .Configure(app =>
-            {
-                app.UseRouting();
-                app.UseAuthentication();
-                app.UseAuthorization();
-                app.UseEndpoints(endpoints =>
-                {
-                    endpoints.MapGet("/identity-test", async context =>
-                    {
-                        var identity = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
-                        await context.Response.WriteAsync(identity is not null &&
-                            context.User.FindAll("role").Count() == 0 &&
-                            context.User.FindAll("organization").Count() == 0 &&
-                            identity.Subject == "test-subject" && identity.ProviderSessionId == "test-session"
-                                ? "verified-identity-only" : "unexpected-identity");
-                    }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
-                    endpoints.MapGet("/unclassified", () => "must not be accessible");
-                    endpoints.MapGet("/bare-authorization", () => "must not be accessible").RequireAuthorization();
-                    endpoints.MapGet("/public", () => "public").AllowAnonymous();
-                });
-            }));
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
+        builder.WebHost.UseTestServer();
+        builder.Services.AddCustomerBearerAuthentication(authority);
+        builder.Services.PostConfigure<JwtBearerOptions>(CustomerBearerAuthentication.Scheme, options =>
+        {
+            var configuration = new OpenIdConnectConfiguration { Issuer = Issuer };
+            configuration.SigningKeys.Add(key);
+            options.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(configuration);
+        });
+        var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.MapGet("/identity-test", async (HttpContext context) =>
+        {
+            var identity = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
+            await context.Response.WriteAsync(identity is not null &&
+                context.User.FindAll("role").Count() == 0 &&
+                context.User.FindAll("organization").Count() == 0 &&
+                identity.Subject == "test-subject" && identity.ProviderSessionId == "test-session"
+                    ? "verified-identity-only" : "unexpected-identity");
+        }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapGet("/unclassified", () => "must not be accessible");
+        app.MapGet("/bare-authorization", () => "must not be accessible").RequireAuthorization();
+        app.MapGet("/public", () => "public").AllowAnonymous();
+        await app.StartAsync();
+        return app;
     }
 
     private string Token(string variation = "valid")
@@ -108,8 +101,8 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
     [Fact]
     public async Task ValidTokenExposesOnlyNormalizedIdentity()
     {
-        using var server = CreateServer();
-        using var client = server.CreateClient();
+        await using var server = await CreateServer();
+        using var client = server.GetTestClient();
         using var response = await Get(client, "/identity-test", Token());
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("verified-identity-only", await response.Content.ReadAsStringAsync());
@@ -134,8 +127,8 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
     [InlineData("no-client")]
     public async Task InvalidTokensAreRejected(string variation)
     {
-        using var server = CreateServer();
-        using var client = server.CreateClient();
+        await using var server = await CreateServer();
+        using var client = server.GetTestClient();
         using var response = await Get(client, "/identity-test", Token(variation));
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
@@ -143,8 +136,8 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
     [Fact]
     public async Task MissingAndMalformedTokensAreRejected()
     {
-        using var server = CreateServer();
-        using var client = server.CreateClient();
+        await using var server = await CreateServer();
+        using var client = server.GetTestClient();
         using var missing = await Get(client, "/identity-test", null);
         using var malformed = await Get(client, "/identity-test", "not-a-token");
         Assert.Equal(HttpStatusCode.Unauthorized, missing.StatusCode);
@@ -156,8 +149,8 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
     [InlineData("/bare-authorization")]
     public async Task VerifiedIdentityAloneNeverGrantsBusinessAccess(string path)
     {
-        using var server = CreateServer();
-        using var client = server.CreateClient();
+        await using var server = await CreateServer();
+        using var client = server.GetTestClient();
         using var response = await Get(client, path, Token());
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
     }
@@ -165,8 +158,8 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
     [Fact]
     public async Task UnconfiguredIssuerFailsClosedAndPublicRouteRemainsPublic()
     {
-        using var server = CreateServer(null);
-        using var client = server.CreateClient();
+        await using var server = await CreateServer(null);
+        using var client = server.GetTestClient();
         using var denied = await Get(client, "/identity-test", Token());
         using var allowed = await Get(client, "/public", null);
         Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
