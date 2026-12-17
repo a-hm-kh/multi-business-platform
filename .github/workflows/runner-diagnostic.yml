@@ -1,0 +1,18 @@
+name: Runner availability diagnostic
+on:
+  push:
+    branches:
+      - ci/foundation-runner-diagnostic
+  workflow_dispatch:
+permissions: {}
+jobs:
+  runner-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Confirm runner execution
+        shell: bash
+        run: |
+          echo "Runner started successfully. No project code or credentials used."
+          uname -s
+          printf 'RUNNER_PROBE_PASS\n'
