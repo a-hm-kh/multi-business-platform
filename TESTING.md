@@ -43,3 +43,6 @@ PR #4 runs 50054836762 and 50054867222 passed both jobs: 38 unit cases, seven fo
 
 ## Bearer middleware verification
 PR #5: push 50056482681 and PR 50056493796 passed; 63 unit/middleware tests (25 new), 0 failed/skipped, 0 build warnings/errors, seven foundation smoke groups and five Keycloak runtime groups. Security audit originally failed on Microsoft.Bcl.Cryptography 10.0.2; pin to 10.0.16 passed restore without suppression. Updated deprecated test host to WebApplication. Merged f4f2879a87a882bf337e3f8bbf1a058e3a34441e. Signed synthetic tokens in middleware tests; actual live token exchange verification started in PR #6, not yet verified.
+
+## Live login initial failure
+PR #6 initial runs 50057363358 and 50057398285: build and 63 tests passed; all seven foundation smoke groups passed. Identity infrastructure job failed at fixture browser sign-in before token exchange. Retry d3657026a8e57f3418fc4034bc96ecf562754a07, runs 50058319695 and 50058327250: loopback-only browser cookie policy and redacted diagnostics. No weakening of Keycloak configuration or bearer validation. Await full green runs before merge; no later phase started.
