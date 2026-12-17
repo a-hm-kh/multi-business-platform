@@ -1,0 +1,98 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+
+namespace Platform.Api.Modules.Authentication;
+
+// Only verified provider identity; never a grant of organization/branch/business access.
+public sealed record VerifiedExternalIdentity(string Issuer, string Subject, string ProviderSessionId);
+
+public static class CustomerBearerAuthentication
+{
+    public const string Scheme = "CustomerBearer";
+    public const string Audience = "platform-business-api";
+    public const string NativeClient = "business-native";
+
+    public static void AddCustomerBearerAuthentication(this IServiceCollection services, string? authority)
+    {
+        if (authority is not null &&
+            (!Uri.TryCreate(authority, UriKind.Absolute, out var uri) ||
+             uri.Scheme != Uri.UriSchemeHttp || !uri.IsLoopback ||
+             uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
+             uri.AbsolutePath != "/realms/business" || authority.EndsWith('/')))
+            throw new InvalidOperationException("Only a local development business issuer is supported.");
+
+        services.AddAuthentication(Scheme).AddJwtBearer(Scheme, options =>
+        {
+            options.Authority = authority;
+            // Program rejects all non-Development startup. HTTP is for a loopback probe only.
+            options.RequireHttpsMetadata = false;
+            options.MapInboundClaims = false;
+            options.SaveToken = false;
+            options.IncludeErrorDetails = false;
+            options.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidIssuer = authority,
+                IssuerValidator = (issuer, _, _) =>
+                    authority is not null && string.Equals(issuer, authority, StringComparison.Ordinal)
+                        ? issuer : throw new SecurityTokenInvalidIssuerException("Unexpected issuer."),
+                ValidateAudience = true,
+                RequireAudience = true,
+                ValidAudience = Audience,
+                IgnoreTrailingSlashWhenValidatingAudience = false,
+                RequireSignedTokens = true,
+                ValidateIssuerSigningKey = true,
+                ValidAlgorithms = new[] { SecurityAlgorithms.RsaSha256 },
+                ValidateLifetime = true,
+                RequireExpirationTime = true,
+                ClockSkew = TimeSpan.FromSeconds(15)
+            };
+            options.Events = new JwtBearerEvents
+            {
+                OnTokenValidated = context =>
+                {
+                    if (authority is null || context.Principal is null ||
+                        !TryRead(context.Principal, "iss", out var issuer) ||
+                        !TryRead(context.Principal, "sub", out var subject) ||
+                        !TryRead(context.Principal, "sid", out var session) ||
+                        !TryRead(context.Principal, "typ", out var type) || type != "Bearer" ||
+                        !TryRead(context.Principal, "azp", out var client) || client != NativeClient ||
+                        !string.Equals(issuer, authority, StringComparison.Ordinal))
+                    {
+                        context.Fail("Invalid customer access token.");
+                        return Task.CompletedTask;
+                    }
+
+                    // Discard provider roles and tenant hints. Only identity reaches other modules.
+                    context.Principal = new ClaimsPrincipal(new ClaimsIdentity(new[]
+                    {
+                        new Claim("iss", issuer), new Claim("sub", subject), new Claim("sid", session)
+                    }, Scheme));
+                    return Task.CompletedTask;
+                }
+            };
+        });
+        services.AddAuthorizationBuilder().SetFallbackPolicy(
+            new Microsoft.AspNetCore.Authorization.AuthorizationPolicyBuilder(Scheme)
+                .RequireAuthenticatedUser().Build());
+    }
+
+    public static VerifiedExternalIdentity? GetVerifiedIdentity(ClaimsPrincipal principal)
+    {
+        if (principal.Identity?.IsAuthenticated != true ||
+            principal.Identity.AuthenticationType != Scheme ||
+            !TryRead(principal, "iss", out var issuer) ||
+            !TryRead(principal, "sub", out var subject) ||
+            !TryRead(principal, "sid", out var session))
+            return null;
+        return new(issuer, subject, session);
+    }
+
+    private static bool TryRead(ClaimsPrincipal principal, string name, out string value)
+    {
+        var claims = principal.FindAll(name).ToArray();
+        value = claims.Length == 1 ? claims[0].Value : "";
+        return !string.IsNullOrWhiteSpace(value) && value.Length <= 512;
+    }
+}
