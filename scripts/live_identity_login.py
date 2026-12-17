@@ -1,0 +1,115 @@
+"""Test-only browser protocol harness; never used for application sign-in."""
+import base64
+import hashlib
+from html.parser import HTMLParser
+import http.cookiejar
+import json
+import os
+import secrets
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class LoginForm(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.action = None
+        self.in_login = False
+        self.hidden = {}
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == 'form':
+            self.in_login = values.get('id') == 'kc-form-login'
+            if self.in_login:
+                self.action = values.get('action')
+        if tag == 'input' and self.in_login and values.get('type') == 'hidden' and values.get('name'):
+            self.hidden[values['name']] = values.get('value', '')
+
+    def handle_endtag(self, tag):
+        if tag == 'form':
+            self.in_login = False
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def verify_live_login(metadata, base, user, password, subject, root):
+    browser = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), NoRedirect(),
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+    def request(url, fields=None):
+        require(url.startswith(base + '/'), 'Unexpected identity origin')
+        data = None if fields is None else urllib.parse.urlencode(fields).encode('ascii')
+        try:
+            response = browser.open(urllib.request.Request(url, data=data), timeout=15)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            return response.status, response.read(), response.headers
+
+    redirect = 'http://127.0.0.1:49152/callback'
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).decode('ascii').rstrip('=')
+    state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+    fields = {'client_id': 'business-native', 'response_type': 'code', 'scope': 'openid',
+              'redirect_uri': redirect, 'state': state, 'nonce': nonce,
+              'code_challenge': challenge, 'code_challenge_method': 'S256'}
+    status, body, _ = request(metadata['authorization_endpoint'] + '?' + urllib.parse.urlencode(fields))
+    require(status == 200, 'Login page unavailable')
+    form = LoginForm()
+    form.feed(body.decode('utf-8'))
+    require(form.action is not None, 'Login form unavailable')
+    action = urllib.parse.urljoin(base, form.action)
+    status, _, headers = request(action, dict(form.hidden, username=user, password=password, credentialId=''))
+    require(status in (302, 303), 'Fixture user authentication failed')
+    target = urllib.parse.urlsplit(headers.get('Location', ''))
+    require(target._replace(query='', fragment='').geturl() == redirect, 'Unexpected login callback')
+    params = urllib.parse.parse_qs(target.query)
+    require(params.get('state') == [state] and len(params.get('code', [])) == 1, 'Invalid callback state/code')
+    token_fields = {'grant_type': 'authorization_code', 'client_id': 'business-native',
+                    'redirect_uri': redirect, 'code': params['code'][0], 'code_verifier': verifier}
+    status, body, _ = request(metadata['token_endpoint'], token_fields)
+    require(status == 200, 'Authorization code exchange failed')
+    tokens = json.loads(body)
+    require(all(tokens.get(k) for k in ('access_token', 'id_token', 'refresh_token')), 'Missing token response')
+    print('PASS: real fixture sign-in and authorization code with PKCE', flush=True)
+
+    def probe(access):
+        env = dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
+                   PROBE_ACCESS_TOKEN=access, PROBE_ID_TOKEN=tokens['id_token'],
+                   PROBE_EXPECTED_SUBJECT=subject)
+        result = subprocess.run(
+            ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+             '-c', 'Release', '--no-build', '--no-restore'],
+            cwd=root, env=env, capture_output=True, text=True, timeout=90)
+        # Never forward arbitrary subprocess output that might include credentials.
+        if result.returncode:
+            raise RuntimeError('Live API bearer probe failed (exit ' + str(result.returncode) + ')')
+        require('PASS: live Keycloak access token' in result.stdout, 'Probe did not report success')
+        print('PASS: live API middleware accepted access token and denied ID/tampered/missing tokens and business access', flush=True)
+
+    probe(tokens['access_token'])
+    status, body, _ = request(metadata['token_endpoint'], {
+        'grant_type': 'refresh_token', 'client_id': 'business-native', 'refresh_token': tokens['refresh_token']})
+    require(status == 200, 'Refresh failed')
+    refreshed = json.loads(body)
+    require(refreshed.get('refresh_token') and refreshed['refresh_token'] != tokens['refresh_token'],
+            'Refresh token was not rotated')
+    probe(refreshed['access_token'])
+    status, body, _ = request(metadata['token_endpoint'], {
+        'grant_type': 'refresh_token', 'client_id': 'business-native', 'refresh_token': tokens['refresh_token']})
+    require(status == 400 and json.loads(body).get('error') == 'invalid_grant', 'Old refresh token accepted')
+    status, body, _ = request(metadata['token_endpoint'], token_fields)
+    require(status == 400 and json.loads(body).get('error') == 'invalid_grant', 'Authorization code replay accepted')
+    print('PASS: refresh rotation, old refresh token and authorization code replay rejected', flush=True)
