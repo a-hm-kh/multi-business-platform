@@ -31,3 +31,6 @@ Run build, unit, integration, applicable end-to-end/security/regression and reco
 
 ## Observed foundation verification — 17 December 2026
 GitHub Actions run 50047779809, job 154291642045, commit 0dfe83e78414270f186de286f64fdcd27ba424b2: restore and Release build succeeded with 0 warnings and 0 errors; 10 xUnit tests passed, zero failed/skipped. Compose startup, all six smoke-check groups and disposable cleanup passed. Prior runner failures were caused by billing/startup restrictions, which were bypassed by the owner's change to public visibility. Foundation slice gate passed, not the entire Phase 1 gate. Identity policy PR #2 runs the same regression suite with additional tests; no actual authentication or tenant isolation is verified by policy-only tests.
+
+## Identity access policy verification
+Run 50050360533 (job 154294920020), PR #2 head 2e23905242512aa7219a0bedb214ea6d15b3b9a0: Release build succeeded with 0 errors/warnings; 38 unit cases passed, 0 failed/skipped; all six original PostgreSQL/API smoke groups and cleanup passed. Pull request run 50050393303 and post-merge runs 50050975932/50050868947 also concluded success. PR #2 merged. This verifies policy logic and foundation regression, not live login or isolated tenant DB access. Registry migration tests are under draft PR #3, with push/PR runs 50051262623 and 50051273059; full results pending.
