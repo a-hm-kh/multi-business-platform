@@ -39,7 +39,20 @@
       "attributes": {
         "pkce.code.challenge.method": "S256"
       },
-      "fullScopeAllowed": false
+      "fullScopeAllowed": false,
+      "protocolMappers": [
+        {
+          "name": "business-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "platform-business-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
     }
   ]
 }
