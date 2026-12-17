@@ -26,6 +26,8 @@ internal sealed class ControlDbContext : DbContext
     public DbSet<OrganizationMembershipRecord> Memberships => Set<OrganizationMembershipRecord>();
     public DbSet<CustomerSessionRecord> CustomerSessions => Set<CustomerSessionRecord>();
 
+    public DbSet<ExternalIdentityRecord> ExternalIdentities => Set<ExternalIdentityRecord>();
+
     protected override void OnModelCreating(ModelBuilder model)
     {
         model.HasDefaultSchema("control");
@@ -90,5 +92,15 @@ internal sealed class ControlDbContext : DbContext
         sessions.Property(x => x.RevokedAt).HasColumnName("revoked_at");
         sessions.HasOne<OrganizationMembershipRecord>().WithMany()
             .HasForeignKey(x => new { x.AccountId, x.OrganizationId }).OnDelete(DeleteBehavior.Restrict);
+        var external = model.Entity<ExternalIdentityRecord>();
+        external.ToTable("external_identities").HasKey(x => new { x.Issuer, x.Subject });
+        external.Property(x => x.Issuer).HasColumnName("issuer").UseCollation("C");
+        external.Property(x => x.Subject).HasColumnName("subject").UseCollation("C");
+        external.Property(x => x.AccountId).HasColumnName("account_id");
+        external.Property(x => x.IsActive).HasColumnName("is_active");
+        external.Property(x => x.LinkedAt).HasColumnName("linked_at");
+        external.HasIndex(x => x.AccountId);
+        external.HasOne<IdentityAccountRecord>().WithMany().HasForeignKey(x => x.AccountId)
+            .OnDelete(DeleteBehavior.Restrict);
     }
 }
