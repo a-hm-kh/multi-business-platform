@@ -37,3 +37,6 @@ Run 50050360533 (job 154294920020), PR #2 head 2e23905242512aa7219a0bedb214ea6d1
 
 ## Identity registry verification
 PR #3 push 50051262623 and pull request 50051273059 both succeeded. Each: 38 unit tests passed, zero failed/skipped; Release build 0 warnings/errors; seven smoke groups passed including actual PostgreSQL composite membership foreign key, time constraints, inactive defaults, duplicate and referenced membership restrictions, runtime write denial and rollback; cleanup passed. Merged as 2c5f55d70363dc992fb9b832a68a7cfbaf959a6a. This does not verify live login or independent tenant databases. CI maintenance warning remains for Node 20 action versions.
+
+## Keycloak infrastructure verification
+PR #4 runs 50054836762 and 50054867222 passed both jobs: 38 unit cases, seven foundation smoke groups, five Keycloak runtime groups (including cleanup). Merged f6ee32375c235e25681d2258d175ac49077114c6. No successful user login or API bearer integration claimed yet. PR #5 adds signed synthetic token middleware tests and keeps all previous runtime checks; results pending.
