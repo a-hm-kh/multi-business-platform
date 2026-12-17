@@ -12,6 +12,7 @@ public static class CustomerBearerAuthentication
     public const string Scheme = "CustomerBearer";
     public const string Audience = "platform-business-api";
     public const string NativeClient = "business-native";
+    public const string IdentityOnlyPolicy = "VerifiedExternalIdentityOnly";
 
     public static void AddCustomerBearerAuthentication(this IServiceCollection services, string? authority)
     {
@@ -73,9 +74,15 @@ public static class CustomerBearerAuthentication
                 }
             };
         });
-        services.AddAuthorizationBuilder().SetFallbackPolicy(
-            new Microsoft.AspNetCore.Authorization.AuthorizationPolicyBuilder(Scheme)
-                .RequireAuthenticatedUser().Build());
+        // A verified external identity is insufficient for business authorization.
+        // Undeclared routes and bare RequireAuthorization() remain closed until the
+        // internal account/session/membership/branch/permission chain exists.
+        var deny = new Microsoft.AspNetCore.Authorization.AuthorizationPolicyBuilder(Scheme)
+            .RequireAuthenticatedUser().RequireAssertion(_ => false).Build();
+        services.AddAuthorizationBuilder()
+            .SetDefaultPolicy(deny).SetFallbackPolicy(deny)
+            .AddPolicy(IdentityOnlyPolicy, policy => policy.AddAuthenticationSchemes(Scheme)
+                .RequireAuthenticatedUser());
     }
 
     public static VerifiedExternalIdentity? GetVerifiedIdentity(ClaimsPrincipal principal)
