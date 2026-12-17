@@ -40,3 +40,6 @@ PR #3 push 50051262623 and pull request 50051273059 both succeeded. Each: 38 uni
 
 ## Keycloak infrastructure verification
 PR #4 runs 50054836762 and 50054867222 passed both jobs: 38 unit cases, seven foundation smoke groups, five Keycloak runtime groups (including cleanup). Merged f6ee32375c235e25681d2258d175ac49077114c6. No successful user login or API bearer integration claimed yet. PR #5 adds signed synthetic token middleware tests and keeps all previous runtime checks; results pending.
+
+## Bearer middleware verification
+PR #5: push 50056482681 and PR 50056493796 passed; 63 unit/middleware tests (25 new), 0 failed/skipped, 0 build warnings/errors, seven foundation smoke groups and five Keycloak runtime groups. Security audit originally failed on Microsoft.Bcl.Cryptography 10.0.2; pin to 10.0.16 passed restore without suppression. Updated deprecated test host to WebApplication. Merged f4f2879a87a882bf337e3f8bbf1a058e3a34441e. Signed synthetic tokens in middleware tests; actual live token exchange verification started in PR #6, not yet verified.
