@@ -12,7 +12,7 @@ internal static class FoundationEndpoints
         {
             context.Response.Headers.CacheControl = "no-store";
             return TypedResults.Ok(new HealthResponse("healthy"));
-        }).WithName("Liveness");
+        }).WithName("Liveness").AllowAnonymous();
 
         app.MapGet("/health/ready", async (HttpContext context, HealthCheckService checks,
             CancellationToken cancellationToken) =>
@@ -22,6 +22,6 @@ internal static class FoundationEndpoints
             var ready = report.Status == HealthStatus.Healthy;
             return Results.Json(new HealthResponse(ready ? "healthy" : "unhealthy"),
                 statusCode: ready ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable);
-        }).WithName("Readiness").Produces<HealthResponse>(200).Produces<HealthResponse>(503);
+        }).WithName("Readiness").Produces<HealthResponse>(200).Produces<HealthResponse>(503).AllowAnonymous();
     }
 }
