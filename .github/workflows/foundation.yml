@@ -17,12 +17,13 @@ jobs:
       - run: dotnet restore Platform.slnx
       - run: dotnet build Platform.slnx -c Release --no-restore
       - run: dotnet test Platform.slnx -c Release --no-build --no-restore
-      - run: python3 scripts/setup-dev.py
+      - id: setup_dev
+        run: python3 scripts/setup-dev.py
       - run: docker compose config --quiet
       - run: docker compose up -d --build
       - run: python3 scripts/smoke-test.py
       - name: Remove disposable CI containers and volumes
-        if: always()
+        if: always() && steps.setup_dev.outcome == 'success'
         run: docker compose down -v --remove-orphans
 
   identity-infrastructure:
