@@ -1,0 +1,18 @@
+Foundation 0.2 — executed verification (local sandbox)
+Python 3.13.5
+PASS: 2 JSON files parse
+PASS: 4 XML build/solution files parse; solution projects exist
+PASS: Compose and workflow YAML parse; static local binding and migration dependency assertions
+PASS: Python setup and smoke scripts compile to bytecode (syntax only for smoke)
+PASS: PostgreSQL bootstrap shell syntax (SQL not executed)
+PASS: actual Python secret generation; 3 distinct 256-bit hex values, mode 0600, second run preserves existing file
+PASS: original PDF preserved byte-for-byte; SHA-256 9b1ab71ae826dfdb082e1ce6c0531226e393f0fa788f8c4613458d9953b25e9e
+PASS: all 572 original traceability entries unchanged
+PASS: no generated .env in source; Git ignore rule active
+BLOCKED: dotnet test Platform.slnx -c Release — executable unavailable
+BLOCKED: docker compose config --quiet — executable unavailable
+BLOCKED: psql --version — executable unavailable
+BLOCKED: pwsh --version — executable unavailable
+SDK download reachability attempt: curl exit 6
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0curl: (6) Could not resolve host: dot.net
+NOT RUN: C# build/unit tests, PostgreSQL DDL, actual HTTP/DB integration, Docker configuration validation, PowerShell script, remote CI, security review. No runtime gate passed.

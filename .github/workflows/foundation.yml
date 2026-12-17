@@ -1,0 +1,26 @@
+name: Foundation checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet restore Platform.slnx
+      - run: dotnet build Platform.slnx -c Release --no-restore
+      - run: dotnet test Platform.slnx -c Release --no-build --no-restore
+      - run: python3 scripts/setup-dev.py
+      - run: docker compose config --quiet
+      - run: docker compose up -d --build
+      - run: python3 scripts/smoke-test.py
+      - name: Remove disposable CI containers and volumes
+        if: always()
+        run: docker compose down -v --remove-orphans

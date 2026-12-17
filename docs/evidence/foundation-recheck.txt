@@ -1,0 +1,15 @@
+Foundation 0.2 — second verification attempt; no runtime gate passed.
+BLOCKED: dotnet restore Platform.slnx — executable not found
+BLOCKED: dotnet build Platform.slnx -c Release --no-restore — executable not found
+BLOCKED: dotnet test Platform.slnx -c Release --no-build --no-restore — executable not found
+BLOCKED: docker compose config --quiet — executable not found
+BLOCKED: docker compose up -d --build — executable not found
+BLOCKED: psql --version — executable not found
+SDK installer retrieval failed; direct HTTPS requests to SDK/package repositories could not resolve hosts or timed out.
+Actual verification runner preflight:
+Foundation verification 0.2 — 2026-12-17T02:17:42.589955+00:00
+GATE BLOCKED: missing executable(s): dotnet, docker
+PASS: JSON, XML and Python syntax validation (not C# compilation).
+PASS: actual Python secret setup in disposable directory, distinct 256-bit secrets, mode 0600, preserves existing file.
+PASS: source PDF unchanged byte-for-byte.
+NOT RUN: C# tests, live HTTP, database migrations, SQL privileges, outage/recovery, remote CI. The newly added runner has only been exercised through its missing-tools path here.

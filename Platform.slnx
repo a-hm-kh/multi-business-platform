@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="apps/backend/Platform.Api/Platform.Api.csproj" />
+  <Project Path="tests/Platform.Foundation.Tests/Platform.Foundation.Tests.csproj" />
+</Solution>

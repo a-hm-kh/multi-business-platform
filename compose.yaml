@@ -1,0 +1,57 @@
+# Local development only. No database port is published to the host.
+name: business-platform-dev
+services:
+  postgres:
+    image: postgres:17.12
+    environment:
+      POSTGRES_DB: platform_control
+      POSTGRES_USER: platform_bootstrap
+      POSTGRES_PASSWORD: ${PLATFORM_BOOTSTRAP_PASSWORD:?Run the secret setup script}
+      PLATFORM_MIGRATOR_PASSWORD: ${PLATFORM_MIGRATOR_PASSWORD:?Run the secret setup script}
+      PLATFORM_RUNTIME_PASSWORD: ${PLATFORM_RUNTIME_PASSWORD:?Run the secret setup script}
+    volumes:
+      - control_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/01-bootstrap.sh:/docker-entrypoint-initdb.d/01-bootstrap.sh:ro
+    networks: [database]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, platform_bootstrap, -d, platform_control]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  migrate:
+    image: postgres:17.12
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGDATABASE: platform_control
+      PGUSER: platform_migrator
+      PGPASSWORD: ${PLATFORM_MIGRATOR_PASSWORD:?Run the secret setup script}
+      PGCONNECT_TIMEOUT: '5'
+    volumes:
+      - ./database/platform/migrations:/migrations:ro
+    networks: [database]
+    command: [psql, --no-psqlrc, --set, ON_ERROR_STOP=1, --file, /migrations/0001_control_registry.sql]
+  api:
+    build:
+      context: .
+      dockerfile: apps/backend/Platform.Api/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_HTTP_PORTS: '8080'
+      ConnectionStrings__Control: Host=postgres;Database=platform_control;Username=platform_runtime;Password=${PLATFORM_RUNTIME_PASSWORD:?Run the secret setup script};SSL Mode=Disable
+    ports:
+      - '127.0.0.1:5080:8080'
+    networks: [database, frontend]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+volumes:
+  control_data:
+networks:
+  database:
+    internal: true
+  frontend: {}

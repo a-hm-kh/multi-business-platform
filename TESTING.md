@@ -1,0 +1,25 @@
+# Test strategy and phase gates
+No C# or PostgreSQL runtime tests executed yet. All phase-gate scenarios below remain pending.
+| Gate | Evidence required |
+|---|---|
+| Core | two tenants, denied cross-tenant API/storage/job/export requests; branch restrictions; revocation; owner-only branch creation; provisioning retry |
+| Ledger | balanced postings, rejected imbalance, closed period, reversal, reports reconcile, FX/rounding approved examples |
+| Stock | receipt, sale, return, transfer, waste, count, concurrent sale and valuation reconcile |
+| Restaurant | table transfer/merge/split, QR ordering, kitchen routing, recipe deduction, POS print and close |
+| Desktop | actual thermal/label printer, Arabic receipt, barcode scanner, scales, low-spec PC, signed update and network retry |
+| Admin | MFA, limited support, audit reason, license enforcement, per-tenant restore |
+| Mobile | individual sign-in, branch switch, reports, push and permission revocation |
+| Retail/supermarket | variants, UOM, weighing, barcode, high-volume checkout |
+| Pharmacy | lot/expiry, FEFO, alerts, returns, regulated scope approval |
+| E-commerce | checkout, reservation, payment callback replay, shipping, refunds and ledger reconciliation |
+| Release | security review, performance/load, restore drill, regression, bilingual UAT, real customer pilot |
+Use unit, integration (real PostgreSQL), E2E and adversarial tests. Store command, commit, environment, result and evidence. Define measurable performance/availability targets after pilot load assumptions. Each phase must be runnable, documented, reviewed and regressions passing before next phase.
+
+## Foundation 0.2 verification
+- `dotnet test Platform.slnx -c Release`: xUnit tests for missing/invalid DB configuration, privilege identity rejection, bounded timeouts, and error redaction. Written, not run here.
+- `python3 scripts/smoke-test.py`: local disposable stack checks health, OpenAPI, template registry, denied SQL write/DDL/maintenance access, migration repeat, DB outage and recovery. Written, not run here. It briefly stops the local DB.
+- `.github/workflows/foundation.yml`: restore/build/test and Compose integration suite; CI has not run.
+- See `docs/evidence/phase-1-foundation-0.2.txt` for actually executed local checks and blockers. Foundation gate remains OPEN. Runtime tests, security review, tenant isolation, restore rehearsal and other core requirements must pass before moving to the next phase.
+
+## Mandatory progression rule (founder instruction)
+Run build, unit, integration, applicable end-to-end/security/regression and recovery checks for each increment/phase; record actual results. A failed or blocked required test keeps the gate open. Fix and rerun before continuing; do not require routine founder approval after a passed gate. Major unresolved decisions and launch approvals remain separate. Static validation and test-source creation are not runtime evidence. See docs/evidence/foundation-recheck.txt.

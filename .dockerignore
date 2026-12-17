@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+**/bin
+**/obj
+**/TestResults
+**/*.pfx
+**/*.key
+**/*.pem
+docs
+*.zip

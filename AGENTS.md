@@ -1,0 +1,15 @@
+# Engineering instructions for this repository
+
+Read `PROJECT_STATUS.md`, `ARCHITECTURE.md`, `DECISIONS.md`, `REQUIREMENTS.md`, and the relevant module documents before editing. The original signed-off scope is the specification in `docs/`; preserve all requirements, including every business template. Use the existing Git history rather than recreating the project.
+
+## Current gate
+
+The foundation slice is not runtime-verified. First run the existing foundation checks (`.github/workflows/foundation.yml` or `python scripts/verify-foundation.py` on a local .NET 10 SDK / Docker Compose host). Examine actual outputs, fix defects, and repeat. Do not start identity or later features until this slice passes. Do not claim a green test result unless it was actually observed. A foundation pass is not approval of the entire core phase or production readiness.
+
+## Continuous development
+
+- Implement in small, reviewable increments following `ROADMAP.md` and documented dependencies. Routine technical choices are delegated; ask the founders only for material product, accounting, legal, commercial, cost or architecture decisions or blockers that cannot be resolved.
+- Build, run applicable unit, integration, security and regression tests; fix failures and rerun before advancing. Preserve existing behavior and test coverage; never disable a failing gate merely to get a pass.
+- Record evidence (commands, results, commit and CI run reference), known bugs, incomplete work and the exact next step in `PROJECT_STATUS.md`, `TESTING.md` and `CHANGELOG.md` as appropriate. Do not treat skipped tests as passed.
+- Use private GitHub repository, feature branches and reviewable pull requests; no force pushes, no committed credentials, no customer data, no production deployment or paid infrastructure without approval. Use disposable databases for testing. Do not bypass tenant isolation, branch permissions or financial integrity.
+- Preserve approved centralized online-only modular monolith, ASP.NET Core/.NET and PostgreSQL, separate database per organization, restaurant-first rollout with all other templates retained. Respect independent accounting/legal/security review and real device testing requirements before commercial release.
