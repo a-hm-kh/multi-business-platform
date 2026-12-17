@@ -1,9 +1,10 @@
 using Microsoft.EntityFrameworkCore;
 using Platform.Api.Foundation;
+using Platform.Api.Modules.Authentication;
 using Platform.Api.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
-// This release has no authentication or production TLS configuration. Fail closed.
+// Development only; no production TLS, account mapping or business authorization yet.
 if (!builder.Environment.IsDevelopment())
     throw new InvalidOperationException("Foundation 0.2 is restricted to Development.");
 
@@ -15,11 +16,14 @@ builder.Services.AddHealthChecks()
     .AddCheck<ControlDatabaseHealthCheck>("control-schema", timeout: TimeSpan.FromSeconds(5));
 builder.Services.AddProblemDetails();
 builder.Services.AddOpenApi();
+builder.Services.AddCustomerBearerAuthentication(builder.Configuration["Authentication:CustomerAuthority"]);
 
 var app = builder.Build();
 app.UseExceptionHandler();
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapFoundationEndpoints();
-app.MapOpenApi();
+app.MapOpenApi().AllowAnonymous();
 app.Run();
 
 public partial class Program { }
