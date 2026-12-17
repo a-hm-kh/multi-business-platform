@@ -17,11 +17,16 @@ internal sealed class ControlDatabaseHealthCheck : IHealthCheck
         // A successful network connection alone is insufficient; require the baseline schema.
         var version = await db.SchemaMigrations.AnyAsync(m => m.Version == 1 &&
             m.Name == "control_registry", cancellationToken);
-        if (!version) return HealthCheckResult.Unhealthy("Required schema migration missing.");
+        var identityVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 2 &&
+            m.Name == "identity_registry", cancellationToken);
+        if (!version || !identityVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
         // Verify read permissions and table/column mappings without returning registry data.
         await db.Organizations.Take(1).ToListAsync(cancellationToken);
         await db.TenantDatabases.Take(1).ToListAsync(cancellationToken);
         await db.Templates.Take(1).ToListAsync(cancellationToken);
+        await db.IdentityAccounts.Take(1).ToListAsync(cancellationToken);
+        await db.Memberships.Take(1).ToListAsync(cancellationToken);
+        await db.CustomerSessions.Take(1).ToListAsync(cancellationToken);
         return HealthCheckResult.Healthy();
     }
 }
