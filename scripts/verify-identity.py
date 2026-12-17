@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -14,6 +15,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+from live_identity_login import verify_live_login
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,17 +88,30 @@ def main():
     project = 'identityverify' + uuid.uuid4().hex[:12]
     # Do not let a local .env or existing Compose project affect this gate.
     with tempfile.TemporaryDirectory(prefix='identityverify-') as tmp:
-        empty_env = Path(tmp) / 'empty.env'
+        work = Path(tmp)
+        shutil.copy2(ROOT / 'compose.identity.yaml', work)
+        shutil.copytree(ROOT / 'infrastructure/keycloak', work / 'infrastructure/keycloak')
+        fixture_path = work / 'infrastructure/keycloak/realms/business-realm.json'
+        fixture = json.loads(fixture_path.read_text(encoding='utf-8'))
+        subject = str(uuid.uuid4())
+        username = 'fixture-' + uuid.uuid4().hex[:12]
+        password = secrets.token_hex(32)
+        fixture['users'] = [{'id': subject, 'username': username, 'enabled': True,
+                             'email': username + '@example.invalid', 'emailVerified': True,
+                             'firstName': 'Integration', 'lastName': 'Fixture',
+                             'requiredActions': [], 'credentials': [{'type': 'password', 'value': password, 'temporary': False}]}]
+        fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
+        empty_env = work / 'empty.env'
         empty_env.touch()
         prefix = ['docker', 'compose', '--env-file', str(empty_env), '-p', project,
-                  '-f', str(ROOT / 'compose.identity.yaml')]
+                  '-f', str(work / 'compose.identity.yaml')]
 
         def run(*args, timeout=180, check=True):
             result = subprocess.run([*prefix, *args], cwd=ROOT, env=env,
                                     capture_output=True, text=True, timeout=timeout)
             if check and result.returncode:
                 error = result.stderr
-                for secret in passwords.values():
+                for secret in [*passwords.values(), password]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -161,6 +177,7 @@ def main():
             require(result.returncode != 0 and 'permission denied' in result.stderr.lower(),
                     'Keycloak role unexpectedly accessed maintenance DB')
             print('PASS: dedicated database and non-superuser identity role')
+            verify_live_login(business, base, username, password, subject, ROOT)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
