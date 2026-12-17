@@ -53,3 +53,5 @@ PR #4 merged as f6ee32375c235e25681d2258d175ac49077114c6 after reviewing success
 
 ## Bearer middleware security gate follow-up
 Initial PR #5 restore failed NU1903 because a transitive Microsoft.Bcl.Cryptography 10.0.2 dependency is affected by GHSA-jhxf-6qff-p2jg / CVE-2026-128145. Pinned the patched 10.0.16 version without suppressing vulnerability warnings. Cleanup now runs only if the disposable environment was generated; no test gate weakened. Fixed branch head 7539c4d36a9c74e77cba041bef7d61247b6aae04, retry push run 50056331039. PR #5 remains unmerged until all required checks pass. No later slice started.
+
+Retry 50056331039 / PR run 50056342195: dependency restore passed after security pin. Build failed because .NET 10 treats deprecated WebHostBuilder/TestServer(IWebHostBuilder) diagnostics ASPDEPR004/008 as errors. Replaced test fixture with supported WebApplication builder + UseTestServer, preserving assertions. New head 02b038dfdf98a5699eaa389c67fa48acdebd60c2, retry push run 50056482681. PR #5 remains draft pending complete green checks; do not advance to live login yet.
