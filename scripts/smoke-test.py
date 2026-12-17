@@ -72,6 +72,22 @@ def identity_registry_checks():
     print('PASS: identity registry constraints, runtime read-only access and rollback')
 
 
+def external_identity_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=3")
+    assert result.returncode == 0 and result.stdout.strip() == 'external_identities'
+    result = runtime_sql("DELETE FROM control.external_identities WHERE false")
+    assert result.returncode != 0 and '42501' in result.stderr, 'Runtime external identity write unexpectedly permitted'
+    fixture = (ROOT / 'database/platform/tests/external_identities.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'External identity fixture failed: ' + result.stderr
+    result = runtime_sql('SELECT count(*) FROM control.external_identities')
+    assert result.returncode == 0 and result.stdout.strip() == '0', 'Fixture was not rolled back'
+    print('PASS: external identity constraints, exact matching, read-only access and rollback')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -95,6 +111,7 @@ def main():
     wait_status('/health/ready', 200, 'healthy')
     print('PASS: migration can be rerun')
     identity_registry_checks()
+    external_identity_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
