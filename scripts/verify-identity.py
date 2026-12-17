@@ -149,7 +149,7 @@ def main():
             status, body, _ = http(business['token_endpoint'],
                                    {'grant_type': 'password', 'client_id': 'business-native',
                                     'username': 'nonexistent-test-user', 'password': secrets.token_hex(24)})
-            require(status in (400, 401) and 'access_token' not in json.loads(body),
+            require(status in (400, 401) and json.loads(body).get('error') == 'unauthorized_client',
                     'Password grant was not denied')
             print('PASS: PKCE required, exact redirect, admin client disabled, password grant denied')
 
