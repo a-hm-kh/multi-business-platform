@@ -84,3 +84,5 @@ Created documentation and source traceability register. Recorded founder develop
 ## Verified logout integration and retention approval
 - PR #19: all CI gates passed; merged actual event-to-database revocation and concurrent retry.
 - DEC-027: founder approved security retention policy. Automatic deletion remains disabled pending safety and privacy acceptance.
+
+- PR #20: bounded logout callback processor and post-commit acknowledgement contract submitted; integration pending. Four ordered acceptance gates recorded in docs/AUTH_NEXT_GATES.md.
