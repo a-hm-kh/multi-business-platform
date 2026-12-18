@@ -79,3 +79,5 @@ PR #14 runs 50285721279 and 50285728246 passed 84 cases, zero failures/skips, 15
 
 ## Provider renewal boundary verification
 PR #15 push 50287070431 and PR 50287079832 passed 84 cases, 15 foundation/EF markers, actual accelerated provider expiration, renewal, reauthentication and logout, and cleanup. Merged e6b83406e313bc124dad6c4f263a64e19d38c9bf. PR #16 adds synthetic signed logout-token validation and negative tests; CI pending. Not yet actual Keycloak logout notification acceptance or real 24-hour operation.
+
+PR #16 first unit run 50288594453: 115 passed, 1 failed, 0 skipped. The wrong-event negative fixture failed during JWT generation (IDX11025); fixed fixture only, no security check removed or weakened. Retry final head 6ba799405f681eecf170b13d26a056ac45667e74, push 50288761388; acceptance pending.
