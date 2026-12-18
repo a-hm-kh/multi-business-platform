@@ -19,7 +19,7 @@ internal sealed class ExternalAccountResolver(ControlDbContext db)
         return await (from link in db.ExternalIdentities
                       join account in db.IdentityAccounts on link.AccountId equals account.Id
                       where link.Issuer == identity.Issuer && link.Subject == identity.Subject &&
-                            link.IsActive && account.IsActive
+                            link.IsActive && account.IsActive && account.OrganizationId != null
                       select (Guid?)account.Id).SingleOrDefaultAsync(cancellationToken);
     }
 }

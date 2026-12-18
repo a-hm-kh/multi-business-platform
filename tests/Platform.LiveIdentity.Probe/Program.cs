@@ -27,7 +27,7 @@ var expectedOrganization = RequiredId("PROBE_EXPECTED_ORGANIZATION");
 var expectedSession = RequiredId("PROBE_EXPECTED_SESSION");
 var otherOrganization = RequiredId("PROBE_OTHER_ORGANIZATION");
 var stage = Environment.GetEnvironmentVariable("PROBE_SESSION_STAGE");
-if (stage is not ("unbound" or "active" or "revoked"))
+if (stage is not ("unbound" or "active" or "revoked" or "suspended"))
     throw new InvalidOperationException("Unexpected fixture stage.");
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
@@ -98,7 +98,7 @@ try
     Console.WriteLine("PASS: live Keycloak access token, discovery/JWKS, ID token and tampering rejection, business access denied");
     var sessionPath = $"/session-probe/{expectedOrganization}";
     await Expect("/account-probe", accessToken,
-        stage == "unbound" ? HttpStatusCode.Forbidden : HttpStatusCode.NoContent);
+        stage is "unbound" or "suspended" ? HttpStatusCode.Forbidden : HttpStatusCode.NoContent);
     await Expect(sessionPath, accessToken,
         stage == "active" ? HttpStatusCode.NoContent : HttpStatusCode.Forbidden);
     await Expect($"/session-probe/{otherOrganization}", accessToken, HttpStatusCode.Forbidden);

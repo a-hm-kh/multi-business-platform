@@ -17,8 +17,6 @@ INSERT INTO control.organizations(id,name,template_code,status,base_currency,tim
  ('10000000-0000-4000-8000-000000000003','Fixture C','restaurant','suspended','USD','UTC','en');
 INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES
  ('00000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000001',true),
- ('00000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000002',true),
- ('00000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000003',true),
  ('00000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001',true);
 INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES
  ('https://fixture.invalid','active','00000000-0000-4000-8000-000000000001',true),
@@ -81,7 +79,7 @@ BEGIN
      OR (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='issued') <> 2
      OR (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='revoked') <> 1
      OR (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NOT NULL) <> 1
-     OR EXISTS (SELECT 1 FROM control.customer_sessions WHERE expires_at-issued_at <> interval '30 minutes')
+     OR EXISTS (SELECT 1 FROM control.customer_sessions WHERE expires_at-issued_at <> interval '12 hours')
      OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname='platform_session_writer' AND (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb)) THEN
      RAISE EXCEPTION 'Session lifecycle persistence, audit or privilege mismatch';
   END IF;

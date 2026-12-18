@@ -45,7 +45,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def verify_live_login(metadata, base, user, password, subject, root):
+def verify_live_login(metadata, base, user, password, subject, root, suspend_instead=False):
     # Browsers treat HTTP loopback as a trustworthy origin. Python's default
     # CookieJar does not send Secure cookies there. This exception is strictly
     # limited to the disposable test harness, never application authentication.
@@ -124,7 +124,7 @@ def verify_live_login(metadata, base, user, password, subject, root):
         print('PASS: live API middleware accepted access token and denied ID/tampered/missing tokens and business access', flush=True)
         print(f'PASS: live token internal account and session eligibility ({stage}); wrong organization denied', flush=True)
 
-    with control_fixture(root, metadata['issuer'], subject, tokens['access_token']) as (config, seed, revoke):
+    with control_fixture(root, metadata['issuer'], subject, tokens['access_token']) as (config, seed, revoke, suspend):
         probe(tokens['access_token'], config, 'unbound')
         seed()
         probe(tokens['access_token'], config, 'active')
@@ -135,8 +135,12 @@ def verify_live_login(metadata, base, user, password, subject, root):
         require(refreshed.get('refresh_token') and refreshed['refresh_token'] != tokens['refresh_token'],
                 'Refresh token was not rotated')
         probe(refreshed['access_token'], config, 'active')
-        revoke()
-        probe(refreshed['access_token'], config, 'revoked')
+        if suspend_instead:
+            suspend()
+            probe(refreshed['access_token'], config, 'suspended')
+        else:
+            revoke()
+            probe(refreshed['access_token'], config, 'revoked')
         status, body, _ = request(metadata['token_endpoint'], {
             'grant_type': 'refresh_token', 'client_id': 'business-native', 'refresh_token': tokens['refresh_token']})
         require(status == 400 and json.loads(body).get('error') == 'invalid_grant', 'Old refresh token accepted')
