@@ -34,3 +34,7 @@ Created documentation and source traceability register. Recorded founder develop
 ## Customer session binding — 18 December 2026
 - PR #8: merged after all CI checks passed; verified actual read-only account/session resolution, expiry/revocation and organization consistency in PostgreSQL.
 - PR #9: live token-to-internal-session integration checks submitted; verification pending. No new operational endpoint, session writer, or paid dependency.
+
+## Live internal session integration — 18 December 2026
+- PR #9: merged after all CI checks passed; verified real Keycloak access tokens through actual ASP.NET Core middleware and PostgreSQL account/session resolvers, including denial after internal revocation.
+- PR #10: scoped atomic session lifecycle database functions and audit submitted; CI pending. No new login role, operational endpoint or paid dependency.
