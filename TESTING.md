@@ -86,3 +86,6 @@ PR #16 corrected head 6ba799405f681eecf170b13d26a056ac45667e74: push 50288761388
 
 ## Signed logout verification
 Corrected PR #16 head 6ba799405f681eecf170b13d26a056ac45667e74 passed both 50288761388 and 50288768405 including all identity jobs. 116 cases, 15 foundation/EF markers, actual Keycloak regressions and cleanup. Merged 8bf15ecfb5658d3adf9012cb4d60d4b2337411c2. PR #17 tests live backchannel delivery and actual validator against discovery keys; CI pending. Internal revocation and durable replay not yet integrated.
+
+## Actual provider backchannel verification
+PR #17 runs 50289533646 and 50289539375 passed 116 cases, 15 foundation/EF markers and actual Keycloak backchannel delivery, live signature validation, rejection of tampered/access/ID tokens, refresh denial and disposable cleanup. Merged 88899bd96dd4267224def04a05079c9598ed0628. PR #18 adds durable receipt and atomic targeted logout SQL regression fixture; CI pending. No actual event-to-database acceptance yet.
