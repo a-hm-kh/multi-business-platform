@@ -59,3 +59,7 @@ Created documentation and source traceability register. Recorded founder develop
 ## DEC-026 implementation increment
 - PR #13 closed without merge; obsolete hard deadline rejected despite green CI.
 - PR #14 implements open-ended internal session metadata with existing finite deadlines preserved and strict short-token checks. CI pending. Provider settings unchanged; no operational writer or paid service.
+
+## Open-ended internal session verification — 18 December 2026
+- PR #14: verified and merged open-ended session metadata and short-token checks, 84 tests and 15 foundation/EF markers.
+- PR #15: actual provider timeout and renewal tests in a disposable realm submitted; CI pending. No production client or configuration change.
