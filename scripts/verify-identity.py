@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 
 from live_identity_login import verify_live_login
+from provider_renewal_boundary import verify_provider_boundary
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,6 +108,19 @@ def main():
         fixture['users'].append(dict(fixture['users'][0], id=second_subject, username=second_user,
                                      credentials=[{'type': 'password', 'value': second_password, 'temporary': False}]))
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
+        # A separate, disposable realm accelerates the real absolute timeout.
+        # Neither the business realm nor deployed configuration is modified.
+        renewal_subject = str(uuid.uuid4())
+        renewal_user = 'renewal-' + uuid.uuid4().hex[:12]
+        renewal_password = secrets.token_hex(32)
+        renewal = json.loads(json.dumps(fixture))
+        renewal.update(realm='renewal-fixture', ssoSessionIdleTimeout=45,
+                       ssoSessionMaxLifespan=45, clientSessionIdleTimeout=45,
+                       clientSessionMaxLifespan=45)
+        renewal['users'] = [dict(fixture['users'][0], id=renewal_subject, username=renewal_user,
+                                 email=renewal_user + '@example.invalid',
+                                 credentials=[{'type': 'password', 'value': renewal_password, 'temporary': False}])]
+        (fixture_path.parent / 'renewal-fixture-realm.json').write_text(json.dumps(renewal), encoding='utf-8')
         empty_env = work / 'empty.env'
         empty_env.touch()
         prefix = ['docker', 'compose', '--env-file', str(empty_env), '-p', project,
@@ -117,7 +131,7 @@ def main():
                                     capture_output=True, text=True, timeout=timeout)
             if check and result.returncode:
                 error = result.stderr
-                for secret in [*passwords.values(), password, second_password]:
+                for secret in [*passwords.values(), password, second_password, renewal_password]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -186,6 +200,8 @@ def main():
             verify_live_login(business, base, username, password, subject, ROOT)
             verify_live_login(business, base, second_user, second_password, second_subject, ROOT, suspend_instead=True)
             print('PASS: independent provider subjects and credentials with the same contact email; suspended account denied')
+            renewal_metadata = wait_json(base + '/realms/renewal-fixture/.well-known/openid-configuration')
+            verify_provider_boundary(renewal_metadata, base, renewal_user, renewal_password, renewal_subject)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
