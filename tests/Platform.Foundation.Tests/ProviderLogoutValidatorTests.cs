@@ -40,7 +40,7 @@ public sealed class ProviderLogoutValidatorTests : IDisposable
             case "numeric-sid": claims["sid"] = 123; break;
             case "nonce": claims["nonce"] = ""; break;
             case "no-events": claims.Remove("events"); break;
-            case "wrong-event": claims["events"] = new Dictionary<string, object> { ["other"] = new object() }; break;
+            case "wrong-event": claims["events"] = new Dictionary<string, object> { ["other"] = new Dictionary<string, object>() }; break;
             case "array-events": claims["events"] = new[] { ProviderLogoutValidator.EventName }; break;
             case "string-events": claims["events"] = "{}"; break;
             case "invalid-event-value": claims["events"] = new Dictionary<string, object> { [ProviderLogoutValidator.EventName] = "logout" }; break;
