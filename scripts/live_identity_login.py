@@ -45,7 +45,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def verify_live_login(metadata, base, user, password, subject, root, suspend_instead=False):
+def browser_login(metadata, base, user, password):
     # Browsers treat HTTP loopback as a trustworthy origin. Python's default
     # CookieJar does not send Secure cookies there. This exception is strictly
     # limited to the disposable test harness, never application authentication.
@@ -105,6 +105,11 @@ def verify_live_login(metadata, base, user, password, subject, root, suspend_ins
     require(status == 200, 'Authorization code exchange failed')
     tokens = json.loads(body)
     require(all(tokens.get(k) for k in ('access_token', 'id_token', 'refresh_token')), 'Missing token response')
+    return request, token_fields, tokens
+
+
+def verify_live_login(metadata, base, user, password, subject, root, suspend_instead=False):
+    request, token_fields, tokens = browser_login(metadata, base, user, password)
     def signed_time_claims(token):
         # Inspect actual provider claims in tests only; API validates the signature.
         part = token.split('.')[1]
