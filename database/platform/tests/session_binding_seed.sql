@@ -25,8 +25,8 @@ INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,ex
 SELECT ('20000000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid,
        ('00000000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid,
        ('10000000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid,
-       CASE WHEN i=8 THEN now()+interval '1 hour' ELSE now()-interval '2 hours' END,
-       CASE WHEN i=6 THEN now()-interval '1 hour' ELSE now()+interval '3 hours' END,
+       CASE WHEN i=8 THEN now()+interval '1 hour' WHEN i=1 THEN now()-interval '72 hours' ELSE now()-interval '2 hours' END,
+       CASE WHEN i=6 THEN now()-interval '1 hour' WHEN i=1 THEN NULL ELSE now()+interval '3 hours' END,
        CASE WHEN i=7 THEN now()-interval '1 minute' ELSE NULL END
 FROM generate_series(1,10) i;
 INSERT INTO control.customer_session_bindings(issuer,subject,provider_session_id,account_id,session_id)
