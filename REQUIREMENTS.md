@@ -577,3 +577,18 @@ Status: source captured; acceptance criteria preliminary; no implementation veri
 
 ## Implementation increment 0.2
 The original 572 source entries remain unchanged and Not verified. Foundation source introduces a central API, initial control registry, reference templates and runtime privilege separation; these are partial implementations, not completed acceptance criteria. No independent tenant database, customer app, accounting, or commercial requirement is marked complete. A detailed acceptance matrix remains to be expanded before implementing each affected module.
+
+## Founder-approved supplemental requirements — 18 December 2026
+These requirements supersede conflicting earlier design proposals; original SRC rows remain preserved for traceability. Approval is not evidence of implementation.
+| ID | Decision | Binding requirement | Acceptance evidence |
+|---|---|---|---|
+| AUTH-POL-01 | DEC-020 | Exactly one organization per employee/owner account; separate credentials, identities, permissions and sessions for the same person in different organizations. | DB constraint; independent provider enrollment and login test; pending |
+| AUTH-POL-02 | DEC-020 | No organization may discover/read/modify another organization's accounts or permissions; suspension/deletion isolated; server and separate tenant databases enforce isolation. | Adversarial API and two-tenant DB test; pending |
+| AUTH-POL-03 | DEC-021 | Personal accounts only; no shared accounts or unrestricted self-registration; invite or admin approval. | Enrollment/authorization test; pending |
+| AUTH-POL-04 | DEC-021 | Suspension immediately denies access and revokes all active sessions of that account in its organization. | Multi-device live token and suspension test; pending |
+| AUTH-POL-05 | DEC-021 | Multiple devices permitted; view and revoke sessions. | Session list/revoke authorization and client tests; pending |
+| AUTH-POL-06 | DEC-022 | Access token 5 minutes, secure refresh, maximum session 12 hours from authentication; refresh cannot extend deadline. | Provider and internal time-boundary tests; pending |
+| AUTH-POL-07 | DEC-022 | No idle logout, including POS. End session on manual logout, absolute expiry, suspension or revocation. | No inactivity-based expiry, long-idle/refresh boundary tests; pending |
+| AUTH-POL-08 | DEC-023 | Stronger central admin security; MFA mandatory for admin and organization owners; session management. | Separate admin/owner MFA and negative tests; pending |
+| AUTH-POL-09 | DEC-023 | Audit login, logout, session revocation and sensitive changes. | Audit completeness and access tests; pending |
+| AUTH-POL-10 | DEC-024 | Email or documented administrative recovery; audit every recovery, notify on password/recovery-data change, no undocumented MFA bypass. | Recovery, notification, MFA abuse tests; pending |
