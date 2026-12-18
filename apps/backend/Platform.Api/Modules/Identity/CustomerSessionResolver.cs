@@ -24,7 +24,8 @@ internal sealed class CustomerSessionResolver(ControlDbContext db, TimeProvider 
         ClaimsPrincipal principal, Guid requestedOrganizationId, CancellationToken cancellationToken)
     {
         var external = CustomerBearerAuthentication.GetVerifiedIdentity(principal);
-        if (external is null || requestedOrganizationId == Guid.Empty) return null;
+        if (external is null || requestedOrganizationId == Guid.Empty ||
+            !CustomerAuthenticationWindow.IsSessionCurrent(external.AuthenticatedAt, clock.GetUtcNow())) return null;
 
         // A single database statement reloads all authoritative identity and membership
         // state. No provider role, client account ID, or client session ID is trusted.
@@ -49,7 +50,8 @@ internal sealed class CustomerSessionResolver(ControlDbContext db, TimeProvider 
         var s = context.session;
         var m = context.membership;
         var o = context.organization;
-        if (!CustomerAccessPolicy.AllowsOrganization(
+        if (!CustomerAuthenticationWindow.IsSessionCurrent(external.AuthenticatedAt, clock.GetUtcNow()) ||
+            !CustomerAccessPolicy.AllowsOrganization(
                 new(a.Id, a.IsActive),
                 new(s.Id, s.AccountId, s.OrganizationId, SessionAudience.Customer, s.IssuedAt, s.ExpiresAt, s.RevokedAt),
                 new(o.Id, o.Status == "active"),
