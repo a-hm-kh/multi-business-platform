@@ -38,3 +38,7 @@ Created documentation and source traceability register. Recorded founder develop
 ## Live internal session integration — 18 December 2026
 - PR #9: merged after all CI checks passed; verified real Keycloak access tokens through actual ASP.NET Core middleware and PostgreSQL account/session resolvers, including denial after internal revocation.
 - PR #10: scoped atomic session lifecycle database functions and audit submitted; CI pending. No new login role, operational endpoint or paid dependency.
+
+## Session lifecycle database capability — 18 December 2026
+- PR #10: merged after all CI checks passed; verified atomic issue/revoke, audit and separate scoped database capability.
+- PR #11: logout-before-issuance barrier and concurrent transaction checks submitted; verification pending. No new application writer or paid dependency.
