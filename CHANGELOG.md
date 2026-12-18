@@ -92,3 +92,6 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #21: corrected recovery fixture; all CI gates passed, live HTTP outage/retry merged.
 - PR #22: bounded provider state check and test-only local/provider eligibility before delayed event receipt; CI pending. No production route or paid dependency.
+
+- PR #22: provider-aware fail-closed eligibility before delayed logout receipt verified in live fixture; merged.
+- PR #23: DEC-027 read-only retention assessment and rollback-only receipt history isolation tests submitted; CI pending. No deletion job or backup restore acceptance.
