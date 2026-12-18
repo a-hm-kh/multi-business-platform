@@ -12,7 +12,9 @@ internal sealed class ProviderLogoutReceiptWriter
 
     internal ProviderLogoutReceiptWriter(string configuration)
     {
-        var settings = new NpgsqlConnectionStringBuilder(configuration);
+        NpgsqlConnectionStringBuilder settings;
+        try { settings = new NpgsqlConnectionStringBuilder(configuration); }
+        catch (ArgumentException) { throw new InvalidOperationException("Invalid logout database configuration."); }
         if (settings.Database != "platform_control" || settings.Username != "platform_logout_runtime" ||
             string.IsNullOrWhiteSpace(settings.Host) || string.IsNullOrWhiteSpace(settings.Password))
             throw new InvalidOperationException("Dedicated logout runtime identity required.");
