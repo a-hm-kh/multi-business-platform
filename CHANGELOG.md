@@ -51,3 +51,7 @@ Created documentation and source traceability register. Recorded founder develop
 ## Independent account security — 18 December 2026
 - PR #12: verified and merged immutable organization accounts, independent provider logins, atomic multi-device suspension, audit and session policy settings.
 - PR #13: strict signed authentication-time and token lifetime checks, deterministic boundary and live refresh tests submitted; CI pending. No new business endpoint or paid dependency.
+
+## DEC-026 — continuous operational sessions
+- Founder superseded the 12-hour operational employee session cap; unrestricted start/end times, 24-hour business operation, no idle logout.
+- PR #13 CI passed but marked superseded and not merged. Revised session schema/provider renewal and acceptance tests pending.
