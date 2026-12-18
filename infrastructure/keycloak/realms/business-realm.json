@@ -5,8 +5,8 @@
   "registrationAllowed": false,
   "resetPasswordAllowed": false,
   "rememberMe": false,
-  "loginWithEmailAllowed": true,
-  "duplicateEmailsAllowed": false,
+  "loginWithEmailAllowed": false,
+  "duplicateEmailsAllowed": true,
   "bruteForceProtected": true,
   "permanentLockout": false,
   "failureFactor": 5,
@@ -18,8 +18,8 @@
   "revokeRefreshToken": true,
   "refreshTokenMaxReuse": 0,
   "accessTokenLifespan": 300,
-  "ssoSessionIdleTimeout": 1800,
-  "ssoSessionMaxLifespan": 28800,
+  "ssoSessionIdleTimeout": 43200,
+  "ssoSessionMaxLifespan": 43200,
   "passwordPolicy": "length(12) and notUsername",
   "clients": [
     {
@@ -54,5 +54,7 @@
         }
       ]
     }
-  ]
+  ],
+  "clientSessionIdleTimeout": 43200,
+  "clientSessionMaxLifespan": 43200
 }
