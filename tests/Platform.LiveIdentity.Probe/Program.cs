@@ -9,6 +9,12 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["logout"])
+{
+    await Platform.LiveIdentity.Probe.LogoutProbe.RunAsync();
+    return;
+}
+
 // Executable integration probe only. Not a production API or a user-facing endpoint.
 // No static signing keys: use the same authentication middleware as the real API.
 var authority = Environment.GetEnvironmentVariable("PROBE_AUTHORITY")
