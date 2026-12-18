@@ -9,7 +9,7 @@ public enum SessionAudience { Unknown = 0, Customer = 1, PlatformAdministration 
 public sealed record AccountAccessState(Guid AccountId, bool IsActive);
 public sealed record CustomerSessionState(
     Guid SessionId, Guid AccountId, Guid OrganizationId, SessionAudience Audience,
-    DateTimeOffset IssuedAt, DateTimeOffset ExpiresAt, DateTimeOffset? RevokedAt);
+    DateTimeOffset IssuedAt, DateTimeOffset? ExpiresAt, DateTimeOffset? RevokedAt);
 public sealed record OrganizationAccessState(Guid OrganizationId, bool IsActive);
 public sealed record MembershipAccessState(Guid AccountId, Guid OrganizationId, bool IsActive);
 
@@ -36,8 +36,9 @@ public static class CustomerAccessPolicy
         if (!account.IsActive || !organization.IsActive || !membership.IsActive ||
             session.Audience != SessionAudience.Customer || session.RevokedAt.HasValue)
             return false;
-        if (session.IssuedAt > now || session.ExpiresAt <= now ||
-            session.ExpiresAt <= session.IssuedAt)
+        // No implicit idle or duration limit. Explicit finite deadlines still fail closed.
+        if (session.IssuedAt > now || (session.ExpiresAt is { } deadline &&
+            (deadline <= now || deadline <= session.IssuedAt)))
             return false;
 
         // A request selector is never authoritative. Every identity and organization

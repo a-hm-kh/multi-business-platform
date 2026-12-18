@@ -43,8 +43,14 @@ BEGIN
     control.issue_customer_session(iss,'person-B','device3',oa) IS NOT NULL THEN
   RAISE EXCEPTION 'Cross-organization issuance accepted';
  END IF;
- IF EXISTS (SELECT 1 FROM control.customer_sessions WHERE id IN (s1,s2,s3) AND expires_at-issued_at<>interval '12 hours') THEN
-  RAISE EXCEPTION 'Session duration mismatch';
+ IF EXISTS (SELECT 1 FROM control.customer_sessions WHERE id IN (s1,s2,s3) AND expires_at IS NOT NULL) THEN
+  RAISE EXCEPTION 'New operational session unexpectedly has a fixed deadline';
+ END IF;
+ -- Simulated elapsed time; no wall-clock waiting or provider timeout claim.
+ UPDATE control.customer_sessions SET issued_at=now()-interval '72 hours' WHERE id IN (s1,s2,s3);
+ IF control.issue_customer_session(iss,'person-A','device1',oa) IS DISTINCT FROM s1 OR
+    control.issue_customer_session(iss,'person-B','device1',ob) IS DISTINCT FROM s3 THEN
+   RAISE EXCEPTION 'Open-ended sessions stopped after 72 hours';
  END IF;
  UPDATE control.identity_accounts SET is_active=false WHERE id=a;
  IF (SELECT count(*) FROM control.customer_sessions WHERE id IN (s1,s2) AND revoked_at IS NOT NULL)<>2

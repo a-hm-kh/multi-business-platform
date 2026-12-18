@@ -24,6 +24,7 @@ static Guid Session(int i) => Id("20000000", i);
 static ClaimsPrincipal Principal(string iss, string sub, string sid, string? scheme = CustomerBearerAuthentication.Scheme)
     => new(new ClaimsIdentity(new[] {
         new Claim("iss", iss), new Claim("sub", sub), new Claim("sid", sid),
+        new Claim("auth_time", DateTimeOffset.UtcNow.AddHours(-72).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)),
         new Claim("organization", Org(1).ToString()), new Claim("role", "administrator")
     }, scheme));
 
@@ -43,7 +44,7 @@ Check(await accounts.ResolveAsync(Principal(issuer, "unknown", "sid-1"), default
 Check(await accounts.ResolveAsync(Principal(issuer, "Subject-1", "sid-1", null), default) is null, "unauthenticated principal");
 Console.WriteLine("PASS: actual EF/PostgreSQL external account resolver, active state and exact identity isolation");
 
-Check(await sessions.ResolveAsync(a, Org(1), default) == new ResolvedCustomerSession(Account(1), Session(1), Org(1)), "valid session");
+Check(await sessions.ResolveAsync(a, Org(1), default) == new ResolvedCustomerSession(Account(1), Session(1), Org(1)), "valid open-ended session after 72 hours (simulated)");
 Check(await sessions.ResolveAsync(b, Org(10), default) == new ResolvedCustomerSession(Account(10), Session(10), Org(10)), "same subject and sid from another issuer");
 Check(await sessions.ResolveAsync(a, Org(10), default) is null, "other organization");
 Check(await sessions.ResolveAsync(b, Org(1), default) is null, "provider cannot grant another organization");
@@ -53,4 +54,4 @@ Check(await sessions.ResolveAsync(Principal(issuer, "Subject-1", "sid-10"), Org(
 Check(await sessions.ResolveAsync(Principal(issuer, "Subject-1", "sid-1", "OtherScheme"), Org(1), default) is null, "wrong authentication scheme");
 for (var i = 2; i <= 9; i++)
     Check(await sessions.ResolveAsync(Principal(issuer, $"Subject-{i}", $"sid-{i}"), Org(i), default) is null, $"inactive or unbound fixture {i}");
-Console.WriteLine("PASS: actual EF/PostgreSQL session resolution, revocation, expiry, future issue, membership and organization denial");
+Console.WriteLine("PASS: actual EF/PostgreSQL session resolution after simulated 72 hours, revocation, expiry, future issue, membership and organization denial");

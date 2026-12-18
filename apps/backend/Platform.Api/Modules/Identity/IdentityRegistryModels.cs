@@ -24,6 +24,6 @@ internal sealed class CustomerSessionRecord
     public Guid AccountId { get; set; }
     public Guid OrganizationId { get; set; }
     public DateTimeOffset IssuedAt { get; set; }
-    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? ExpiresAt { get; set; }
     public DateTimeOffset? RevokedAt { get; set; }
 }

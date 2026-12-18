@@ -117,6 +117,22 @@ public sealed class CustomerAccessPolicyTests
         Assert.True(CustomerAccessPolicy.AllowsOrganization(Account,
             Session with { IssuedAt = Now }, Organization, Membership, OrganizationId, Now));
 
+    [Theory]
+    [InlineData(12)]
+    [InlineData(24)]
+    [InlineData(72)]
+    [InlineData(168)]
+    public void OpenEndedSessionDoesNotExpireFromElapsedTime(int hours) =>
+        Assert.True(CustomerAccessPolicy.AllowsOrganization(Account,
+            Session with { IssuedAt = Now.AddHours(-hours), ExpiresAt = null },
+            Organization, Membership, OrganizationId, Now));
+
+    [Fact]
+    public void OldOpenEndedRevokedSessionRemainsDenied() =>
+        Assert.False(CustomerAccessPolicy.AllowsOrganization(Account,
+            Session with { IssuedAt = Now.AddDays(-3), ExpiresAt = null, RevokedAt = Now.AddHours(-1) },
+            Organization, Membership, OrganizationId, Now));
+
     [Fact]
     public void ZeroDurationSessionIsDenied() =>
         Assert.False(CustomerAccessPolicy.AllowsOrganization(Account,

@@ -105,6 +105,16 @@ def verify_live_login(metadata, base, user, password, subject, root, suspend_ins
     require(status == 200, 'Authorization code exchange failed')
     tokens = json.loads(body)
     require(all(tokens.get(k) for k in ('access_token', 'id_token', 'refresh_token')), 'Missing token response')
+    def signed_time_claims(token):
+        # Inspect actual provider claims in tests only; API validates the signature.
+        part = token.split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+        require(all(type(claims.get(k)) is int for k in ('auth_time','iat','exp')), 'Missing numeric time claims')
+        require(0 < claims['exp'] - claims['iat'] <= 300 and claims['auth_time'] <= claims['iat'],
+                'Unexpected provider token lifetime')
+        return claims['auth_time']
+
+    original_auth_time = signed_time_claims(tokens['access_token'])
     print('PASS: real fixture sign-in and authorization code with PKCE', flush=True)
 
     def probe(access, config, stage):
@@ -134,6 +144,9 @@ def verify_live_login(metadata, base, user, password, subject, root, suspend_ins
         refreshed = json.loads(body)
         require(refreshed.get('refresh_token') and refreshed['refresh_token'] != tokens['refresh_token'],
                 'Refresh token was not rotated')
+        require(signed_time_claims(refreshed['access_token']) == original_auth_time,
+                'Refresh changed original authentication time')
+        print('PASS: five-minute access token and original authentication instant preserved across refresh', flush=True)
         probe(refreshed['access_token'], config, 'active')
         if suspend_instead:
             suspend()

@@ -59,6 +59,7 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
         var claims = new Dictionary<string, object>
         {
             ["sub"] = "test-subject",
+            ["auth_time"] = new DateTimeOffset(now.AddHours(-2)).ToUnixTimeSeconds(),
             ["sid"] = "test-session",
             ["typ"] = "Bearer",
             ["azp"] = CustomerBearerAuthentication.NativeClient,
@@ -67,6 +68,12 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
         };
         switch (variation)
         {
+            case "no-auth-time": claims.Remove("auth_time"); break;
+            case "bad-auth-time": claims["auth_time"] = "invalid"; break;
+            case "duplicate-auth-time": claims["auth_time"] = new[] { 1L, 2L }; break;
+            case "future-auth-time": claims["auth_time"] = new DateTimeOffset(now.AddMinutes(2)).ToUnixTimeSeconds(); break;
+            case "auth-after-iat": claims["auth_time"] = new DateTimeOffset(now).ToUnixTimeSeconds(); break;
+            case "old-auth-time": claims["auth_time"] = new DateTimeOffset(now.AddHours(-72)).ToUnixTimeSeconds(); break;
             case "no-sub": claims.Remove("sub"); break;
             case "no-sid": claims.Remove("sid"); break;
             case "blank-sub": claims["sub"] = " "; break;
@@ -83,9 +90,9 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
             Audience = variation == "wrong-audience" ? "another-api" :
                 variation == "audience-slash" ? CustomerBearerAuthentication.Audience + "/" : CustomerBearerAuthentication.Audience,
             Claims = claims,
-            IssuedAt = now.AddMinutes(-5),
+            IssuedAt = variation == "expired" ? now.AddMinutes(-5) : now.AddMinutes(-1),
             NotBefore = variation == "future" ? now.AddMinutes(2) : now.AddMinutes(-5),
-            Expires = variation == "expired" ? now.AddMinutes(-2) : now.AddMinutes(5),
+            Expires = variation == "expired" ? now.AddMinutes(-2) : now.AddMinutes(variation == "long-token" ? 5 : 4),
             SigningCredentials = variation == "unsigned" ? null :
                 new SigningCredentials(key, variation == "wrong-algorithm" ? SecurityAlgorithms.RsaSha512 : SecurityAlgorithms.RsaSha256)
         });
@@ -98,17 +105,25 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
         return await client.SendAsync(request);
     }
 
-    [Fact]
-    public async Task ValidTokenExposesOnlyNormalizedIdentity()
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("old-auth-time")]
+    public async Task ValidTokenExposesOnlyNormalizedIdentity(string variation)
     {
         await using var server = await CreateServer();
         using var client = server.GetTestClient();
-        using var response = await Get(client, "/identity-test", Token());
+        using var response = await Get(client, "/identity-test", Token(variation));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("verified-identity-only", await response.Content.ReadAsStringAsync());
     }
 
     [Theory]
+    [InlineData("no-auth-time")]
+    [InlineData("bad-auth-time")]
+    [InlineData("duplicate-auth-time")]
+    [InlineData("future-auth-time")]
+    [InlineData("auth-after-iat")]
+    [InlineData("long-token")]
     [InlineData("wrong-key")]
     [InlineData("wrong-issuer")]
     [InlineData("wrong-audience")]
