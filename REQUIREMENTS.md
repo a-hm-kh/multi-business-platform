@@ -587,8 +587,10 @@ These requirements supersede conflicting earlier design proposals; original SRC 
 | AUTH-POL-03 | DEC-021 | Personal accounts only; no shared accounts or unrestricted self-registration; invite or admin approval. | Enrollment/authorization test; pending |
 | AUTH-POL-04 | DEC-021 | Suspension immediately denies access and revokes all active sessions of that account in its organization. | Multi-device live token and suspension test; pending |
 | AUTH-POL-05 | DEC-021 | Multiple devices permitted; view and revoke sessions. | Session list/revoke authorization and client tests; pending |
-| AUTH-POL-06 | DEC-022 | Access token 5 minutes, secure refresh, maximum session 12 hours from authentication; refresh cannot extend deadline. | Provider and internal time-boundary tests; pending |
-| AUTH-POL-07 | DEC-022 | No idle logout, including POS. End session on manual logout, absolute expiry, suspension or revocation. | No inactivity-based expiry, long-idle/refresh boundary tests; pending |
+| AUTH-POL-06 | DEC-022, DEC-026 | Access token 5 minutes, secure refresh; ordinary employee operational sessions have no mandatory 12-hour or fixed wall-clock logout. | Provider renewal and token boundary tests; pending |
+| AUTH-POL-07 | DEC-026 | No idle logout including POS; ordinary operational sessions open-ended, end on manual logout, authorized revocation, suspension or loss of valid security credentials. | Long-idle, beyond-12-hour and revocation tests; pending |
 | AUTH-POL-08 | DEC-023 | Stronger central admin security; MFA mandatory for admin and organization owners; session management. | Separate admin/owner MFA and negative tests; pending |
 | AUTH-POL-09 | DEC-023 | Audit login, logout, session revocation and sensitive changes. | Audit completeness and access tests; pending |
 | AUTH-POL-10 | DEC-024 | Email or documented administrative recovery; audit every recovery, notify on password/recovery-data change, no undocumented MFA bypass. | Recovery, notification, MFA abuse tests; pending |
+
+| AUTH-POL-11 | DEC-026 | No fixed shift hours; 24-hour continuous operation and consecutive individually identified employee shifts. Authentication renewal, employee switch or logout does not automatically close cash shifts, interrupt other users or post transactions. | Multi-shift, overnight and authentication interruption continuity tests; pending |
