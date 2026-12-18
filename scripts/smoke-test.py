@@ -9,6 +9,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from session_logout_checks import verify_logout_barrier
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = 'http://127.0.0.1:5080'
@@ -182,6 +183,7 @@ def main():
     external_identity_checks()
     session_binding_checks()
     session_lifecycle_checks()
+    verify_logout_barrier(ROOT)
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
