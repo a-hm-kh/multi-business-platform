@@ -100,6 +100,12 @@ def main():
                              'email': username + '@example.invalid', 'emailVerified': True,
                              'firstName': 'Integration', 'lastName': 'Fixture',
                              'requiredActions': [], 'credentials': [{'type': 'password', 'value': password, 'temporary': False}]}]
+        # Same contact email, distinct provider subjects and credentials; no global identity linking.
+        second_subject = str(uuid.uuid4())
+        second_user = 'fixture-' + uuid.uuid4().hex[:12]
+        second_password = secrets.token_hex(32)
+        fixture['users'].append(dict(fixture['users'][0], id=second_subject, username=second_user,
+                                     credentials=[{'type': 'password', 'value': second_password, 'temporary': False}]))
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
         empty_env = work / 'empty.env'
         empty_env.touch()
@@ -111,7 +117,7 @@ def main():
                                     capture_output=True, text=True, timeout=timeout)
             if check and result.returncode:
                 error = result.stderr
-                for secret in [*passwords.values(), password]:
+                for secret in [*passwords.values(), password, second_password]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -178,6 +184,8 @@ def main():
                     'Keycloak role unexpectedly accessed maintenance DB')
             print('PASS: dedicated database and non-superuser identity role')
             verify_live_login(business, base, username, password, subject, ROOT)
+            verify_live_login(business, base, second_user, second_password, second_subject, ROOT, suspend_instead=True)
+            print('PASS: independent provider subjects and credentials with the same contact email; suspended account denied')
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
