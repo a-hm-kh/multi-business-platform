@@ -58,3 +58,6 @@ PR #8 runs 50276729660 and 50276738331 passed: 63 cases, no failures or skips, n
 
 ## Live session integration verification
 PR #9 push 50277598535 and PR 50277609470 passed: 63 unit cases, all 11 foundation/EF markers and live Keycloak/ASP.NET Core/EF tests for missing, active, refreshed and revoked session bindings, organization rejection, invalid token and replay rejection and disposable cleanup. Merged b05657357e56ff5bd5994c95831289d5a5f463d9. PR #10 adds PostgreSQL lifecycle functions and rollback tests under scoped writer role; CI pending. No endpoint or full session lifecycle accepted yet.
+
+## Session lifecycle database verification
+PR #10 push 50278407039 and PR 50278415743 passed 63 cases, 12 foundation/EF smoke markers including atomic issue/revoke, idempotency, audit and role restrictions, and existing live Keycloak checks. Merged c8c39311a385286435285163c31e0b961d5b7c97. PR #11 adds actual concurrent transaction tests and logout-before-issuance barrier; CI pending. No provider logout event verification or delivery, application writer or production policy approved by these tests.
