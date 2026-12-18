@@ -61,3 +61,6 @@ PR #9 push 50277598535 and PR 50277609470 passed: 63 unit cases, all 11 foundati
 
 ## Session lifecycle database verification
 PR #10 push 50278407039 and PR 50278415743 passed 63 cases, 12 foundation/EF smoke markers including atomic issue/revoke, idempotency, audit and role restrictions, and existing live Keycloak checks. Merged c8c39311a385286435285163c31e0b961d5b7c97. PR #11 adds actual concurrent transaction tests and logout-before-issuance barrier; CI pending. No provider logout event verification or delivery, application writer or production policy approved by these tests.
+
+## Logout barrier verification and approved account policy
+PR #11 runs 50279184804 and 50279192297 passed: 63 cases, 14 foundation/EF markers including real concurrent issue/logout, audit, cleanup, and all live Keycloak checks. Merged 1fde0d52e057af84e32f3bc6ee1526c5cd299cc3. PR #12 adds migration 0007 and tests for DEC-020–025, single immutable organization scope, multi-device revocation on suspension and unrelated account unaffected, real distinct provider identities with same contact email, live suspended-token denial. CI pending. No end-to-end twelve-hour authentication deadline or complete account/recovery/MFA/tenant authorization acceptance yet.
