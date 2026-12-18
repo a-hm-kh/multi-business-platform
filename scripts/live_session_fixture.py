@@ -123,7 +123,31 @@ has_table_privilege('platform_logout_runtime','control.customer_sessions','UPDAT
 has_table_privilege('platform_logout_runtime','control.provider_logout_receipts','SELECT');""")
                 if privileges != 't|f|f|f|f':
                     raise RuntimeError('Logout fixture writer privileges not isolated')
-            yield config, seed, revoke, suspend
+            def set_database_available(available):
+                if available:
+                    run('up', '-d', '--wait', 'postgres', timeout=300)
+                    # Docker may reallocate a random published port after restart.
+                    address = run('port', 'postgres', '5432')
+                    new_host, new_port = address.rsplit(':', 1)
+                    if new_host != '127.0.0.1' or not new_port.isdecimal():
+                        raise RuntimeError('Unexpected recovered database binding')
+                    config['PROBE_CONTROL_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={new_port};Database=platform_control;Username=platform_runtime;Password={passwords["PLATFORM_RUNTIME_PASSWORD"]};SSL Mode=Disable')
+                    config['PROBE_LOGOUT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={new_port};Database=platform_control;Username=platform_logout_runtime;Password={writer_password};SSL Mode=Disable')
+                    recovered = sql("""SELECT
+ (SELECT count(*) FROM control.customer_sessions WHERE id=:'session' AND revoked_at IS NULL),
+ (SELECT count(*) FROM control.provider_logout_receipts);""")
+                    if recovered != '1|0':
+                        raise RuntimeError('Database restart did not preserve active session and empty receipts')
+                    print('PASS: database restart preserved active session and no receipt; loopback connection refreshed', flush=True)
+                else:
+                    run('stop', 'postgres')
+
+            if with_receipt_writer:
+                yield config, seed, revoke, suspend, set_database_available
+            else:
+                yield config, seed, revoke, suspend
             if with_receipt_writer:
                 counts = sql("""SELECT
  (SELECT count(*) FROM control.provider_logout_receipts WHERE issuer=:'issuer' AND subject=:'subject' AND provider_session_id=:'sid'),

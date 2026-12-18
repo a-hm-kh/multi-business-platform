@@ -42,12 +42,16 @@ def verify_live_logout(metadata, base, user, password, subject, root, receiver):
             ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
              '-c', 'Release', '--no-build', '--no-restore'],
             cwd=root, env=env, capture_output=True, text=True, timeout=90)
-        require(result.returncode == 0 and
-                f'PASS: live token internal account and session eligibility ({stage})' in result.stdout,
-                'Live internal logout eligibility probe failed: ' + stage)
+        if result.returncode or f'PASS: live token internal account and session eligibility ({stage})' not in result.stdout:
+            # Only allowlisted markers, no arbitrary subprocess output or secrets.
+            import re
+            match = re.search(r'Unexpected probe status: (\d{3}); expected (\d{3})\.', result.stderr)
+            detail = ('; HTTP ' + match[1] + ' expected ' + match[2]) if match else ''
+            raise RuntimeError('Live internal logout eligibility probe failed: ' + stage + detail)
+
         print(f'PASS: live access token internal session eligibility ({stage})', flush=True)
 
-    with control_fixture(root, metadata['issuer'], subject, tokens['access_token'], with_receipt_writer=True) as (config, seed, _, _):
+    with control_fixture(root, metadata['issuer'], subject, tokens['access_token'], with_receipt_writer=True) as (config, seed, _, _, set_database_available):
         seed()
         probe('active', config)
         status, _, _ = request(metadata['end_session_endpoint'], {
@@ -66,12 +70,30 @@ def verify_live_logout(metadata, base, user, password, subject, root, receiver):
                    PROBE_LOGOUT_TOKEN=body.decode('ascii'), PROBE_EXPECTED_SUBJECT=subject,
                    PROBE_EXPECTED_SID=identity[2], PROBE_ACCESS_TOKEN=tokens['access_token'],
                    PROBE_ID_TOKEN=tokens['id_token'], **config)
-        result = subprocess.run(
-            ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
-             '-c', 'Release', '--no-build', '--no-restore', '--', 'logout'],
-            cwd=root, env=env, capture_output=True, text=True, timeout=90)
+        def invoke(mode):
+            return subprocess.run(
+                ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                 '-c', 'Release', '--no-build', '--no-restore', '--', mode],
+                cwd=root, env=dict(env, **config), capture_output=True, text=True, timeout=90)
+
+        # Real outage: provider event has been delivered but the database is stopped.
+        # The callback must not acknowledge it. Resume with the same signed event.
+        set_database_available(False)
+        try:
+            failed = invoke('logout-unavailable')
+            require(failed.returncode == 0 and
+                    'PASS: actual logout HTTP request returns 503 during database outage' in failed.stdout,
+                    'Logout HTTP outage check failed')
+            print('PASS: actual logout HTTP request returns 503 during database outage; invalid tokens rejected', flush=True)
+        finally:
+            set_database_available(True)
+        probe('active', config)
+        result = invoke('logout')
         require(result.returncode == 0, 'Live signed logout validation failed (exit ' + str(result.returncode) + ')')
         require('PASS: live Keycloak logout event validated' in result.stdout, 'Missing live logout validation evidence')
+        require('PASS: actual logout HTTP callback committed concurrent and repeated deliveries' in result.stdout,
+                'Missing live HTTP callback evidence')
+        print('PASS: actual logout HTTP callback committed concurrent and repeated deliveries before 200 acknowledgement', flush=True)
         require('PASS: actual verified logout applied by scoped writer' in result.stdout, 'Missing live database writer evidence')
         print('PASS: actual verified logout applied by scoped writer with concurrent and repeated delivery', flush=True)
         probe('revoked', config)
