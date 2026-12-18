@@ -10,6 +10,7 @@ internal sealed record RetentionEvidence(
     bool LegalHoldStatusKnown = false,
     bool UnderHold = false,
     bool ReplayProtectionVerified = false,
+    bool DenialStatePreserved = false,
     bool ProviderCredentialsUnusable = false,
     bool ReissuePrevented = false,
     bool DelayedDeliveryReconciled = false,
@@ -35,7 +36,7 @@ internal static class SecurityRecordRetentionPolicy
 
         return kind switch
         {
-            SecurityRecordClass.LogoutReceipt when oldEnough && replaySafe
+            SecurityRecordClass.LogoutReceipt when oldEnough && replaySafe && evidence.DenialStatePreserved
                 => RetentionDisposition.PurgeCandidate,
             SecurityRecordClass.SecurityAudit when auditDeadlineReached &&
                 evidence.EncryptedArchiveVerified && evidence.BackupRestoreReconciled
