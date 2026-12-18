@@ -9,9 +9,9 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
-if (args is ["logout"])
+if (args is ["logout"] or ["logout-unavailable"])
 {
-    await Platform.LiveIdentity.Probe.LogoutProbe.RunAsync();
+    await Platform.LiveIdentity.Probe.LogoutProbe.RunAsync(args[0] == "logout-unavailable");
     return;
 }
 
