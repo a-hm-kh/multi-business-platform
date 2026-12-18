@@ -97,3 +97,5 @@ PR #18 runs 50290366295 and 50290373559 passed 116 cases, all 16 foundation/EF m
 PR #19 runs 50291355379 and 50291365266 passed 122 cases, 16 foundation/EF markers and actual signed event through scoped writer with four concurrent deliveries plus retry, one receipt/barrier/audit and still-valid token denied after revocation. Merged 9213187d2aa23feb5a40ff3b428f4c9f310e7ffb. DEC-027 approved; purge, archive, holds and restore tests remain pending.
 
 PR #20 head 88bfd738321ce135bd276a06a15b31e3682b3834, runs 50293015321 and 50293024387: builds and unit steps passed; integration pending. Tests added for malformed/oversize requests, validation before persistence, delayed commit acknowledgement, dependency failure and cancellation. Do not merge before both runs complete successfully.
+
+PR #20 runs 50293015321 and 50293024387 passed 143 cases, 16 foundation/EF markers and actual provider regressions; merged a2edfdc63f042ce693ef33df6ee1a611edfbbfc7. PR #21 runs 50293809233 and 50293819104 pending; real HTTP callback, actual database outage and retry tests.
