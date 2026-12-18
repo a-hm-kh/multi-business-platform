@@ -18,6 +18,7 @@ import uuid
 
 from live_identity_login import verify_live_login
 from provider_renewal_boundary import verify_provider_boundary
+from live_provider_logout import verify_live_logout
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,6 +108,11 @@ def main():
         second_password = secrets.token_hex(32)
         fixture['users'].append(dict(fixture['users'][0], id=second_subject, username=second_user,
                                      credentials=[{'type': 'password', 'value': second_password, 'temporary': False}]))
+        # Backchannel URL exists only in this temporary realm import. The
+        # receiver is disposable, memory-only and publishes only to loopback.
+        native = next(client for client in fixture['clients'] if client['clientId'] == 'business-native')
+        native['attributes']['backchannel.logout.url'] = 'http://logout-receiver:8080/backchannel'
+        native['attributes']['backchannel.logout.session.required'] = 'true'
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
         # A separate, disposable realm accelerates the real absolute timeout.
         # Neither the business realm nor deployed configuration is modified.
@@ -117,14 +123,33 @@ def main():
         renewal.update(realm='renewal-fixture', ssoSessionIdleTimeout=45,
                        ssoSessionMaxLifespan=45, clientSessionIdleTimeout=45,
                        clientSessionMaxLifespan=45)
+        for client in renewal['clients']:
+            client.get('attributes', {}).pop('backchannel.logout.url', None)
+            client.get('attributes', {}).pop('backchannel.logout.session.required', None)
         renewal['users'] = [dict(fixture['users'][0], id=renewal_subject, username=renewal_user,
                                  email=renewal_user + '@example.invalid',
                                  credentials=[{'type': 'password', 'value': renewal_password, 'temporary': False}])]
         (fixture_path.parent / 'renewal-fixture-realm.json').write_text(json.dumps(renewal), encoding='utf-8')
+        shutil.copy2(ROOT / 'tests/identity-fixtures/logout_receiver.py', work)
+        override = work / 'logout.override.yaml'
+        override.write_text("""services:
+  logout-receiver:
+    image: python:3.13-slim
+    command: ["python", "-B", "/fixture/receiver.py"]
+    user: "65534:65534"
+    read_only: true
+    volumes:
+      - ./logout_receiver.py:/fixture/receiver.py:ro
+    ports:
+      - "127.0.0.1::8080"
+    networks: [identity-front]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+""", encoding='utf-8')
         empty_env = work / 'empty.env'
         empty_env.touch()
         prefix = ['docker', 'compose', '--env-file', str(empty_env), '-p', project,
-                  '-f', str(work / 'compose.identity.yaml')]
+                  '-f', str(work / 'compose.identity.yaml'), '-f', str(override)]
 
         def run(*args, timeout=180, check=True):
             result = subprocess.run([*prefix, *args], cwd=ROOT, env=env,
@@ -202,6 +227,10 @@ def main():
             print('PASS: independent provider subjects and credentials with the same contact email; suspended account denied')
             renewal_metadata = wait_json(base + '/realms/renewal-fixture/.well-known/openid-configuration')
             verify_provider_boundary(renewal_metadata, base, renewal_user, renewal_password, renewal_subject)
+            address = run('port', 'logout-receiver', '8080').stdout.strip()
+            host, port = address.rsplit(':', 1)
+            require(host == '127.0.0.1' and port.isdecimal(), 'Unexpected logout receiver binding')
+            verify_live_logout(business, base, username, password, subject, ROOT, 'http://' + address)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
