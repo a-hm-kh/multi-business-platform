@@ -12,7 +12,7 @@ import uuid
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -62,8 +62,8 @@ def control_fixture(root, issuer, subject, token):
             return result.stdout.strip()
 
         def sql(statement):
-            run('exec', '-T', 'postgres', 'sh', '-ec',
-                'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1 "$@"',
+            return run('exec', '-T', 'postgres', 'sh', '-ec',
+                'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1 -Atq "$@"',
                 'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
                 '-v', 'account=' + account, '-v', 'org=' + org, '-v', 'session=' + session,
                 '-v', 'other_org=' + other_org, input_text=statement)
@@ -102,7 +102,37 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if with_receipt_writer:
+                # The login role exists only inside this uniquely named disposable
+                # test database. It cannot issue sessions or change tables directly.
+                writer_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_logout_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{writer_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_logout_runtime;
+GRANT USAGE ON SCHEMA control TO platform_logout_runtime;
+GRANT EXECUTE ON FUNCTION control.apply_provider_logout_event(text,text,text,text) TO platform_logout_runtime;
+COMMIT;""")
+                config['PROBE_LOGOUT_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_logout_runtime;Password={writer_password};SSL Mode=Disable')
+                privileges = sql("""SELECT has_function_privilege('platform_logout_runtime','control.apply_provider_logout_event(text,text,text,text)','EXECUTE'),
+has_function_privilege('platform_logout_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_logout_runtime','control.record_provider_logout(text,text,text)','EXECUTE'),
+has_table_privilege('platform_logout_runtime','control.customer_sessions','UPDATE'),
+has_table_privilege('platform_logout_runtime','control.provider_logout_receipts','SELECT');""")
+                if privileges != 't|f|f|f|f':
+                    raise RuntimeError('Logout fixture writer privileges not isolated')
             yield config, seed, revoke, suspend
+            if with_receipt_writer:
+                counts = sql("""SELECT
+ (SELECT count(*) FROM control.provider_logout_receipts WHERE issuer=:'issuer' AND subject=:'subject' AND provider_session_id=:'sid'),
+ (SELECT count(*) FROM control.provider_session_logout_barriers WHERE issuer=:'issuer' AND subject=:'subject' AND provider_session_id=:'sid'),
+ (SELECT count(*) FROM control.session_lifecycle_audit WHERE session_id=:'session' AND event_type='revoked'),
+ (SELECT count(*) FROM control.customer_sessions WHERE id=:'session' AND revoked_at IS NOT NULL);""")
+                if counts != '1|1|1|1':
+                    raise RuntimeError('Concurrent live logout receipt, barrier and audit mismatch')
+                print('PASS: one durable receipt, logout barrier and revocation audit after concurrent retries; scoped writer privileges', flush=True)
         finally:
             run('down', '-v', '--remove-orphans')
             print('PASS: disposable live control database removed', flush=True)
