@@ -49,3 +49,6 @@ PR #6 initial runs 50057363358 and 50057398285: build and 63 tests passed; all s
 
 ## Live login verification passed
 PR #6 runs 50058319695 and 50058327250 both passed: 63 cases, seven foundation smoke groups, actual Keycloak browser-protocol login and authorization code with PKCE, access-token verification against live JWKS, ID/tampered/missing token rejection, default-deny business access, refresh rotation and replay denial, restart and cleanup. Merged 1a2b9cd6ed564273f23473493e61280df96fd6a4. PR #7 adds real PostgreSQL external identity mapping constraint tests; complete CI and resolver functional tests remain pending.
+
+## External identity mapping verification
+PR #7 runs 50059308847 and 50059321929 passed 63 cases and all eight foundation smoke groups, including exact issuer/subject PostgreSQL constraints, runtime write denial and rollback; live Keycloak login/refresh/replay and cleanup passed. Merged 802f3622027bc29b8e1165c60882685b3445c957. PR #8 adds a real EF account/session resolver probe against seeded disposable PostgreSQL with synthetic normalized principals, plus binding constraints and fixture cleanup. Its CI remains pending; do not claim live-token-to-session integration or full authorization yet.
