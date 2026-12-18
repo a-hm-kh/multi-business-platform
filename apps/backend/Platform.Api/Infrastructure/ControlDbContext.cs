@@ -28,6 +28,8 @@ internal sealed class ControlDbContext : DbContext
 
     public DbSet<ExternalIdentityRecord> ExternalIdentities => Set<ExternalIdentityRecord>();
 
+    public DbSet<CustomerSessionBindingRecord> CustomerSessionBindings => Set<CustomerSessionBindingRecord>();
+
     protected override void OnModelCreating(ModelBuilder model)
     {
         model.HasDefaultSchema("control");
@@ -102,5 +104,20 @@ internal sealed class ControlDbContext : DbContext
         external.HasIndex(x => x.AccountId);
         external.HasOne<IdentityAccountRecord>().WithMany().HasForeignKey(x => x.AccountId)
             .OnDelete(DeleteBehavior.Restrict);
+        var bindings = model.Entity<CustomerSessionBindingRecord>();
+        bindings.ToTable("customer_session_bindings").HasKey(x => new { x.Issuer, x.Subject, x.ProviderSessionId });
+        bindings.Property(x => x.Issuer).HasColumnName("issuer").UseCollation("C");
+        bindings.Property(x => x.Subject).HasColumnName("subject").UseCollation("C");
+        bindings.Property(x => x.ProviderSessionId).HasColumnName("provider_session_id").UseCollation("C");
+        bindings.Property(x => x.AccountId).HasColumnName("account_id");
+        bindings.Property(x => x.SessionId).HasColumnName("session_id");
+        bindings.Property(x => x.CreatedAt).HasColumnName("created_at");
+        bindings.HasIndex(x => x.SessionId).IsUnique();
+        bindings.HasOne<ExternalIdentityRecord>().WithMany()
+            .HasForeignKey(x => new { x.Issuer, x.Subject, x.AccountId })
+            .HasPrincipalKey(x => new { x.Issuer, x.Subject, x.AccountId }).OnDelete(DeleteBehavior.Restrict);
+        bindings.HasOne<CustomerSessionRecord>().WithMany()
+            .HasForeignKey(x => new { x.SessionId, x.AccountId })
+            .HasPrincipalKey(x => new { x.Id, x.AccountId }).OnDelete(DeleteBehavior.Restrict);
     }
 }
