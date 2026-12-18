@@ -76,3 +76,6 @@ PR #13 closed unmerged. PR #14 final head d6ec57e688f8f9a6487a8044dec805094f2d23
 
 ## Open-ended internal session verification
 PR #14 runs 50285721279 and 50285728246 passed 84 cases, zero failures/skips, 15 foundation/EF markers and all live Keycloak checks. Merged 053aaefe186c7d657a028476bb65ab7c0e8d9b25. Elapsed multi-day internal time was simulated; actual Keycloak realm still has its finite settings. PR #15 head ea19c4f464126e516e42bbc2174046e7853d9a7d adds accelerated actual provider expiration, renewal, new sign-in and logout tests. CI pending. No real multi-day operation or shift acceptance yet.
+
+## Provider renewal boundary verification
+PR #15 push 50287070431 and PR 50287079832 passed 84 cases, 15 foundation/EF markers, actual accelerated provider expiration, renewal, reauthentication and logout, and cleanup. Merged e6b83406e313bc124dad6c4f263a64e19d38c9bf. PR #16 adds synthetic signed logout-token validation and negative tests; CI pending. Not yet actual Keycloak logout notification acceptance or real 24-hour operation.
