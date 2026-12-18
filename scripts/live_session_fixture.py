@@ -123,7 +123,16 @@ has_table_privilege('platform_logout_runtime','control.customer_sessions','UPDAT
 has_table_privilege('platform_logout_runtime','control.provider_logout_receipts','SELECT');""")
                 if privileges != 't|f|f|f|f':
                     raise RuntimeError('Logout fixture writer privileges not isolated')
-            yield config, seed, revoke, suspend
+            def set_database_available(available):
+                if available:
+                    run('up', '-d', '--wait', 'postgres', timeout=300)
+                else:
+                    run('stop', 'postgres')
+
+            if with_receipt_writer:
+                yield config, seed, revoke, suspend, set_database_available
+            else:
+                yield config, seed, revoke, suspend
             if with_receipt_writer:
                 counts = sql("""SELECT
  (SELECT count(*) FROM control.provider_logout_receipts WHERE issuer=:'issuer' AND subject=:'subject' AND provider_session_id=:'sid'),
