@@ -1,8 +1,8 @@
-# Logout notifications and security record retention — proposed policy
-Date: 2026-12-18. Status: recommendation for founder approval; not an approved production deletion schedule.
+# Logout notifications and security record retention — approved policy
+Date: 2026-12-18. Status: founder-approved policy (DEC-027). Production deletion remains gated on safety acceptance and jurisdictional review.
 
 ## Separate data classes
-| Class | Proposed retention | Handling |
+| Class | Approved retention | Handling |
 |---|---|---|
 | Raw access, refresh or logout token; password | Never persist in logs/receipts | Memory only as required for processing; never log |
 | Logout event receipt (issuer, event ID, subject, session ID, received time) | 90 days online, subject to safety prerequisites | Restricted operational investigation and deduplication; purge after expiry only once replay/delivery and restore guarantees have been verified |
@@ -17,5 +17,5 @@ Date: 2026-12-18. Status: recommendation for founder approval; not an approved p
 - A restore must reconcile current revocations before serving protected requests. Old backups must expire on their own approved schedule or receive a reconciliation mechanism. Do not remove the last durable denial marker before proving restore safety.
 - Minimize identifiers and segregate technical denial state from human-readable logs. Use encryption, scoped access, no raw tokens or unnecessary personal data. Do not deploy pseudonymization or key rotation without proving exact lookup and no revival.
 - Set an audited, least-privilege cleanup job only after acceptance tests cover age boundaries, duplicate events, failed cleanup, active/revoked sessions, concurrent issue/logout, delayed notifications, restore and legal holds. Monitor backlog and storage growth.
-- Production retention must be reviewed against actual deployment jurisdictions, contracts and privacy obligations. These 90-day/12-month values are engineering recommendations, not legal minimums. OWASP guidance recommends defined retention and avoiding storage beyond the necessary period: https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html . OIDC backchannel logout specification: https://openid.net/specs/openid-connect-backchannel-1_0.html .
-- Current development receipts and barriers are not auto-purged. No deletion job or retention migration is authorized by this proposal.
+- Production retention must be reviewed against actual deployment jurisdictions, contracts and privacy obligations. These 90-day/12-month values are approved product defaults, not legal minimums. OWASP guidance recommends defined retention and avoiding storage beyond the necessary period: https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html . OIDC backchannel logout specification: https://openid.net/specs/openid-connect-backchannel-1_0.html .
+- Current development receipts and barriers are not auto-purged. Automatic deletion remains disabled until safe replay, restore, hold and legal/privacy acceptance criteria are met.
