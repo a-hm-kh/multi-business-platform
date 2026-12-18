@@ -92,3 +92,6 @@ PR #17 runs 50289533646 and 50289539375 passed 116 cases, 15 foundation/EF marke
 
 ## Durable provider logout receipt verification
 PR #18 runs 50290366295 and 50290373559 passed 116 cases, all 16 foundation/EF markers and actual Keycloak regressions. Merged 81c21f51dc3782d5dfdeb4749062e78d3215bfa8. PR #19 runs 50291355379 and 50291365266 pending; live signature-verified event to dedicated writer, concurrent exact retries, committed receipt/barrier/audit count and live session denial tests. No production callback or delayed-event delivery guarantee yet.
+
+## Live verified logout-to-database acceptance
+PR #19 runs 50291355379 and 50291365266 passed 122 cases, 16 foundation/EF markers and actual signed event through scoped writer with four concurrent deliveries plus retry, one receipt/barrier/audit and still-valid token denied after revocation. Merged 9213187d2aa23feb5a40ff3b428f4c9f310e7ffb. DEC-027 approved; purge, archive, holds and restore tests remain pending.
