@@ -138,6 +138,24 @@ def session_binding_checks():
     print('PASS: session binding constraints, runtime write denial and fixture cleanup')
 
 
+def session_lifecycle_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=5")
+    assert result.returncode == 0 and result.stdout.strip() == 'session_lifecycle'
+    for table in ('organizations', 'identity_accounts', 'customer_sessions', 'customer_session_bindings'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Lifecycle probe requires empty disposable registry'
+    fixture = (ROOT / 'database/platform/tests/session_lifecycle.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Session lifecycle fixture failed: ' + result.stderr
+    for table in ('organizations', 'identity_accounts', 'customer_sessions', 'customer_session_bindings'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Lifecycle fixture rollback failed'
+    print('PASS: atomic session issue/revoke, idempotency, audit, scoped privileges and rollback')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -163,6 +181,7 @@ def main():
     identity_registry_checks()
     external_identity_checks()
     session_binding_checks()
+    session_lifecycle_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
