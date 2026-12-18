@@ -42,9 +42,13 @@ def verify_live_logout(metadata, base, user, password, subject, root, receiver):
             ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
              '-c', 'Release', '--no-build', '--no-restore'],
             cwd=root, env=env, capture_output=True, text=True, timeout=90)
-        require(result.returncode == 0 and
-                f'PASS: live token internal account and session eligibility ({stage})' in result.stdout,
-                'Live internal logout eligibility probe failed: ' + stage)
+        if result.returncode or f'PASS: live token internal account and session eligibility ({stage})' not in result.stdout:
+            # Only allowlisted markers, no arbitrary subprocess output or secrets.
+            import re
+            match = re.search(r'Unexpected probe status: (\d{3}); expected (\d{3})\.', result.stderr)
+            detail = ('; HTTP ' + match[1] + ' expected ' + match[2]) if match else ''
+            raise RuntimeError('Live internal logout eligibility probe failed: ' + stage + detail)
+
         print(f'PASS: live access token internal session eligibility ({stage})', flush=True)
 
     with control_fixture(root, metadata['issuer'], subject, tokens['access_token'], with_receipt_writer=True) as (config, seed, _, _, set_database_available):
@@ -70,7 +74,7 @@ def verify_live_logout(metadata, base, user, password, subject, root, receiver):
             return subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
                  '-c', 'Release', '--no-build', '--no-restore', '--', mode],
-                cwd=root, env=env, capture_output=True, text=True, timeout=90)
+                cwd=root, env=dict(env, **config), capture_output=True, text=True, timeout=90)
 
         # Real outage: provider event has been delivered but the database is stopped.
         # The callback must not acknowledge it. Resume with the same signed event.
