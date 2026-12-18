@@ -5,7 +5,7 @@ using Microsoft.IdentityModel.Tokens;
 namespace Platform.Api.Modules.Authentication;
 
 // Only verified provider identity; never a grant of organization/branch/business access.
-public sealed record VerifiedExternalIdentity(string Issuer, string Subject, string ProviderSessionId);
+public sealed record VerifiedExternalIdentity(string Issuer, string Subject, string ProviderSessionId, DateTimeOffset AuthenticatedAt);
 
 public static class CustomerBearerAuthentication
 {
@@ -47,7 +47,7 @@ public static class CustomerBearerAuthentication
                 ValidAlgorithms = new[] { SecurityAlgorithms.RsaSha256 },
                 ValidateLifetime = true,
                 RequireExpirationTime = true,
-                ClockSkew = TimeSpan.FromSeconds(15)
+                ClockSkew = TimeSpan.Zero
             };
             options.Events = new JwtBearerEvents
             {
@@ -59,7 +59,11 @@ public static class CustomerBearerAuthentication
                         !TryRead(context.Principal, "sid", out var session) ||
                         !TryRead(context.Principal, "typ", out var type) || type != "Bearer" ||
                         !TryRead(context.Principal, "azp", out var client) || client != NativeClient ||
-                        !string.Equals(issuer, authority, StringComparison.Ordinal))
+                        !string.Equals(issuer, authority, StringComparison.Ordinal) ||
+                        !CustomerAuthenticationWindow.TryReadInstant(context.Principal, "auth_time", out var authenticatedAt) ||
+                        !CustomerAuthenticationWindow.TryReadInstant(context.Principal, "iat", out var issuedAt) ||
+                        !CustomerAuthenticationWindow.TryReadInstant(context.Principal, "exp", out var expiresAt) ||
+                        !CustomerAuthenticationWindow.AllowsToken(authenticatedAt, issuedAt, expiresAt, DateTimeOffset.UtcNow))
                     {
                         context.Fail("Invalid customer access token.");
                         return Task.CompletedTask;
@@ -68,7 +72,8 @@ public static class CustomerBearerAuthentication
                     // Discard provider roles and tenant hints. Only identity reaches other modules.
                     context.Principal = new ClaimsPrincipal(new ClaimsIdentity(new[]
                     {
-                        new Claim("iss", issuer), new Claim("sub", subject), new Claim("sid", session)
+                        new Claim("iss", issuer), new Claim("sub", subject), new Claim("sid", session),
+                        new Claim("auth_time", authenticatedAt.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture), ClaimValueTypes.Integer64)
                     }, Scheme));
                     return Task.CompletedTask;
                 }
@@ -91,9 +96,10 @@ public static class CustomerBearerAuthentication
             principal.Identity.AuthenticationType != Scheme ||
             !TryRead(principal, "iss", out var issuer) ||
             !TryRead(principal, "sub", out var subject) ||
-            !TryRead(principal, "sid", out var session))
+            !TryRead(principal, "sid", out var session) ||
+            !CustomerAuthenticationWindow.TryReadInstant(principal, "auth_time", out var authenticatedAt))
             return null;
-        return new(issuer, subject, session);
+        return new(issuer, subject, session, authenticatedAt);
     }
 
     private static bool TryRead(ClaimsPrincipal principal, string name, out string value)
