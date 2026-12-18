@@ -87,6 +87,9 @@ COMMIT;
         def revoke():
             sql("UPDATE control.customer_sessions SET revoked_at=now() WHERE id=:'session';")
 
+        def suspend():
+            sql("UPDATE control.identity_accounts SET is_active=false WHERE id=:'account';")
+
         try:
             run('up', '-d', '--wait', 'postgres', timeout=300)
             run('run', '--rm', 'migrate')
@@ -99,7 +102,7 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
-            yield config, seed, revoke
+            yield config, seed, revoke, suspend
         finally:
             run('down', '-v', '--remove-orphans')
             print('PASS: disposable live control database removed', flush=True)
