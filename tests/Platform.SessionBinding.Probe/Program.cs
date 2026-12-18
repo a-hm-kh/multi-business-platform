@@ -24,6 +24,7 @@ static Guid Session(int i) => Id("20000000", i);
 static ClaimsPrincipal Principal(string iss, string sub, string sid, string? scheme = CustomerBearerAuthentication.Scheme)
     => new(new ClaimsIdentity(new[] {
         new Claim("iss", iss), new Claim("sub", sub), new Claim("sid", sid),
+        new Claim("auth_time", DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)),
         new Claim("organization", Org(1).ToString()), new Claim("role", "administrator")
     }, scheme));
 
