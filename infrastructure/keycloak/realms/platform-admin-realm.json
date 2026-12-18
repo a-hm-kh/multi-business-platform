@@ -18,7 +18,7 @@
   "revokeRefreshToken": true,
   "refreshTokenMaxReuse": 0,
   "accessTokenLifespan": 300,
-  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionIdleTimeout": 28800,
   "ssoSessionMaxLifespan": 28800,
   "passwordPolicy": "length(12) and notUsername",
   "clients": [
@@ -41,5 +41,7 @@
       },
       "fullScopeAllowed": false
     }
-  ]
+  ],
+  "clientSessionIdleTimeout": 28800,
+  "clientSessionMaxLifespan": 28800
 }
