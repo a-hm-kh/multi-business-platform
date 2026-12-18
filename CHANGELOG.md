@@ -75,3 +75,8 @@ Created documentation and source traceability register. Recorded founder develop
 ## Actual provider backchannel logout — 18 December 2026
 - PR #17: actual signed Keycloak logout event validated against live keys; all CI gates passed; merged.
 - PR #18: durable receipt and atomic targeted revocation capability submitted; CI pending. No production callback or writer login.
+
+## Durable logout receipts — 18 December 2026
+- PR #18: all tests passed; merged durable receipt and atomic targeted revocation.
+- PR #19: verified event-to-database adapter and concurrent delivery tests submitted; CI pending.
+- Proposed security log retention documented separately; no purge or deployment enabled.
