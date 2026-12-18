@@ -95,6 +95,39 @@ END
 $function$;
 
 REVOKE ALL ON FUNCTION control.issue_customer_session_core(text,text,text,uuid) FROM PUBLIC,platform_session_writer;
+CREATE TABLE control.account_state_audit (
+ id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
+ account_id uuid NOT NULL REFERENCES control.identity_accounts(id) ON DELETE RESTRICT,
+ organization_id uuid NOT NULL REFERENCES control.organizations(id) ON DELETE RESTRICT,
+ event_type text NOT NULL CHECK (event_type IN ('suspended','reactivated')),
+ occurred_at timestamptz NOT NULL
+);
+-- Account row updates serialize with issuance's FOR SHARE lock. The transaction
+-- changes active state, revokes sessions and records audit together.
+CREATE FUNCTION control.audit_account_state_change() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+DECLARE v_now timestamptz := clock_timestamp();
+BEGIN
+ IF OLD.is_active IS NOT DISTINCT FROM NEW.is_active OR NEW.organization_id IS NULL THEN
+  RETURN NEW;
+ END IF;
+ IF NOT NEW.is_active THEN
+  WITH revoked AS (
+   UPDATE control.customer_sessions SET revoked_at=greatest(v_now,issued_at)
+    WHERE account_id=NEW.id AND organization_id=NEW.organization_id AND revoked_at IS NULL
+    RETURNING id,revoked_at
+  )
+  INSERT INTO control.session_lifecycle_audit(session_id,event_type,occurred_at)
+   SELECT id,'revoked',revoked_at FROM revoked ON CONFLICT (session_id,event_type) DO NOTHING;
+ END IF;
+ INSERT INTO control.account_state_audit(account_id,organization_id,event_type,occurred_at)
+ VALUES (NEW.id,NEW.organization_id,CASE WHEN NEW.is_active THEN 'reactivated' ELSE 'suspended' END,v_now);
+ RETURN NEW;
+END
+$fn$;
+REVOKE ALL ON FUNCTION control.audit_account_state_change() FROM PUBLIC;
+CREATE TRIGGER account_state_after_update AFTER UPDATE OF is_active ON control.identity_accounts
+ FOR EACH ROW EXECUTE FUNCTION control.audit_account_state_change();
 INSERT INTO control.schema_migrations(version,name) VALUES (7,'organization_owned_accounts');
 \endif
 COMMIT;
