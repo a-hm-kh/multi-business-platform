@@ -5,6 +5,7 @@ namespace Platform.Api.Modules.Identity;
 internal sealed class IdentityAccountRecord
 {
     public Guid Id { get; set; }
+    public Guid? OrganizationId { get; set; }
     public bool IsActive { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
 }
