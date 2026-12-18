@@ -70,3 +70,6 @@ PR #12 runs 50282133268 and 50282142964 passed 63 cases, 15 foundation/EF marker
 
 ## PR #13 CI and superseding requirement
 Runs 50283214685 and 50283222796 passed all jobs, 82 tests, live five-minute token lifetime and refresh auth_time stability. Not merged because DEC-026 removes the hard 12-hour ordinary operational session limit. Preserve chronology, token-expiry, refresh and revocation regressions; replace obsolete absolute limit acceptance with beyond-12/24-hour operation, long-idle, arbitrary hours, individual shift switching, logout/revocation and suspension checks. No continuous-operation acceptance claimed yet.
+
+## DEC-026 replacement CI
+PR #13 closed unmerged. PR #14 final head d6ec57e688f8f9a6487a8044dec805094f2d236b, push 50285721279 and PR 50285728246. Adds open-ended internal session metadata and tests at simulated elapsed times, with finite explicit deadlines, suspension, revocation and prior regressions preserved. Actual Keycloak token lifetime and refresh stability tested in existing gate; actual continuous provider renewal beyond 12/24 hours not yet verified. CI pending.
