@@ -30,3 +30,7 @@ Created documentation and source traceability register. Recorded founder develop
 - PR #6: verified and merged real Keycloak authorization-code login, live bearer validation and refresh/code replay rejection.
 - PR #7: verified and merged external identity registry and read-only account mapping, 63 cases and eight foundation smoke groups passed.
 - PR #8: customer session binding and real PostgreSQL resolver integration tests submitted; pending CI. No operational authentication endpoint or production deployment.
+
+## Customer session binding — 18 December 2026
+- PR #8: merged after all CI checks passed; verified actual read-only account/session resolution, expiry/revocation and organization consistency in PostgreSQL.
+- PR #9: live token-to-internal-session integration checks submitted; verification pending. No new operational endpoint, session writer, or paid dependency.
