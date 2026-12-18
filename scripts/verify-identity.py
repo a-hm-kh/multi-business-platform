@@ -113,6 +113,17 @@ def main():
         native = next(client for client in fixture['clients'] if client['clientId'] == 'business-native')
         native['attributes']['backchannel.logout.url'] = 'http://logout-receiver:8080/backchannel'
         native['attributes']['backchannel.logout.session.required'] = 'true'
+        # Confidential resource-server client for introspection only; its ID
+        # matches the existing access-token audience. No login or token grants.
+        introspection_secret = secrets.token_hex(32)
+        fixture['clients'].append({
+            'clientId': 'platform-business-api', 'enabled': True, 'protocol': 'openid-connect',
+            'publicClient': False, 'clientAuthenticatorType': 'client-secret',
+            'secret': introspection_secret, 'standardFlowEnabled': False,
+            'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,
+            'serviceAccountsEnabled': False, 'fullScopeAllowed': False,
+            'redirectUris': [], 'webOrigins': []
+        })
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
         # A separate, disposable realm accelerates the real absolute timeout.
         # Neither the business realm nor deployed configuration is modified.
@@ -123,6 +134,7 @@ def main():
         renewal.update(realm='renewal-fixture', ssoSessionIdleTimeout=45,
                        ssoSessionMaxLifespan=45, clientSessionIdleTimeout=45,
                        clientSessionMaxLifespan=45)
+        renewal['clients'] = [c for c in renewal['clients'] if c['clientId'] != 'platform-business-api']
         for client in renewal['clients']:
             client.get('attributes', {}).pop('backchannel.logout.url', None)
             client.get('attributes', {}).pop('backchannel.logout.session.required', None)
@@ -156,7 +168,7 @@ def main():
                                     capture_output=True, text=True, timeout=timeout)
             if check and result.returncode:
                 error = result.stderr
-                for secret in [*passwords.values(), password, second_password, renewal_password]:
+                for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -230,7 +242,7 @@ def main():
             address = run('port', 'logout-receiver', '8080').stdout.strip()
             host, port = address.rsplit(':', 1)
             require(host == '127.0.0.1' and port.isdecimal(), 'Unexpected logout receiver binding')
-            verify_live_logout(business, base, username, password, subject, ROOT, 'http://' + address)
+            verify_live_logout(business, base, username, password, subject, ROOT, 'http://' + address, introspection_secret)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
