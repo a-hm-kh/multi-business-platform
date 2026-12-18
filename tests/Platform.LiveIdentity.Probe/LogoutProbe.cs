@@ -1,6 +1,7 @@
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Platform.Api.Modules.Authentication;
+using Platform.Api.Modules.Identity;
 
 namespace Platform.LiveIdentity.Probe;
 
@@ -43,5 +44,20 @@ internal static class LogoutProbe
             await Validate(Required("PROBE_ID_TOKEN")) is not null)
             throw new InvalidOperationException("Invalid logout substitution accepted.");
         Console.WriteLine("PASS: live Keycloak logout event validated using live discovery keys; tampered/access/ID tokens denied");
+        // Use the narrow fixture login, not migration/bootstrap/runtime credentials.
+        // Four separate concurrent transactions must converge on one receipt.
+        var writer = new ProviderLogoutReceiptWriter(Required("PROBE_LOGOUT_CONNECTION"));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = Enumerable.Range(0, 4).Select(async _ =>
+        {
+            await gate.Task.WaitAsync(deadline.Token);
+            return await writer.ApplyAsync(verified, deadline.Token);
+        }).ToArray();
+        gate.SetResult();
+        var results = await Task.WhenAll(attempts);
+        if (results.Any(result => !result) || !await writer.ApplyAsync(verified, deadline.Token))
+            throw new InvalidOperationException("Concurrent or repeated verified logout receipt failed.");
+        Console.WriteLine("PASS: actual verified logout applied by scoped writer with concurrent and repeated delivery");
     }
 }
