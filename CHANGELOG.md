@@ -42,3 +42,8 @@ Created documentation and source traceability register. Recorded founder develop
 ## Session lifecycle database capability — 18 December 2026
 - PR #10: merged after all CI checks passed; verified atomic issue/revoke, audit and separate scoped database capability.
 - PR #11: logout-before-issuance barrier and concurrent transaction checks submitted; verification pending. No new application writer or paid dependency.
+
+## Approved organization account and session policy — 18 December 2026
+- PR #11: verified concurrent issuance/logout and logout barrier; merged after both CI runs passed.
+- Founder decisions DEC-020–025 and binding AUTH-POL-01–10 requirements recorded on main; architecture, ERD, API, security and identity docs aligned.
+- PR #12: single-organization account scope, twelve-hour internal session ceiling, atomic suspension/revocation, realm configuration and new tests submitted. Verification pending. No new operational endpoint or paid dependency.
