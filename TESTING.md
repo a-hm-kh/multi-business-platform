@@ -67,3 +67,6 @@ PR #11 runs 50279184804 and 50279192297 passed: 63 cases, 14 foundation/EF marke
 
 ## Independent account policy verification
 PR #12 runs 50282133268 and 50282142964 passed 63 cases, 15 foundation/EF markers, live distinct same-email provider sign-ins, suspended-token denial, refresh/replay and cleanup. Merged 5fc74be7fc4e34d2814d0204cac7aa84d6db2e2f. Multi-device suspension and independent account unaffected tested in actual PostgreSQL; physical tenant isolation and simultaneous real-user acceptance remain open. PR #13 adds authentication-time and token lifetime boundary tests and live refresh auth_time stability; CI pending.
+
+## PR #13 CI and superseding requirement
+Runs 50283214685 and 50283222796 passed all jobs, 82 tests, live five-minute token lifetime and refresh auth_time stability. Not merged because DEC-026 removes the hard 12-hour ordinary operational session limit. Preserve chronology, token-expiry, refresh and revocation regressions; replace obsolete absolute limit acceptance with beyond-12/24-hour operation, long-idle, arbitrary hours, individual shift switching, logout/revocation and suspension checks. No continuous-operation acceptance claimed yet.
