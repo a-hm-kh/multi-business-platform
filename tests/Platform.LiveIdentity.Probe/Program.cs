@@ -74,6 +74,33 @@ app.MapGet("/session-probe/{organizationId:guid}", async (
     return resolved == new ResolvedCustomerSession(expectedAccount, expectedSession, expectedOrganization)
         ? Results.NoContent() : Results.StatusCode(500);
 }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+// Optional test-only protected operation: current local eligibility AND current
+// provider state are required. Provider failure cannot authorize an operation.
+var introspectionSecret = Environment.GetEnvironmentVariable("PROBE_INTROSPECTION_SECRET");
+var introspectionExpected = Environment.GetEnvironmentVariable("PROBE_INTROSPECTION_EXPECTED");
+using var introspection = introspectionSecret is null ? null : new ProviderTokenIntrospection(authority, introspectionSecret);
+if (introspection is not null)
+{
+    app.MapGet("/provider-aware-probe/{organizationId:guid}", async (
+        Guid organizationId, HttpContext context, CustomerSessionResolver resolver) =>
+    {
+        if (await resolver.ResolveAsync(context.User, organizationId, context.RequestAborted) is null)
+            return Results.StatusCode(403);
+        var verified = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
+        if (verified is null ||
+            !AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization.ToString(), out var header) ||
+            !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrEmpty(header.Parameter))
+            return Results.Unauthorized();
+        var providerState = await introspection.CheckAsync(header.Parameter, verified, context.RequestAborted);
+        return Results.StatusCode(providerState switch
+        {
+            ProviderTokenState.Active => 204,
+            ProviderTokenState.Inactive => 403,
+            _ => 503
+        });
+    }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+}
 app.MapGet("/business-probe", () => Results.NoContent()).RequireAuthorization();
 await app.StartAsync();
 try
@@ -112,6 +139,23 @@ try
     await Expect(sessionPath, null, HttpStatusCode.Unauthorized);
     await Expect(sessionPath, string.Join('.', parts), HttpStatusCode.Unauthorized);
     Console.WriteLine($"PASS: live token internal account and session eligibility ({stage}); wrong organization and invalid tokens denied");
+    if (introspection is not null)
+    {
+        var path = $"/provider-aware-probe/{expectedOrganization}";
+        var expected = introspectionExpected switch
+        {
+            "active" => HttpStatusCode.NoContent,
+            "inactive" or "local-denied" => HttpStatusCode.Forbidden,
+            "unavailable" => HttpStatusCode.ServiceUnavailable,
+            _ => throw new InvalidOperationException("Unexpected provider-aware fixture state.")
+        };
+        await Expect(path, accessToken, expected);
+        await Expect($"/provider-aware-probe/{otherOrganization}", accessToken, HttpStatusCode.Forbidden);
+        await Expect(path, idToken, HttpStatusCode.Unauthorized);
+        await Expect(path, null, HttpStatusCode.Unauthorized);
+        await Expect(path, string.Join('.', parts), HttpStatusCode.Unauthorized);
+        Console.WriteLine($"PASS: provider-aware session gate ({introspectionExpected})");
+    }
 }
 finally
 {
