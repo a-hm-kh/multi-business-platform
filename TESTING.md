@@ -52,3 +52,6 @@ PR #6 runs 50058319695 and 50058327250 both passed: 63 cases, seven foundation s
 
 ## External identity mapping verification
 PR #7 runs 50059308847 and 50059321929 passed 63 cases and all eight foundation smoke groups, including exact issuer/subject PostgreSQL constraints, runtime write denial and rollback; live Keycloak login/refresh/replay and cleanup passed. Merged 802f3622027bc29b8e1165c60882685b3445c957. PR #8 adds a real EF account/session resolver probe against seeded disposable PostgreSQL with synthetic normalized principals, plus binding constraints and fixture cleanup. Its CI remains pending; do not claim live-token-to-session integration or full authorization yet.
+
+## Customer session binding verification
+PR #8 runs 50276729660 and 50276738331 passed: 63 cases, no failures or skips, no build warnings/errors, all 11 foundation/EF smoke PASS markers, actual PostgreSQL resolver checks for inactive states, expiry, revocation, exact identity and organization isolation, runtime write denial and fixture cleanup, plus existing live Keycloak checks. Merged fd162a821db3b3e1fe7fff57a2645b8cf9a52df1. PR #9 combines live tokens with internal resolvers in a disposable probe; CI pending. This does not yet verify issuance/revocation writer or actual tenant DB routing.
