@@ -86,3 +86,6 @@ Created documentation and source traceability register. Recorded founder develop
 - DEC-027: founder approved security retention policy. Automatic deletion remains disabled pending safety and privacy acceptance.
 
 - PR #20: bounded logout callback processor and post-commit acknowledgement contract submitted; integration pending. Four ordered acceptance gates recorded in docs/AUTH_NEXT_GATES.md.
+
+- PR #20: bounded callback contract verified and merged.
+- PR #21: loopback HTTP callback and real DB outage/retry tests submitted; CI pending.
