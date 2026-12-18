@@ -27,6 +27,8 @@ internal static class SecurityRecordRetentionPolicy
             return RetentionDisposition.Retain;
 
         var oldEnough = now - recordedAt >= TimeSpan.FromDays(90);
+        var auditDeadlineReached = recordedAt.UtcDateTime.Year < 9999 &&
+            recordedAt.ToUniversalTime().AddMonths(12) <= now;
         var replaySafe = evidence.ReplayProtectionVerified &&
             evidence.ReissuePrevented && evidence.DelayedDeliveryReconciled &&
             evidence.BackupRestoreReconciled;
@@ -35,7 +37,7 @@ internal static class SecurityRecordRetentionPolicy
         {
             SecurityRecordClass.LogoutReceipt when oldEnough && replaySafe
                 => RetentionDisposition.PurgeCandidate,
-            SecurityRecordClass.SecurityAudit when now.AddMonths(-12) >= recordedAt &&
+            SecurityRecordClass.SecurityAudit when auditDeadlineReached &&
                 evidence.EncryptedArchiveVerified && evidence.BackupRestoreReconciled
                 => RetentionDisposition.PurgeCandidate,
             SecurityRecordClass.SecurityAudit when oldEnough
