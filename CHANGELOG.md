@@ -71,3 +71,7 @@ Created documentation and source traceability register. Recorded founder develop
 ## Signed provider logout validation — 18 December 2026
 - PR #16: corrected synthetic fixture, all 116 cases and full integration gates passed; merged.
 - PR #17: actual backchannel event delivery and live discovery-key compatibility tests submitted; CI pending. No production callback or writer.
+
+## Actual provider backchannel logout — 18 December 2026
+- PR #17: actual signed Keycloak logout event validated against live keys; all CI gates passed; merged.
+- PR #18: durable receipt and atomic targeted revocation capability submitted; CI pending. No production callback or writer login.
