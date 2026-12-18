@@ -157,6 +157,21 @@ def session_lifecycle_checks():
     print('PASS: atomic session issue/revoke, idempotency, audit, scoped privileges and rollback')
 
 
+def organization_account_policy_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=7")
+    assert result.returncode == 0 and result.stdout.strip() == 'organization_owned_accounts'
+    fixture = (ROOT / 'database/platform/tests/organization_account_policy.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Organization account policy fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions','customer_session_bindings'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Account policy fixture rollback failed'
+    print('PASS: independent immutable account scope, twelve-hour lifetime, multi-device suspension, other account unaffected and audit')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -184,6 +199,7 @@ def main():
     session_binding_checks()
     session_lifecycle_checks()
     verify_logout_barrier(ROOT)
+    organization_account_policy_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
