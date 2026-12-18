@@ -8,13 +8,13 @@ Owner: engineering; sequence chosen for the founder's request to complete four s
 - Verify adversarial malformed input and deterministic commit/failure tests, preserve all prior tests.
 - No deployment route.
 
-## 2 — Actual HTTP delivery and outage/retry (PR #21, CI pending)
+## 2 — Actual HTTP delivery and outage/retry (PR #21, accepted)
 - Use a disposable loopback HTTP host to exercise the exact callback processor with real provider discovery keys and the dedicated writer. Keep ordinary API runtime read-only. No production endpoint.
 - Test real provider logout token received via the isolated receiver, forwarded to the HTTP host; prove response code, replay, invalid/tampered requests and post-commit denial with actual database.
 - Simulate actual database unavailability or an intentionally unreachable fixture connection and verify 503, no acknowledgement and successful retry when available. Distinguish lost acknowledgement from failed transaction.
 - Ensure no raw tokens in logs or response, no implicit closing of financial shifts. A fixture receiver acknowledging before commit is not suitable for deployment.
 
-## 3 — Missing/delayed event reconciliation
+## 3 — Missing/delayed event reconciliation (PR #22 prerequisite, CI pending)
 - Establish empirically whether Keycloak introspection reports an access token inactive after provider logout; Keycloak 26.8.3 requires the introspecting confidential client to be in the token audience (https://www.keycloak.org/docs/26.8.3/upgrading/); use a disposable confidential resource-server client with existing audience platform-business-api, no interactive login or service-account grant. Do not disable the audience check; if used, confidential service credentials must be scoped, server-only, and isolated from business clients. Never assume this behavior without a test.
 - Define fail-closed response to provider verification outage at security-sensitive boundaries without shutting down the application or closing a register. Distinguish invalid identity from unavailable dependency. Do not silently relax the five-minute access-token rule or the signed logout freshness gate.
 - No claim of instantaneous external logout when network delivery is impossible. Local account suspension/revocation remains database enforced; recovery must not allow stale access to continue. Test delayed/lost notification scenarios and recovery. No business endpoints until approved assurance is met.
