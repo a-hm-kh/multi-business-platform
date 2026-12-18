@@ -106,8 +106,8 @@ DELETE FROM control.customer_sessions WHERE account_id='{account}';
 DELETE FROM control.provider_session_logout_barriers WHERE issuer='{issuer}' AND subject='{subject}';
 DELETE FROM control.external_identities WHERE account_id='{account}';
 DELETE FROM control.organization_memberships WHERE account_id='{account}';
-DELETE FROM control.organizations WHERE id='{org}';
 DELETE FROM control.identity_accounts WHERE id='{account}';
+DELETE FROM control.organizations WHERE id='{org}';
 COMMIT;""")
     check(sql("SELECT count(*) FROM control.provider_session_logout_barriers") == '0', 'Barrier fixture cleanup failed')
     print('PASS: concurrent lifecycle fixture cleanup')
