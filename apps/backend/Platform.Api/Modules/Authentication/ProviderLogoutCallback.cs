@@ -18,10 +18,10 @@ internal sealed class ProviderLogoutCallback(
             return StatusCodes.Status405MethodNotAllowed;
         if (!MediaTypeHeaderValue.TryParse(request.ContentType, out var type) ||
             !string.Equals(type.MediaType.Value, "application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase) ||
-            (type.Charset.HasValue && !string.Equals(type.Charset.Value, "utf-8", StringComparison.OrdinalIgnoreCase)))
+            (type.Charset.HasValue && !string.Equals(type.Charset.Value?.Trim('"'), "utf-8", StringComparison.OrdinalIgnoreCase)))
             return StatusCodes.Status415UnsupportedMediaType;
         if (request.ContentLength is > MaximumBodyBytes)
-            return StatusCodes.Status413PayloadTooLarge;
+            return 413;
 
         string token;
         try
@@ -33,7 +33,7 @@ internal sealed class ProviderLogoutCallback(
                 var count = await request.Body.ReadAsync(bytes.AsMemory(), cancellationToken);
                 if (count == 0) break;
                 if (buffer.Length + count > MaximumBodyBytes)
-                    return StatusCodes.Status413PayloadTooLarge;
+                    return 413;
                 buffer.Write(bytes, 0, count);
             }
             // JWTs and URL-encoded form bodies use ASCII. Reject ambiguous input.
