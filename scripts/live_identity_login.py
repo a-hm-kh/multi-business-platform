@@ -11,6 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from live_session_fixture import control_fixture
+
 
 class LoginForm(HTMLParser):
     def __init__(self):
@@ -105,10 +107,10 @@ def verify_live_login(metadata, base, user, password, subject, root):
     require(all(tokens.get(k) for k in ('access_token', 'id_token', 'refresh_token')), 'Missing token response')
     print('PASS: real fixture sign-in and authorization code with PKCE', flush=True)
 
-    def probe(access):
+    def probe(access, config, stage):
         env = dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
                    PROBE_ACCESS_TOKEN=access, PROBE_ID_TOKEN=tokens['id_token'],
-                   PROBE_EXPECTED_SUBJECT=subject)
+                   PROBE_EXPECTED_SUBJECT=subject, PROBE_SESSION_STAGE=stage, **config)
         result = subprocess.run(
             ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
              '-c', 'Release', '--no-build', '--no-restore'],
@@ -117,19 +119,27 @@ def verify_live_login(metadata, base, user, password, subject, root):
         if result.returncode:
             raise RuntimeError('Live API bearer probe failed (exit ' + str(result.returncode) + ')')
         require('PASS: live Keycloak access token' in result.stdout, 'Probe did not report success')
+        require(f'PASS: live token internal account and session eligibility ({stage})' in result.stdout,
+                'Probe did not report internal session evidence')
         print('PASS: live API middleware accepted access token and denied ID/tampered/missing tokens and business access', flush=True)
+        print(f'PASS: live token internal account and session eligibility ({stage}); wrong organization denied', flush=True)
 
-    probe(tokens['access_token'])
-    status, body, _ = request(metadata['token_endpoint'], {
-        'grant_type': 'refresh_token', 'client_id': 'business-native', 'refresh_token': tokens['refresh_token']})
-    require(status == 200, 'Refresh failed')
-    refreshed = json.loads(body)
-    require(refreshed.get('refresh_token') and refreshed['refresh_token'] != tokens['refresh_token'],
-            'Refresh token was not rotated')
-    probe(refreshed['access_token'])
-    status, body, _ = request(metadata['token_endpoint'], {
-        'grant_type': 'refresh_token', 'client_id': 'business-native', 'refresh_token': tokens['refresh_token']})
-    require(status == 400 and json.loads(body).get('error') == 'invalid_grant', 'Old refresh token accepted')
-    status, body, _ = request(metadata['token_endpoint'], token_fields)
-    require(status == 400 and json.loads(body).get('error') == 'invalid_grant', 'Authorization code replay accepted')
-    print('PASS: refresh rotation, old refresh token and authorization code replay rejected', flush=True)
+    with control_fixture(root, metadata['issuer'], subject, tokens['access_token']) as (config, seed, revoke):
+        probe(tokens['access_token'], config, 'unbound')
+        seed()
+        probe(tokens['access_token'], config, 'active')
+        status, body, _ = request(metadata['token_endpoint'], {
+            'grant_type': 'refresh_token', 'client_id': 'business-native', 'refresh_token': tokens['refresh_token']})
+        require(status == 200, 'Refresh failed')
+        refreshed = json.loads(body)
+        require(refreshed.get('refresh_token') and refreshed['refresh_token'] != tokens['refresh_token'],
+                'Refresh token was not rotated')
+        probe(refreshed['access_token'], config, 'active')
+        revoke()
+        probe(refreshed['access_token'], config, 'revoked')
+        status, body, _ = request(metadata['token_endpoint'], {
+            'grant_type': 'refresh_token', 'client_id': 'business-native', 'refresh_token': tokens['refresh_token']})
+        require(status == 400 and json.loads(body).get('error') == 'invalid_grant', 'Old refresh token accepted')
+        status, body, _ = request(metadata['token_endpoint'], token_fields)
+        require(status == 400 and json.loads(body).get('error') == 'invalid_grant', 'Authorization code replay accepted')
+        print('PASS: refresh rotation, old refresh token and authorization code replay rejected', flush=True)
