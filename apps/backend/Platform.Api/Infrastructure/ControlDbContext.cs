@@ -70,6 +70,7 @@ internal sealed class ControlDbContext : DbContext
         var accounts = model.Entity<IdentityAccountRecord>();
         accounts.ToTable("identity_accounts").HasKey(x => x.Id);
         accounts.Property(x => x.Id).HasColumnName("id").ValueGeneratedNever();
+        accounts.Property(x => x.OrganizationId).HasColumnName("organization_id");
         accounts.Property(x => x.IsActive).HasColumnName("is_active");
         accounts.Property(x => x.CreatedAt).HasColumnName("created_at");
 
@@ -79,6 +80,7 @@ internal sealed class ControlDbContext : DbContext
         memberships.Property(x => x.OrganizationId).HasColumnName("organization_id");
         memberships.Property(x => x.IsActive).HasColumnName("is_active");
         memberships.Property(x => x.CreatedAt).HasColumnName("created_at");
+        memberships.HasIndex(x => x.AccountId).IsUnique();
         memberships.HasOne<IdentityAccountRecord>().WithMany().HasForeignKey(x => x.AccountId)
             .OnDelete(DeleteBehavior.Restrict);
         memberships.HasOne<OrganizationRecord>().WithMany().HasForeignKey(x => x.OrganizationId)
