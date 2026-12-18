@@ -50,7 +50,7 @@ app.MapGet("/identity-probe", (HttpContext context) =>
     var identity = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
     return identity is not null && identity.Issuer == authority &&
            identity.Subject == expectedSubject && !string.IsNullOrWhiteSpace(identity.ProviderSessionId) &&
-           context.User.Claims.All(c => c.Type is "iss" or "sub" or "sid")
+           context.User.Claims.All(c => c.Type is "iss" or "sub" or "sid" or "auth_time")
         ? Results.NoContent() : Results.StatusCode(500);
 }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
 // Test-only endpoints. The deployed Platform.Api never maps these routes.
