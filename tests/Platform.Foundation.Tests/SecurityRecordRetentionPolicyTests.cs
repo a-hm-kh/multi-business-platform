@@ -8,7 +8,7 @@ public sealed class SecurityRecordRetentionPolicyTests
     private static readonly DateTimeOffset Now = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
     private static readonly RetentionEvidence Complete = new(
         PolicyReviewComplete: true, LegalHoldStatusKnown: true,
-        ReplayProtectionVerified: true, ProviderCredentialsUnusable: true,
+        ReplayProtectionVerified: true, DenialStatePreserved: true, ProviderCredentialsUnusable: true,
         ReissuePrevented: true, DelayedDeliveryReconciled: true,
         BackupRestoreReconciled: true, EncryptedArchiveVerified: true,
         LastPossibleAcceptedCredentialExpiry: Now.AddMinutes(-5));
@@ -34,6 +34,7 @@ public sealed class SecurityRecordRetentionPolicyTests
     [InlineData(4)]
     [InlineData(5)]
     [InlineData(6)]
+    [InlineData(7)]
     public void MissingReceiptProofOrHoldPreventsPurge(int missing)
     {
         var evidence = missing switch
@@ -44,7 +45,8 @@ public sealed class SecurityRecordRetentionPolicyTests
             3 => Complete with { ReplayProtectionVerified = false },
             4 => Complete with { ReissuePrevented = false },
             5 => Complete with { DelayedDeliveryReconciled = false },
-            _ => Complete with { BackupRestoreReconciled = false }
+            6 => Complete with { BackupRestoreReconciled = false },
+            _ => Complete with { DenialStatePreserved = false }
         };
         Assert.Equal(RetentionDisposition.Retain, SecurityRecordRetentionPolicy.Assess(
             SecurityRecordClass.LogoutReceipt, Now.AddYears(-2), Now, evidence));
@@ -105,6 +107,19 @@ public sealed class SecurityRecordRetentionPolicyTests
     public void BarrierOnlyBecomesCandidateWithAllSafetyProofs()
         => Assert.Equal(RetentionDisposition.PurgeCandidate, SecurityRecordRetentionPolicy.Assess(
             SecurityRecordClass.RevocationBarrier, Now.AddDays(-1), Now, Complete));
+
+    [Fact]
+    public void LeapDayAuditAnniversaryUsesUtcCalendar()
+    {
+        var recorded = new DateTimeOffset(2024, 2, 29, 12, 0, 0, TimeSpan.Zero);
+        var deadline = new DateTimeOffset(2025, 2, 28, 12, 0, 0, TimeSpan.Zero);
+        Assert.Equal(RetentionDisposition.ArchiveCandidate, SecurityRecordRetentionPolicy.Assess(
+            SecurityRecordClass.SecurityAudit, recorded, deadline.AddTicks(-1), Complete));
+        Assert.Equal(RetentionDisposition.PurgeCandidate, SecurityRecordRetentionPolicy.Assess(
+            SecurityRecordClass.SecurityAudit, recorded, deadline, Complete));
+        Assert.Equal(RetentionDisposition.Retain, SecurityRecordRetentionPolicy.Assess(
+            SecurityRecordClass.SecurityAudit, recorded, deadline, Complete with { UnderHold = true }));
+    }
 
     [Fact]
     public void FinancialUnknownFutureAndUnreviewedRecordsRemainUntouched()
