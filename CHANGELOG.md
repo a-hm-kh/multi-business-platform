@@ -80,3 +80,7 @@ Created documentation and source traceability register. Recorded founder develop
 - PR #18: all tests passed; merged durable receipt and atomic targeted revocation.
 - PR #19: verified event-to-database adapter and concurrent delivery tests submitted; CI pending.
 - Proposed security log retention documented separately; no purge or deployment enabled.
+
+## Verified logout integration and retention approval
+- PR #19: all CI gates passed; merged actual event-to-database revocation and concurrent retry.
+- DEC-027: founder approved security retention policy. Automatic deletion remains disabled pending safety and privacy acceptance.
