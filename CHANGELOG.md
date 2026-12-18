@@ -63,3 +63,7 @@ Created documentation and source traceability register. Recorded founder develop
 ## Open-ended internal session verification — 18 December 2026
 - PR #14: verified and merged open-ended session metadata and short-token checks, 84 tests and 15 foundation/EF markers.
 - PR #15: actual provider timeout and renewal tests in a disposable realm submitted; CI pending. No production client or configuration change.
+
+## Provider renewal boundary — 18 December 2026
+- PR #15: actual accelerated Keycloak renewal, expiry, fresh login and logout checks verified and merged.
+- PR #16: dedicated signed logout token validation and negative tests submitted; CI pending. No new endpoint, writer, or paid dependency.
