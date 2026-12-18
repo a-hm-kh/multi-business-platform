@@ -25,3 +25,8 @@ Created documentation and source traceability register. Recorded founder develop
 - PR #4: verified and merged isolated self-hosted Keycloak infrastructure, PostgreSQL, OIDC discovery, realm separation and PKCE restrictions.
 - PR #5: verified and merged JWT bearer adapter and default-deny policies. 63 tests passed; pinned corrected cryptography dependency and upgraded test host without suppressing checks.
 - PR #6: live fixture login and token verification in progress; application login UI, internal account binding, MFA, branch/tenant authorization remain pending.
+
+## Live identity and external account mapping — 18 December 2026
+- PR #6: verified and merged real Keycloak authorization-code login, live bearer validation and refresh/code replay rejection.
+- PR #7: verified and merged external identity registry and read-only account mapping, 63 cases and eight foundation smoke groups passed.
+- PR #8: customer session binding and real PostgreSQL resolver integration tests submitted; pending CI. No operational authentication endpoint or production deployment.
