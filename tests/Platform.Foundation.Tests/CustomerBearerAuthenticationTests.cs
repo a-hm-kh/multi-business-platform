@@ -90,7 +90,7 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
             Audience = variation == "wrong-audience" ? "another-api" :
                 variation == "audience-slash" ? CustomerBearerAuthentication.Audience + "/" : CustomerBearerAuthentication.Audience,
             Claims = claims,
-            IssuedAt = now.AddMinutes(-1),
+            IssuedAt = variation == "expired" ? now.AddMinutes(-5) : now.AddMinutes(-1),
             NotBefore = variation == "future" ? now.AddMinutes(2) : now.AddMinutes(-5),
             Expires = variation == "expired" ? now.AddMinutes(-2) : now.AddMinutes(variation == "long-token" ? 5 : 4),
             SigningCredentials = variation == "unsigned" ? null :
