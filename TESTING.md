@@ -64,3 +64,6 @@ PR #10 push 50278407039 and PR 50278415743 passed 63 cases, 12 foundation/EF smo
 
 ## Logout barrier verification and approved account policy
 PR #11 runs 50279184804 and 50279192297 passed: 63 cases, 14 foundation/EF markers including real concurrent issue/logout, audit, cleanup, and all live Keycloak checks. Merged 1fde0d52e057af84e32f3bc6ee1526c5cd299cc3. PR #12 adds migration 0007 and tests for DEC-020–025, single immutable organization scope, multi-device revocation on suspension and unrelated account unaffected, real distinct provider identities with same contact email, live suspended-token denial. CI pending. No end-to-end twelve-hour authentication deadline or complete account/recovery/MFA/tenant authorization acceptance yet.
+
+## Independent account policy verification
+PR #12 runs 50282133268 and 50282142964 passed 63 cases, 15 foundation/EF markers, live distinct same-email provider sign-ins, suspended-token denial, refresh/replay and cleanup. Merged 5fc74be7fc4e34d2814d0204cac7aa84d6db2e2f. Multi-device suspension and independent account unaffected tested in actual PostgreSQL; physical tenant isolation and simultaneous real-user acceptance remain open. PR #13 adds authentication-time and token lifetime boundary tests and live refresh auth_time stability; CI pending.
