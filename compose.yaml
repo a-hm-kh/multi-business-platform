@@ -32,7 +32,7 @@ services:
     volumes:
       - ./database/platform/migrations:/migrations:ro
     networks: [database]
-    command: [psql, --no-psqlrc, --set, ON_ERROR_STOP=1, --file, /migrations/0001_control_registry.sql, --file, /migrations/0002_identity_registry.sql, --file, /migrations/0003_external_identities.sql, --file, /migrations/0004_customer_session_bindings.sql]
+    command: [psql, --no-psqlrc, --set, ON_ERROR_STOP=1, --file, /migrations/0001_control_registry.sql, --file, /migrations/0002_identity_registry.sql, --file, /migrations/0003_external_identities.sql, --file, /migrations/0004_customer_session_bindings.sql, --file, /migrations/0005_session_lifecycle.sql]
   api:
     build:
       context: .
