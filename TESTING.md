@@ -73,3 +73,6 @@ Runs 50283214685 and 50283222796 passed all jobs, 82 tests, live five-minute tok
 
 ## DEC-026 replacement CI
 PR #13 closed unmerged. PR #14 final head d6ec57e688f8f9a6487a8044dec805094f2d236b, push 50285721279 and PR 50285728246. Adds open-ended internal session metadata and tests at simulated elapsed times, with finite explicit deadlines, suspension, revocation and prior regressions preserved. Actual Keycloak token lifetime and refresh stability tested in existing gate; actual continuous provider renewal beyond 12/24 hours not yet verified. CI pending.
+
+## Open-ended internal session verification
+PR #14 runs 50285721279 and 50285728246 passed 84 cases, zero failures/skips, 15 foundation/EF markers and all live Keycloak checks. Merged 053aaefe186c7d657a028476bb65ab7c0e8d9b25. Elapsed multi-day internal time was simulated; actual Keycloak realm still has its finite settings. PR #15 head ea19c4f464126e516e42bbc2174046e7853d9a7d adds accelerated actual provider expiration, renewal, new sign-in and logout tests. CI pending. No real multi-day operation or shift acceptance yet.
