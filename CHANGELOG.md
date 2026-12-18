@@ -89,3 +89,6 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #20: bounded callback contract verified and merged.
 - PR #21: loopback HTTP callback and real DB outage/retry tests submitted; CI pending.
+
+- PR #21: corrected recovery fixture; all CI gates passed, live HTTP outage/retry merged.
+- PR #22: bounded provider state check and test-only local/provider eligibility before delayed event receipt; CI pending. No production route or paid dependency.
