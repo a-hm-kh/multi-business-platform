@@ -4,6 +4,10 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.Logging;
 using Platform.Api.Modules.Authentication;
+using Platform.Api.Modules.Identity;
+using Platform.Api.Infrastructure;
+using Platform.Api.Foundation;
+using Microsoft.EntityFrameworkCore;
 
 // Executable integration probe only. Not a production API or a user-facing endpoint.
 // No static signing keys: use the same authentication middleware as the real API.
@@ -15,6 +19,16 @@ var idToken = Environment.GetEnvironmentVariable("PROBE_ID_TOKEN")
     ?? throw new InvalidOperationException("Missing ID token.");
 var expectedSubject = Environment.GetEnvironmentVariable("PROBE_EXPECTED_SUBJECT")
     ?? throw new InvalidOperationException("Missing subject.");
+var connection = ControlConnection.Validate(Environment.GetEnvironmentVariable("PROBE_CONTROL_CONNECTION"));
+Guid RequiredId(string name) => Guid.Parse(Environment.GetEnvironmentVariable(name)
+    ?? throw new InvalidOperationException("Missing fixture identifier."));
+var expectedAccount = RequiredId("PROBE_EXPECTED_ACCOUNT");
+var expectedOrganization = RequiredId("PROBE_EXPECTED_ORGANIZATION");
+var expectedSession = RequiredId("PROBE_EXPECTED_SESSION");
+var otherOrganization = RequiredId("PROBE_OTHER_ORGANIZATION");
+var stage = Environment.GetEnvironmentVariable("PROBE_SESSION_STAGE");
+if (stage is not ("unbound" or "active" or "revoked"))
+    throw new InvalidOperationException("Unexpected fixture stage.");
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
     EnvironmentName = "Development",
@@ -23,6 +37,11 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 builder.Logging.ClearProviders(); // Do not emit token or request information.
 builder.WebHost.UseUrls("http://127.0.0.1:0");
 builder.Services.AddCustomerBearerAuthentication(authority);
+builder.Services.AddDbContext<ControlDbContext>(options =>
+    options.UseNpgsql(connection).UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking));
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddScoped<ExternalAccountResolver>();
+builder.Services.AddScoped<CustomerSessionResolver>();
 await using var app = builder.Build();
 app.UseAuthentication();
 app.UseAuthorization();
@@ -32,6 +51,21 @@ app.MapGet("/identity-probe", (HttpContext context) =>
     return identity is not null && identity.Issuer == authority &&
            identity.Subject == expectedSubject && !string.IsNullOrWhiteSpace(identity.ProviderSessionId) &&
            context.User.Claims.All(c => c.Type is "iss" or "sub" or "sid")
+        ? Results.NoContent() : Results.StatusCode(500);
+}).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+// Test-only endpoints. The deployed Platform.Api never maps these routes.
+app.MapGet("/account-probe", async (HttpContext context, ExternalAccountResolver resolver) =>
+{
+    var account = await resolver.ResolveAsync(context.User, context.RequestAborted);
+    if (account is null) return Results.StatusCode(403);
+    return account == expectedAccount ? Results.NoContent() : Results.StatusCode(500);
+}).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+app.MapGet("/session-probe/{organizationId:guid}", async (
+    Guid organizationId, HttpContext context, CustomerSessionResolver resolver) =>
+{
+    var resolved = await resolver.ResolveAsync(context.User, organizationId, context.RequestAborted);
+    if (resolved is null) return Results.StatusCode(403);
+    return resolved == new ResolvedCustomerSession(expectedAccount, expectedSession, expectedOrganization)
         ? Results.NoContent() : Results.StatusCode(500);
 }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
 app.MapGet("/business-probe", () => Results.NoContent()).RequireAuthorization();
@@ -62,6 +96,16 @@ try
     await Expect("/identity-probe", null, HttpStatusCode.Unauthorized);
     await Expect("/business-probe", accessToken, HttpStatusCode.Forbidden);
     Console.WriteLine("PASS: live Keycloak access token, discovery/JWKS, ID token and tampering rejection, business access denied");
+    var sessionPath = $"/session-probe/{expectedOrganization}";
+    await Expect("/account-probe", accessToken,
+        stage == "unbound" ? HttpStatusCode.Forbidden : HttpStatusCode.NoContent);
+    await Expect(sessionPath, accessToken,
+        stage == "active" ? HttpStatusCode.NoContent : HttpStatusCode.Forbidden);
+    await Expect($"/session-probe/{otherOrganization}", accessToken, HttpStatusCode.Forbidden);
+    await Expect(sessionPath, idToken, HttpStatusCode.Unauthorized);
+    await Expect(sessionPath, null, HttpStatusCode.Unauthorized);
+    await Expect(sessionPath, string.Join('.', parts), HttpStatusCode.Unauthorized);
+    Console.WriteLine($"PASS: live token internal account and session eligibility ({stage}); wrong organization and invalid tokens denied");
 }
 finally
 {
