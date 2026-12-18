@@ -172,6 +172,21 @@ def organization_account_policy_checks():
     print('PASS: independent immutable account scope, open-ended 72-hour simulated lifecycle, multi-device suspension, other account unaffected and audit')
 
 
+def provider_logout_receipt_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=9")
+    assert result.returncode == 0 and result.stdout.strip() == 'provider_logout_receipts'
+    fixture = (ROOT / 'database/platform/tests/provider_logout_receipts.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Logout receipt fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','customer_sessions','customer_session_bindings'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Logout receipt fixture rollback failed'
+    print('PASS: durable logout replay receipts, exact retry, conflict denial, targeted revocation, audit and rollback')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -200,6 +215,7 @@ def main():
     session_lifecycle_checks()
     verify_logout_barrier(ROOT)
     organization_account_policy_checks()
+    provider_logout_receipt_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
