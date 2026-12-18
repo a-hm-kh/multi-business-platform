@@ -55,3 +55,6 @@ PR #7 runs 50059308847 and 50059321929 passed 63 cases and all eight foundation 
 
 ## Customer session binding verification
 PR #8 runs 50276729660 and 50276738331 passed: 63 cases, no failures or skips, no build warnings/errors, all 11 foundation/EF smoke PASS markers, actual PostgreSQL resolver checks for inactive states, expiry, revocation, exact identity and organization isolation, runtime write denial and fixture cleanup, plus existing live Keycloak checks. Merged fd162a821db3b3e1fe7fff57a2645b8cf9a52df1. PR #9 combines live tokens with internal resolvers in a disposable probe; CI pending. This does not yet verify issuance/revocation writer or actual tenant DB routing.
+
+## Live session integration verification
+PR #9 push 50277598535 and PR 50277609470 passed: 63 unit cases, all 11 foundation/EF markers and live Keycloak/ASP.NET Core/EF tests for missing, active, refreshed and revoked session bindings, organization rejection, invalid token and replay rejection and disposable cleanup. Merged b05657357e56ff5bd5994c95831289d5a5f463d9. PR #10 adds PostgreSQL lifecycle functions and rollback tests under scoped writer role; CI pending. No endpoint or full session lifecycle accepted yet.
