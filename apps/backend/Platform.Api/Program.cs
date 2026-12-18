@@ -14,6 +14,8 @@ builder.Services.AddDbContext<ControlDbContext>(options =>
     options.UseNpgsql(connection, npgsql => npgsql.CommandTimeout(3))
         .UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking));
 builder.Services.AddScoped<ExternalAccountResolver>();
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddScoped<CustomerSessionResolver>();
 builder.Services.AddHealthChecks()
     .AddCheck<ControlDatabaseHealthCheck>("control-schema", timeout: TimeSpan.FromSeconds(5));
 builder.Services.AddProblemDetails();

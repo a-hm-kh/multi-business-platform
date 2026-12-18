@@ -12,4 +12,7 @@
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
     <PackageReference Include="Npgsql" Version="10.0.4" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Platform.SessionBinding.Probe" />
+  </ItemGroup>
 </Project>

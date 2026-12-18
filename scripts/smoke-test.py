@@ -5,6 +5,7 @@ Never run on a production/customer environment. Does not remove volumes.
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -88,6 +89,55 @@ def external_identity_checks():
     print('PASS: external identity constraints, exact matching, read-only access and rollback')
 
 
+def session_binding_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=4")
+    assert result.returncode == 0 and result.stdout.strip() == 'customer_session_bindings'
+    result = runtime_sql('DELETE FROM control.customer_session_bindings WHERE false')
+    assert result.returncode != 0 and '42501' in result.stderr, 'Runtime binding write unexpectedly permitted'
+
+    tables = ('organizations', 'identity_accounts', 'organization_memberships', 'external_identities',
+              'customer_sessions', 'customer_session_bindings')
+    for table in tables:
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Session probe requires an empty disposable registry'
+
+    def fixture(name):
+        sql = (ROOT / 'database/platform/tests' / name).read_text(encoding='utf-8')
+        result = subprocess.run(
+            ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+             'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1'],
+            cwd=ROOT, input=sql, capture_output=True, text=True, timeout=90)
+        if result.returncode:
+            raise RuntimeError('Session fixture failed: ' + name + '\\n' + result.stderr)
+
+    with tempfile.TemporaryDirectory(prefix='sessionprobe-') as tmp:
+        output = Path(tmp) / 'publish'
+        result = subprocess.run(['dotnet', 'publish', str(ROOT / 'tests/Platform.SessionBinding.Probe'),
+                                 '-c', 'Release', '-o', str(output)],
+                                cwd=ROOT, capture_output=True, text=True, timeout=180)
+        assert result.returncode == 0, 'Session probe build failed: ' + result.stdout + result.stderr
+        # The fixture seed is one transaction. If it fails, do not delete any data.
+        fixture('session_binding_seed.sql')
+        try:
+            # One-off container using only the ordinary read-only runtime role.
+            # No host DB port or test endpoint in the actual API is necessary.
+            result = compose('run', '--rm', '-T', '--no-deps', '--volume',
+                             str(output) + ':/probe:ro', '--entrypoint', 'dotnet',
+                             'api', '/probe/Platform.SessionBinding.Probe.dll', check=False)
+            if result.returncode:
+                raise RuntimeError('Session resolver integration probe failed: ' + result.stderr[-2500:])
+            for marker in ('PASS: actual EF/PostgreSQL external account resolver',
+                           'PASS: actual EF/PostgreSQL session resolution'):
+                assert marker in result.stdout, 'Missing session probe evidence'
+            print(result.stdout.strip())
+        finally:
+            fixture('session_binding_cleanup.sql')
+    for table in tables:
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Session fixture cleanup failed'
+    print('PASS: session binding constraints, runtime write denial and fixture cleanup')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -112,6 +162,7 @@ def main():
     print('PASS: migration can be rerun')
     identity_registry_checks()
     external_identity_checks()
+    session_binding_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
