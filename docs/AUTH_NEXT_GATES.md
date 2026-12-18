@@ -14,12 +14,12 @@ Owner: engineering; sequence chosen for the founder's request to complete four s
 - Simulate actual database unavailability or an intentionally unreachable fixture connection and verify 503, no acknowledgement and successful retry when available. Distinguish lost acknowledgement from failed transaction.
 - Ensure no raw tokens in logs or response, no implicit closing of financial shifts. A fixture receiver acknowledging before commit is not suitable for deployment.
 
-## 3 — Missing/delayed event reconciliation (PR #22 prerequisite, CI pending)
+## 3 — Missing/delayed event reconciliation (PR #22 prerequisite accepted; durable reconciliation pending)
 - Establish empirically whether Keycloak introspection reports an access token inactive after provider logout; Keycloak 26.8.3 requires the introspecting confidential client to be in the token audience (https://www.keycloak.org/docs/26.8.3/upgrading/); use a disposable confidential resource-server client with existing audience platform-business-api, no interactive login or service-account grant. Do not disable the audience check; if used, confidential service credentials must be scoped, server-only, and isolated from business clients. Never assume this behavior without a test.
 - Define fail-closed response to provider verification outage at security-sensitive boundaries without shutting down the application or closing a register. Distinguish invalid identity from unavailable dependency. Do not silently relax the five-minute access-token rule or the signed logout freshness gate.
 - No claim of instantaneous external logout when network delivery is impossible. Local account suspension/revocation remains database enforced; recovery must not allow stale access to continue. Test delayed/lost notification scenarios and recovery. No business endpoints until approved assurance is met.
 
-## 4 — Retention and restore safety groundwork (DEC-027)
+## 4 — Retention and restore safety groundwork (DEC-027, PR #23 CI pending)
 - Keep 90-day receipt history and 12-month security audit policy separate from technical revocation state; no raw credential retention.
 - Define explicit safety proof requirements for removing the last denial marker, including replay, reissue, provider credentials, delayed delivery and backup reconciliation. Never use age alone. Test age boundaries, legal holds, missing proof and failures fail closed.
 - Add a disposable restore test or narrow policy predicate with tests before introducing any purge job. A policy predicate alone is not complete restore acceptance.
