@@ -83,3 +83,6 @@ PR #15 push 50287070431 and PR 50287079832 passed 84 cases, 15 foundation/EF mar
 PR #16 first unit run 50288594453: 115 passed, 1 failed, 0 skipped. The wrong-event negative fixture failed during JWT generation (IDX11025); fixed fixture only, no security check removed or weakened. Retry final head 6ba799405f681eecf170b13d26a056ac45667e74, push 50288761388; acceptance pending.
 
 PR #16 corrected head 6ba799405f681eecf170b13d26a056ac45667e74: push 50288761388 job 155113286059 and PR 50288768405 job 155113312490 completed successfully. Both report 116/116 tests, no failures or skips, zero build warnings/errors, all 15 foundation/EF smoke markers and successful disposable cleanup. Identity-infrastructure jobs 155113286475 and 155113312278 were still running at this check. Do not merge until both complete successfully.
+
+## Signed logout verification
+Corrected PR #16 head 6ba799405f681eecf170b13d26a056ac45667e74 passed both 50288761388 and 50288768405 including all identity jobs. 116 cases, 15 foundation/EF markers, actual Keycloak regressions and cleanup. Merged 8bf15ecfb5658d3adf9012cb4d60d4b2337411c2. PR #17 tests live backchannel delivery and actual validator against discovery keys; CI pending. Internal revocation and durable replay not yet integrated.
