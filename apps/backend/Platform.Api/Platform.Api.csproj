@@ -14,5 +14,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Platform.SessionBinding.Probe" />
+    <InternalsVisibleTo Include="Platform.LiveIdentity.Probe" />
   </ItemGroup>
 </Project>
