@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import uuid
 
+from restore_logout_fixture import quarantined_restore
+
 
 @contextmanager
 def control_fixture(root, issuer, subject, token, with_receipt_writer=False):
@@ -145,7 +147,9 @@ has_table_privilege('platform_logout_runtime','control.provider_logout_receipts'
                     run('stop', 'postgres')
 
             if with_receipt_writer:
-                yield config, seed, revoke, suspend, set_database_available
+                def prepare_restore():
+                    return quarantined_restore(run, sql, issuer, subject, sid, org, session)
+                yield config, seed, revoke, suspend, set_database_available, prepare_restore
             else:
                 yield config, seed, revoke, suspend
             if with_receipt_writer:
