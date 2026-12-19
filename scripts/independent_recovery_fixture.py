@@ -32,7 +32,7 @@ def snapshot_query():
     return 'SELECT jsonb_build_object(' + fields + ')::text;'
 
 
-def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org):
+def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root):
     project = prefix[prefix.index('-p') + 1]
     if not re.fullmatch(r'livecontrol[0-9a-f]{12}', project):
         raise RuntimeError('Refusing source removal outside a disposable fixture')
@@ -45,19 +45,52 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
             len(expected['account_state_audit']) != 1):
         raise RuntimeError('Unexpected independent recovery source state')
 
-    # A private, temporary file outside both database volumes. Contains only
-    # generated test rows. Not an encrypted, offsite, or production backup.
+    # Synthetic fixture only: a bounded AES-256-GCM envelope, ephemeral
+    # key separate from encrypted backup, no plaintext dump written to disk.
+    key = secrets.token_hex(32)
+    probe = root / 'tests/Platform.LiveIdentity.Probe/bin/Release/net10.0/Platform.LiveIdentity.Probe.dll'
+
+    def crypt(mode, data, secret=key, reject=False):
+        result = subprocess.run(
+            ['dotnet', str(probe), mode], input=data, capture_output=True,
+            cwd=root, env=dict(env, PROBE_BACKUP_KEY=secret), timeout=45)
+        if reject:
+            if result.returncode != 1 or result.stdout or result.stderr.strip() != b'Backup fixture operation rejected.':
+                raise RuntimeError('Invalid encrypted backup was not rejected without plaintext')
+            return None
+        if result.returncode or not result.stdout:
+            raise RuntimeError('Authenticated backup fixture operation failed')
+        return result.stdout
+
     with tempfile.TemporaryDirectory(prefix='control-recovery-') as tmp:
-        backup = Path(tmp) / 'committed.dump'
-        with backup.open('xb') as output:
-            result = subprocess.run(
-                [*prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
-                 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_dump -h 127.0.0.1 '
-                 '-U platform_bootstrap -d platform_control -Fc'],
-                cwd=work, env=env, stdout=output, stderr=subprocess.PIPE, timeout=90)
-        if result.returncode or backup.stat().st_size == 0:
+        backup = Path(tmp) / 'committed.encrypted'
+        result = subprocess.run(
+            [*prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
+             'export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_dump -h 127.0.0.1 '
+             '-U platform_bootstrap -d platform_control -Fc'],
+            cwd=work, env=env, capture_output=True, timeout=90)
+        if result.returncode or not result.stdout or len(result.stdout) > 16 * 1024 * 1024:
             raise RuntimeError('Committed fixture backup failed')
-        digest = hashlib.sha256(backup.read_bytes()).digest()
+        digest = hashlib.sha256(result.stdout).digest()
+        encrypted = crypt('backup-encrypt', result.stdout)
+        if encrypted == crypt('backup-encrypt', result.stdout):
+            raise RuntimeError('Backup encryption nonce was reused')
+        del result
+        # Reject modifications of format header, nonce, tag and ciphertext,
+        # truncated envelope and a different independent key.
+        for offset in (0, len(b'PLATFORM-FIXTURE-BACKUP-1'),
+                       len(b'PLATFORM-FIXTURE-BACKUP-1') + 12, len(encrypted) - 1):
+            changed = bytearray(encrypted)
+            changed[offset] ^= 1
+            crypt('backup-decrypt', bytes(changed), reject=True)
+        crypt('backup-decrypt', encrypted[:-1], reject=True)
+        crypt('backup-decrypt', encrypted, secrets.token_hex(32), reject=True)
+        crypt('backup-decrypt', encrypted, '', reject=True)
+        backup.write_bytes(encrypted)
+        if hashlib.sha256(crypt('backup-decrypt', backup.read_bytes())).digest() != digest:
+            raise RuntimeError('Encrypted backup round trip failed')
+        del encrypted
+        print('PASS: actual committed PostgreSQL backup encrypted with AES-256-GCM; modified/truncated envelopes and wrong key rejected without plaintext', flush=True)
 
         run('down', '-v', '--remove-orphans')
         # Check successful Docker responses, not an ambiguous failed inspect.
@@ -102,14 +135,15 @@ CREATE DATABASE security_recovery_fixture TEMPLATE template0;
 REVOKE ALL ON DATABASE security_recovery_fixture FROM PUBLIC;
 REVOKE CONNECT ON DATABASE security_recovery_fixture FROM platform_runtime,platform_logout_runtime,platform_migrator;
 """)
-            if hashlib.sha256(backup.read_bytes()).digest() != digest:
+            plaintext = crypt('backup-decrypt', backup.read_bytes())
+            if hashlib.sha256(plaintext).digest() != digest:
                 raise RuntimeError('Committed backup integrity mismatch')
-            with backup.open('rb') as source:
-                result = subprocess.run(
-                    [*recovery_prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
-                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_restore -h 127.0.0.1 '
-                     '-U platform_bootstrap -d security_recovery_fixture --exit-on-error --single-transaction'],
-                    cwd=work, env=recovery_env, stdin=source, capture_output=True, timeout=90)
+            result = subprocess.run(
+                [*recovery_prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
+                 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_restore -h 127.0.0.1 '
+                 '-U platform_bootstrap -d security_recovery_fixture --exit-on-error --single-transaction'],
+                cwd=work, env=recovery_env, input=plaintext, capture_output=True, timeout=90)
+            del plaintext
             if result.returncode:
                 raise RuntimeError('Independent committed backup restoration failed')
 

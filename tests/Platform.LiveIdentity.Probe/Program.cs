@@ -9,6 +9,12 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["backup-encrypt"] or ["backup-decrypt"])
+{
+    await Platform.LiveIdentity.Probe.BackupEnvelopeProbe.RunAsync(args[0] == "backup-encrypt");
+    return;
+}
+
 if (args is ["logout"] or ["logout-unavailable"])
 {
     await Platform.LiveIdentity.Probe.LogoutProbe.RunAsync(args[0] == "logout-unavailable");
