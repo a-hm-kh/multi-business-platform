@@ -26,3 +26,7 @@ Owner: engineering; sequence chosen for the founder's request to complete four s
 - No automatic deletion or archive rollout until actual restore, privacy/jurisdiction and production acceptance gates are satisfied.
 
 Related requirements AUTH-POL-01–13, decisions DEC-020–027. Later prerequisites: account invitation/approval, session management interfaces, owner and platform administrator MFA, recovery and notifications, branch and separate tenant database provisioning/isolation. This document does not reorder the project's commercial rollout.
+
+
+## Current execution order — founder-approved revision, 19 December 2026
+The preceding four preliminary gates are accepted; PR #27–38 extended disposable recovery fixtures, culminating in verified concurrent activation CAS. Full durable reconciliation, production backup and retention safety remain open. The revised ROADMAP.md now governs implementation order: operational enrollment, scoped account/session management and reconciliation, privileged MFA/recovery, tenant provisioning and branch/permission isolation, then integrated core acceptance. The listed gates remain mandatory before the relevant protected operations, production restore or purge; development of inert components is not production acceptance. No automatic deletion or relaxed security policy.
