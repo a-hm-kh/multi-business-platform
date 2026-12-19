@@ -5,9 +5,6 @@ to reopen a restored database. No raw tokens are copied to the restore test.
 """
 import json
 
-RESTORE_DB = 'security_restore_fixture'
-
-
 def quarantined_restore(run, sql, issuer, subject, sid, organization, session):
     # All commands run inside the uniquely named disposable control Compose stack.
     # An unrelated device remains active to detect accidental broad revocation.
@@ -78,6 +75,9 @@ esac
         raw = sql("""SELECT json_build_array(issuer,subject,provider_session_id,event_id)::text
 FROM control.provider_logout_receipts
 WHERE issuer=:'issuer' AND subject=:'subject' AND provider_session_id=:'sid';""")
+        if not raw:
+            assert_quarantine()
+            raise RuntimeError('Missing authoritative committed restore receipt')
         event = json.loads(raw)
         if not isinstance(event, list) or len(event) != 4 or event[:3] != [issuer, subject, sid] or not isinstance(event[3], str) or not event[3]:
             raise RuntimeError('Missing authoritative committed restore receipt')
