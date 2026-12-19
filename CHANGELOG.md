@@ -98,3 +98,6 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #23: verified DEC-027 retention assessment and receipt history isolation; merged.
 - PR #24: actual quarantined logical restore and committed receipt replay tests submitted; CI pending. No production recovery or deletion enabled.
+
+- PR #24: actual quarantined logical restore and receipt replay verified and merged.
+- PR #25: administrative revocation and multi-device suspension replay in restored database submitted; CI pending. No production recovery, deletion or new paid dependency.
