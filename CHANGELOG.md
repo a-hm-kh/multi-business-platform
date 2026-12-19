@@ -101,3 +101,6 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #24: actual quarantined logical restore and receipt replay verified and merged.
 - PR #25: administrative revocation and multi-device suspension replay in restored database submitted; CI pending. No production recovery, deletion or new paid dependency.
+
+- PR #25: actual restore of targeted revocation and multi-device suspension verified and merged.
+- PR #26: independent cluster recovery after disposable source volume loss submitted; CI pending. No production restore or purge.
