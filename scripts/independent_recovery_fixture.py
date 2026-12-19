@@ -45,6 +45,16 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
             len(expected['account_state_audit']) != 1):
         raise RuntimeError('Unexpected independent recovery source state')
 
+    # Add a second active device before the backup, so post-backup revocation
+    # can be exercised without sacrificing the existing unaffected device.
+    late_session = sql("""SELECT control.issue_customer_session(
+ :'issuer', :'subject', :'sid' || '-post-backup', :'org')::text;""")
+    if not late_session:
+        raise RuntimeError('Post-backup fixture device issuance failed')
+    expected = json.loads(sql(snapshot_query()))
+    if len(expected['customer_sessions']) != 6:
+        raise RuntimeError('Unexpected post-backup fixture baseline')
+
     # Synthetic fixture only: a bounded AES-256-GCM envelope, ephemeral
     # key separate from encrypted backup, no plaintext dump written to disk.
     key = secrets.token_hex(32)
@@ -106,6 +116,30 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
         del encrypted
         print('PASS: actual committed PostgreSQL backup encrypted with AES-256-GCM; modified/truncated envelopes and wrong key rejected without plaintext', flush=True)
 
+        # Commit a synthetic logout receipt AFTER the base backup. This tests
+        # the database capability, not a second real provider callback.
+        late_event = uuid.uuid4().hex
+        if sql("SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup','" + late_event + "');") != 't':
+            raise RuntimeError('Post-backup receipt commit failed')
+        raw = sql("""SELECT jsonb_build_object(
+ 'issuer',r.issuer,'subject',r.subject,'sid',r.provider_session_id,
+ 'event',r.event_id,'session',s.id,'account',s.account_id,'org',s.organization_id)::text
+ FROM control.provider_logout_receipts r
+ JOIN control.customer_session_bindings b ON b.issuer=r.issuer AND b.subject=r.subject AND b.provider_session_id=r.provider_session_id
+ JOIN control.customer_sessions s ON s.id=b.session_id AND s.account_id=b.account_id
+ WHERE r.issuer=:'issuer' AND r.subject=:'subject'
+ AND r.provider_session_id=:'sid' || '-post-backup' AND s.revoked_at IS NOT NULL;""")
+        evidence = json.loads(raw)
+        if evidence['event'] != late_event or evidence['session'] != late_session:
+            raise RuntimeError('Post-backup committed evidence mismatch')
+        journal_key = secrets.token_hex(32)
+        journal = Path(tmp) / 'post-backup.encrypted'
+        def encode_journal(record):
+            return crypt('backup-encrypt', json.dumps(record, sort_keys=True).encode(), journal_key)
+        journal.write_bytes(encode_journal({'backup_sha256': digest.hex(), 'receipt': evidence}))
+        del evidence, raw, late_event
+        print('PASS: post-backup committed denial captured in separately encrypted fixture journal', flush=True)
+
         run('down', '-v', '--remove-orphans')
         # Check successful Docker responses, not an ambiguous failed inspect.
         for args in (['volume', 'ls', '-q'], ['ps', '-aq']):
@@ -130,12 +164,12 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
                 raise RuntimeError('Independent recovery fixture command failed: ' + args[0])
             return result.stdout.strip()
 
-        def restored(statement):
+        def restored(statement, *values):
             return recovery('exec', '-T', 'postgres', 'sh', '-ec',
                 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
                 '-U platform_bootstrap -d security_recovery_fixture -v ON_ERROR_STOP=1 -Atq "$@"',
                 'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
-                '-v', 'org=' + org, '-v', 'other_org=' + other_org, input_text=statement)
+                '-v', 'org=' + org, '-v', 'other_org=' + other_org, *values, input_text=statement)
 
         try:
             recovery('up', '-d', '--wait', 'postgres', timeout=300)
@@ -194,6 +228,94 @@ ROLLBACK;""")
             if result.splitlines() != ['t'] * 6 or json.loads(restored(snapshot_query())) != expected:
                 raise RuntimeError('Recovered session denial, unaffected device or rollback failed')
             print('PASS: fresh PostgreSQL cluster restored committed security rows and original audit timestamps after source loss; revoked/suspended denied, unrelated device active, runtime quarantined', flush=True)
+
+            # The restored base still has the late device active. Never grant
+            # runtime CONNECT; a missing or invalid journal blocks reconciliation.
+            target = json.loads(restored("""SELECT jsonb_build_object(
+ 'issuer',b.issuer,'subject',b.subject,'sid',b.provider_session_id,
+ 'session',s.id,'account',s.account_id,'org',s.organization_id)::text
+ FROM control.customer_session_bindings b JOIN control.customer_sessions s
+ ON s.id=b.session_id AND s.account_id=b.account_id
+ WHERE b.issuer=:'issuer' AND b.subject=:'subject'
+ AND b.provider_session_id=:'sid' || '-post-backup';"""))
+            if target['session'] != late_session:
+                raise RuntimeError('Restored post-backup target mismatch')
+
+            def read_journal(path):
+                if not path.is_file():
+                    raise ValueError('Missing post-backup journal')
+                record = json.loads(crypt('backup-decrypt', path.read_bytes(), journal_key))
+                if not isinstance(record, dict) or set(record) != {'backup_sha256', 'receipt'} or record['backup_sha256'] != digest.hex():
+                    raise ValueError('Post-backup journal checkpoint mismatch')
+                receipt = record['receipt']
+                if not isinstance(receipt, dict) or set(receipt) != set(target) | {'event'}:
+                    raise ValueError('Post-backup receipt shape mismatch')
+                if any(receipt[k] != v for k, v in target.items()) or not isinstance(receipt['event'], str) or not re.fullmatch(r'[0-9a-f]{32}', receipt['event']):
+                    raise ValueError('Post-backup receipt scope mismatch')
+                return receipt
+
+            def apply_journal(path):
+                receipt = read_journal(path)
+                return restored("""BEGIN;
+SET LOCAL ROLE platform_logout_runtime;
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup',:'late_event');
+COMMIT;""", '-v', 'late_event=' + receipt['event'])
+
+            # Authenticated but wrong checkpoint/scope must also be rejected,
+            # and failed validation must leave every baseline row unchanged.
+            valid = read_journal(journal)
+            wrong = Path(tmp) / 'wrong.encrypted'
+            for record in (
+                {'backup_sha256': '0' * 64, 'receipt': valid},
+                {'backup_sha256': digest.hex(), 'receipt': dict(valid, org=other_org)},
+            ):
+                wrong.write_bytes(encode_journal(record))
+                try:
+                    apply_journal(wrong)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError('Wrong journal was accepted')
+            try:
+                apply_journal(Path(tmp) / 'missing.encrypted')
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError('Missing journal was accepted')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Rejected journal changed restored state')
+
+            if apply_journal(journal) != 't':
+                raise RuntimeError('Post-backup receipt replay failed')
+            after = json.loads(restored(snapshot_query()))
+            if apply_journal(journal) != 't' or json.loads(restored(snapshot_query())) != after:
+                raise RuntimeError('Post-backup replay was not idempotent')
+            for table in TABLES:
+                if table not in ('customer_sessions', 'session_lifecycle_audit',
+                                 'provider_session_logout_barriers', 'provider_logout_receipts') and after[table] != expected[table]:
+                    raise RuntimeError('Post-backup replay changed unrelated registry state')
+            before_sessions = {row['id']: row for row in expected['customer_sessions']}
+            after_sessions = {row['id']: row for row in after['customer_sessions']}
+            if (before_sessions.keys() != after_sessions.keys() or
+                    before_sessions[late_session]['revoked_at'] is not None or
+                    after_sessions[late_session]['revoked_at'] is None or
+                    any(after_sessions[k] != v for k, v in before_sessions.items() if k != late_session)):
+                raise RuntimeError('Post-backup replay affected unrelated sessions')
+            for table in ('session_lifecycle_audit', 'provider_session_logout_barriers', 'provider_logout_receipts'):
+                if len(after[table]) != len(expected[table]) + 1 or any(row not in after[table] for row in expected[table]):
+                    raise RuntimeError('Post-backup replay audit or receipt mismatch')
+            if restored("""BEGIN;
+SET LOCAL ROLE platform_session_writer;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+ROLLBACK;""").splitlines() != ['t', 't']:
+                raise RuntimeError('Post-backup denial or unaffected device failed')
+            if restored("""SELECT
+ has_database_privilege('platform_runtime',current_database(),'CONNECT'),
+ has_database_privilege('platform_migrator',current_database(),'CONNECT'),
+ has_database_privilege('platform_logout_runtime',current_database(),'CONNECT');""") != 'f|f|f':
+                raise RuntimeError('Post-backup reconciliation lost quarantine')
+            print('PASS: post-backup denial recovered from encrypted journal after source loss; missing/mismatched evidence rejected, replay idempotent, unrelated device active, quarantine preserved', flush=True)
         finally:
             recovery('down', '-v', '--remove-orphans')
             print('PASS: independent recovery environment removed', flush=True)
