@@ -120,7 +120,7 @@ def verify_publication(root, journal_bytes, checkpoint_bytes, cwd, env):
 def archive_volume(work, env, key_archive=False):
     """Separate disposable Docker volume, never attached to the source DB."""
     name = ('livekeyarchive' if key_archive else 'livearchive') + uuid.uuid4().hex[:12]
-    files = (('keys.encrypted',) if key_archive else
+    files = (('keys.encrypted', 'keys-rotated.encrypted') if key_archive else
              ('committed.encrypted', 'post-backup.encrypted', 'terminal.encrypted'))
 
     def docker(*args, data=None, expect=0):
@@ -427,6 +427,29 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
         key_archive('keys.encrypted', wrapped)
         if hashlib.sha256(key_archive('keys.encrypted')).digest() != wrapped_digest:
             raise RuntimeError('Wrapped key archive readback mismatch')
+        # Rewrap the same data keys under a new generation without changing
+        # any archived backup bytes. Retain the old envelope for a stale-version
+        # rejection test, not as an accepted recovery option.
+        next_wrapping_key = secrets.token_hex(32)
+        rotated_record = dict(key_record, version=2)
+        rotated = crypt('backup-encrypt', canonical(rotated_record), next_wrapping_key)
+        rotated_digest = hashlib.sha256(rotated).digest()
+        key_archive('keys-rotated.encrypted', rotated)
+        if hashlib.sha256(key_archive('keys-rotated.encrypted')).digest() != rotated_digest:
+            raise RuntimeError('Rotated key archive readback mismatch')
+        if json.loads(crypt('backup-decrypt', rotated, next_wrapping_key)) != rotated_record:
+            raise RuntimeError('Rotated key archive authentication mismatch')
+        crypt('backup-decrypt', rotated, wrapping_key, reject=True)
+        crypt('backup-decrypt', wrapped, next_wrapping_key, reject=True)
+        for filename, expected_digest in archive_digests.items():
+            if hashlib.sha256(archive(filename)).digest() != expected_digest:
+                raise RuntimeError('Wrapping key rotation changed archived data')
+        # Pin the new version only after successful readback and authentication.
+        # This is an in-memory fixture decision, not a durable KMS transaction.
+        wrapped_digest = rotated_digest
+        wrapping_key = next_wrapping_key
+        del next_wrapping_key, rotated_record, rotated, rotated_digest
+        print('PASS: wrapping key rotated without changing archived ciphertext; retired key cannot decrypt new envelope', flush=True)
         # Remove active data-key references; the crypt helper has no captured
         # default key. This is logical reference removal, not memory erasure.
         del key_record, wrapped, key, journal_key, checkpoint_key
@@ -462,7 +485,9 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
         print('PASS: fresh archive readers recovered exact encrypted files after source volume loss', flush=True)
         # Explicitly deny recovery without the wrapping key, with a different
         # wrapping key, or with modified/truncated wrapped key ciphertext.
-        wrapped = key_archive('keys.encrypted')
+        stale = key_archive('keys.encrypted')
+        wrapped = key_archive('keys-rotated.encrypted')
+        crypt('backup-decrypt', stale, wrapping_key, reject=True)
         crypt('backup-decrypt', wrapped, '', reject=True)
         crypt('backup-decrypt', wrapped, secrets.token_hex(32), reject=True)
         crypt('backup-decrypt', wrapped[:-1], wrapping_key, reject=True)
@@ -476,7 +501,7 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
             decoded = json.loads(crypt('backup-decrypt', candidate, wrapping_key))
             if (not isinstance(decoded, dict)
                     or set(decoded) != {'version', 'backup_sha256', 'archive_sha256', 'keys'}
-                    or decoded['version'] != 1
+                    or type(decoded['version']) is not int or decoded['version'] != 2
                     or decoded['backup_sha256'] != digest.hex()
                     or decoded['archive_sha256'] != {n: h.hex() for n, h in archive_digests.items()}
                     or not isinstance(decoded['keys'], dict)
@@ -487,7 +512,9 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
                 raise ValueError('Wrapped key scope or format mismatch')
             return decoded['keys']
 
-        for invalid in (b'', bytes(altered)):
+        # A previously valid archived envelope must not be accepted after
+        # rotation, even when it still exists on the key archive volume.
+        for invalid in (b'', bytes(altered), stale):
             try:
                 unwrap(invalid)
             except ValueError:
@@ -496,7 +523,7 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
                 raise RuntimeError('Missing or altered wrapped key archive accepted')
         keys = unwrap(wrapped)
         key, journal_key, checkpoint_key = keys['backup'], keys['journal'], keys['terminal']
-        del keys, wrapped, altered, wrapping_key
+        del keys, wrapped, altered, stale, wrapping_key
         # Separation of purpose: no key may decrypt the other two files.
         encrypted_files = [(backup, key), (journal, journal_key), (checkpoint, checkpoint_key)]
         for path, correct in encrypted_files:
@@ -504,7 +531,7 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
                 if wrong != correct:
                     crypt('backup-decrypt', path.read_bytes(), wrong, reject=True)
         del encrypted_files, correct, wrong
-        print('PASS: wrapped keys recovered after source loss; missing, wrong and tampered key material rejected; cross-purpose decryption denied', flush=True)
+        print('PASS: rotated wrapped keys recovered after source loss; stale generation, missing, wrong and tampered key material rejected; cross-purpose decryption denied', flush=True)
 
         recovery_prefix = list(prefix)
         recovery_prefix[recovery_prefix.index('-p') + 1] = 'liverecovery' + uuid.uuid4().hex[:12]
