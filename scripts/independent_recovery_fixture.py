@@ -47,12 +47,13 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
 
     # Add a second active device before the backup, so post-backup revocation
     # can be exercised without sacrificing the existing unaffected device.
-    late_session = sql("""SELECT control.issue_customer_session(
- :'issuer', :'subject', :'sid' || '-post-backup', :'org')::text;""")
-    if not late_session:
+    late_sessions = sql("""SELECT control.issue_customer_session(
+ :'issuer', :'subject', :'sid' || '-post-backup-' || n, :'org')::text
+ FROM generate_series(1,2) n;""").splitlines()
+    if len(late_sessions) != 2 or not all(late_sessions) or len(set(late_sessions)) != 2:
         raise RuntimeError('Post-backup fixture device issuance failed')
     expected = json.loads(sql(snapshot_query()))
-    if len(expected['customer_sessions']) != 6:
+    if len(expected['customer_sessions']) != 7:
         raise RuntimeError('Unexpected post-backup fixture baseline')
 
     # Synthetic fixture only: a bounded AES-256-GCM envelope, ephemeral
@@ -116,29 +117,54 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
         del encrypted
         print('PASS: actual committed PostgreSQL backup encrypted with AES-256-GCM; modified/truncated envelopes and wrong key rejected without plaintext', flush=True)
 
-        # Commit a synthetic logout receipt AFTER the base backup. This tests
-        # the database capability, not a second real provider callback.
-        late_event = uuid.uuid4().hex
-        if sql("SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup','" + late_event + "');") != 't':
-            raise RuntimeError('Post-backup receipt commit failed')
-        raw = sql("""SELECT jsonb_build_object(
+        # Commit two synthetic receipts AFTER the base backup. Keep the
+        # expected terminal checkpoint separate from the encrypted journal.
+        events = []
+        for n in (1, 2):
+            event = uuid.uuid4().hex
+            if sql("SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-" + str(n) + "','" + event + "');") != 't':
+                raise RuntimeError('Post-backup receipt commit failed')
+            events.append(event)
+        raw = sql("""SELECT jsonb_agg(jsonb_build_object(
  'issuer',r.issuer,'subject',r.subject,'sid',r.provider_session_id,
- 'event',r.event_id,'session',s.id,'account',s.account_id,'org',s.organization_id)::text
+ 'event',r.event_id,'session',s.id,'account',s.account_id,'org',s.organization_id)
+ ORDER BY r.provider_session_id)::text
  FROM control.provider_logout_receipts r
  JOIN control.customer_session_bindings b ON b.issuer=r.issuer AND b.subject=r.subject AND b.provider_session_id=r.provider_session_id
  JOIN control.customer_sessions s ON s.id=b.session_id AND s.account_id=b.account_id
  WHERE r.issuer=:'issuer' AND r.subject=:'subject'
- AND r.provider_session_id=:'sid' || '-post-backup' AND s.revoked_at IS NOT NULL;""")
+ AND r.provider_session_id IN (:'sid' || '-post-backup-1', :'sid' || '-post-backup-2')
+ AND s.revoked_at IS NOT NULL;""")
         evidence = json.loads(raw)
-        if evidence['event'] != late_event or evidence['session'] != late_session:
+        if ([r['event'] for r in evidence] != events or
+                [r['session'] for r in evidence] != late_sessions):
             raise RuntimeError('Post-backup committed evidence mismatch')
         journal_key = secrets.token_hex(32)
+        checkpoint_key = secrets.token_hex(32)
         journal = Path(tmp) / 'post-backup.encrypted'
+        checkpoint = Path(tmp) / 'terminal.encrypted'
+
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
         def encode_journal(record):
-            return crypt('backup-encrypt', json.dumps(record, sort_keys=True).encode(), journal_key)
-        journal.write_bytes(encode_journal({'backup_sha256': digest.hex(), 'receipt': evidence}))
-        del evidence, raw, late_event
-        print('PASS: post-backup committed denial captured in separately encrypted fixture journal', flush=True)
+            return crypt('backup-encrypt', canonical(record), journal_key)
+
+        def journal_record(receipts):
+            return {'backup_sha256': digest.hex(), 'entries': [
+                {'sequence': i, 'receipt': receipt}
+                for i, receipt in enumerate(receipts, 1)]}
+
+        record = journal_record(evidence)
+        terminal = {'backup_sha256': digest.hex(), 'count': len(record['entries']),
+                    'journal_sha256': hashlib.sha256(canonical(record)).hexdigest()}
+        journal.write_bytes(encode_journal(record))
+        checkpoint.write_bytes(crypt('backup-encrypt', canonical(terminal), checkpoint_key))
+        # Pin the terminal ciphertext digest in test memory. A valid older
+        # checkpoint cannot replace the expected terminal checkpoint here.
+        terminal_digest = hashlib.sha256(checkpoint.read_bytes()).digest()
+        del evidence, raw, events, event, record, terminal
+        print('PASS: two committed post-backup denials and independent terminal checkpoint captured', flush=True)
 
         run('down', '-v', '--remove-orphans')
         # Check successful Docker responses, not an ambiguous failed inspect.
@@ -229,59 +255,118 @@ ROLLBACK;""")
                 raise RuntimeError('Recovered session denial, unaffected device or rollback failed')
             print('PASS: fresh PostgreSQL cluster restored committed security rows and original audit timestamps after source loss; revoked/suspended denied, unrelated device active, runtime quarantined', flush=True)
 
-            # The restored base still has the late device active. Never grant
-            # runtime CONNECT; a missing or invalid journal blocks reconciliation.
-            target = json.loads(restored("""SELECT jsonb_build_object(
+            # The restored base has both late devices active. Verify the
+            # terminal commitment and all entry scopes before any SQL replay.
+            targets = json.loads(restored("""SELECT jsonb_agg(jsonb_build_object(
  'issuer',b.issuer,'subject',b.subject,'sid',b.provider_session_id,
- 'session',s.id,'account',s.account_id,'org',s.organization_id)::text
+ 'session',s.id,'account',s.account_id,'org',s.organization_id)
+ ORDER BY b.provider_session_id)::text
  FROM control.customer_session_bindings b JOIN control.customer_sessions s
  ON s.id=b.session_id AND s.account_id=b.account_id
  WHERE b.issuer=:'issuer' AND b.subject=:'subject'
- AND b.provider_session_id=:'sid' || '-post-backup';"""))
-            if target['session'] != late_session:
+ AND b.provider_session_id IN (:'sid' || '-post-backup-1', :'sid' || '-post-backup-2');"""))
+            if [r['session'] for r in targets] != late_sessions:
                 raise RuntimeError('Restored post-backup target mismatch')
 
-            def read_journal(path):
-                if not path.is_file():
-                    raise ValueError('Missing post-backup journal')
+            def read_journal(path, terminal_path):
+                if not path.is_file() or not terminal_path.is_file():
+                    raise ValueError('Missing journal or checkpoint')
+                terminal_bytes = terminal_path.read_bytes()
+                if hashlib.sha256(terminal_bytes).digest() != terminal_digest:
+                    raise ValueError('Unexpected terminal checkpoint')
+                terminal = json.loads(crypt('backup-decrypt', terminal_bytes, checkpoint_key))
                 record = json.loads(crypt('backup-decrypt', path.read_bytes(), journal_key))
-                if not isinstance(record, dict) or set(record) != {'backup_sha256', 'receipt'} or record['backup_sha256'] != digest.hex():
-                    raise ValueError('Post-backup journal checkpoint mismatch')
-                receipt = record['receipt']
-                if not isinstance(receipt, dict) or set(receipt) != set(target) | {'event'}:
-                    raise ValueError('Post-backup receipt shape mismatch')
-                if any(receipt[k] != v for k, v in target.items()) or not isinstance(receipt['event'], str) or not re.fullmatch(r'[0-9a-f]{32}', receipt['event']):
-                    raise ValueError('Post-backup receipt scope mismatch')
-                return receipt
+                if (not isinstance(record, dict) or set(record) != {'backup_sha256', 'entries'}
+                        or record['backup_sha256'] != digest.hex()
+                        or terminal['backup_sha256'] != digest.hex()
+                        or not isinstance(record['entries'], list)
+                        or len(record['entries']) != terminal['count']
+                        or len(record['entries']) != len(targets)
+                        or hashlib.sha256(canonical(record)).hexdigest() != terminal['journal_sha256']):
+                    raise ValueError('Post-backup journal completeness mismatch')
+                receipts = []
+                for i, (entry, target) in enumerate(zip(record['entries'], targets), 1):
+                    if (not isinstance(entry, dict) or set(entry) != {'sequence', 'receipt'}
+                            or type(entry['sequence']) is not int or entry['sequence'] != i):
+                        raise ValueError('Post-backup journal sequence mismatch')
+                    receipt = entry['receipt']
+                    if (not isinstance(receipt, dict) or set(receipt) != set(target) | {'event'}
+                            or any(receipt[k] != v for k, v in target.items())
+                            or not isinstance(receipt['event'], str)
+                            or not re.fullmatch(r'[0-9a-f]{32}', receipt['event'])):
+                        raise ValueError('Post-backup receipt scope mismatch')
+                    receipts.append(receipt)
+                if len({r['event'] for r in receipts}) != len(receipts):
+                    raise ValueError('Duplicate journal event')
+                return receipts
 
-            def apply_journal(path):
-                receipt = read_journal(path)
+            def replay_receipts(receipts):
+                # The two verified entries are applied in a single transaction.
+                # A false result must cause rollback, not a partial commit.
                 return restored("""BEGIN;
 SET LOCAL ROLE platform_logout_runtime;
-SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup',:'late_event');
-COMMIT;""", '-v', 'late_event=' + receipt['event'])
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-1',:'event1') AS first_ok \\gset
+\\if :first_ok
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-2',:'event2') AS second_ok \\gset
+\\if :second_ok
+COMMIT;
+SELECT true;
+\\else
+ROLLBACK;
+SELECT false;
+\\endif
+\\else
+ROLLBACK;
+SELECT false;
+\\endif
+""", '-v', 'event1=' + receipts[0]['event'], '-v', 'event2=' + receipts[1]['event'])
 
-            # Authenticated but wrong checkpoint/scope must also be rejected,
-            # and failed validation must leave every baseline row unchanged.
-            valid = read_journal(journal)
+            def apply_journal(path, terminal_path=checkpoint):
+                return replay_receipts(read_journal(path, terminal_path))
+
+            valid = read_journal(journal, checkpoint)
+            # Directly exercise transaction rollback with a conflicting second
+            # receipt, using an event ID already bound to another base session.
+            conflict = dict(valid[1], event=expected['provider_logout_receipts'][0]['event_id'])
+            if replay_receipts([valid[0], conflict]) != 'f':
+                raise RuntimeError('Conflicting second receipt did not reject replay')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Conflicting second receipt did not roll back first receipt')
+            print('PASS: conflicting second replay rolls back the first committed operation within the recovery transaction', flush=True)
             wrong = Path(tmp) / 'wrong.encrypted'
-            for record in (
-                {'backup_sha256': '0' * 64, 'receipt': valid},
-                {'backup_sha256': digest.hex(), 'receipt': dict(valid, org=other_org)},
-            ):
+            wrong_checkpoint = Path(tmp) / 'wrong-terminal.encrypted'
+            prefix = journal_record(valid[:1])
+            wrong_checkpoint.write_bytes(crypt('backup-encrypt', canonical({
+                'backup_sha256': digest.hex(), 'count': 1,
+                'journal_sha256': hashlib.sha256(canonical(prefix)).hexdigest()}), checkpoint_key))
+            variants = [
+                dict(journal_record(valid), backup_sha256='0' * 64),
+                journal_record([dict(valid[0], org=other_org), valid[1]]),
+                prefix, journal_record(valid[1:]), journal_record(valid[::-1]),
+                journal_record([valid[0], valid[0]]),
+                {'backup_sha256': digest.hex(), 'entries': [
+                    {'sequence': 1, 'receipt': valid[0]}, {'sequence': 3, 'receipt': valid[1]}]},
+            ]
+            for record in variants:
                 wrong.write_bytes(encode_journal(record))
                 try:
                     apply_journal(wrong)
                 except ValueError:
                     pass
                 else:
-                    raise RuntimeError('Wrong journal was accepted')
-            try:
-                apply_journal(Path(tmp) / 'missing.encrypted')
-            except ValueError:
-                pass
-            else:
-                raise RuntimeError('Missing journal was accepted')
+                    raise RuntimeError('Invalid journal was accepted')
+            wrong.write_bytes(encode_journal(prefix))
+            for path, terminal_path in (
+                (wrong, wrong_checkpoint),
+                (journal, Path(tmp) / 'missing-terminal.encrypted'),
+                (Path(tmp) / 'missing.encrypted', checkpoint),
+            ):
+                try:
+                    apply_journal(path, terminal_path)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError('Missing or stale checkpoint evidence accepted')
             if json.loads(restored(snapshot_query())) != expected:
                 raise RuntimeError('Rejected journal changed restored state')
 
@@ -297,25 +382,25 @@ COMMIT;""", '-v', 'late_event=' + receipt['event'])
             before_sessions = {row['id']: row for row in expected['customer_sessions']}
             after_sessions = {row['id']: row for row in after['customer_sessions']}
             if (before_sessions.keys() != after_sessions.keys() or
-                    before_sessions[late_session]['revoked_at'] is not None or
-                    after_sessions[late_session]['revoked_at'] is None or
-                    any(after_sessions[k] != v for k, v in before_sessions.items() if k != late_session)):
+                    any(before_sessions[k]['revoked_at'] is not None or after_sessions[k]['revoked_at'] is None for k in late_sessions) or
+                    any(after_sessions[k] != v for k, v in before_sessions.items() if k not in late_sessions)):
                 raise RuntimeError('Post-backup replay affected unrelated sessions')
             for table in ('session_lifecycle_audit', 'provider_session_logout_barriers', 'provider_logout_receipts'):
-                if len(after[table]) != len(expected[table]) + 1 or any(row not in after[table] for row in expected[table]):
+                if len(after[table]) != len(expected[table]) + 2 or any(row not in after[table] for row in expected[table]):
                     raise RuntimeError('Post-backup replay audit or receipt mismatch')
             if restored("""BEGIN;
 SET LOCAL ROLE platform_session_writer;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-1',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-2',:'org') IS NULL;
 SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
-ROLLBACK;""").splitlines() != ['t', 't']:
+ROLLBACK;""").splitlines() != ['t', 't', 't']:
                 raise RuntimeError('Post-backup denial or unaffected device failed')
             if restored("""SELECT
  has_database_privilege('platform_runtime',current_database(),'CONNECT'),
  has_database_privilege('platform_migrator',current_database(),'CONNECT'),
  has_database_privilege('platform_logout_runtime',current_database(),'CONNECT');""") != 'f|f|f':
                 raise RuntimeError('Post-backup reconciliation lost quarantine')
-            print('PASS: post-backup denial recovered from encrypted journal after source loss; missing/mismatched evidence rejected, replay idempotent, unrelated device active, quarantine preserved', flush=True)
+            print('PASS: two post-backup denials recovered atomically after source loss; missing, truncated, reordered, duplicate and stale checkpoint evidence rejected; replay idempotent, unrelated device active, quarantine preserved', flush=True)
         finally:
             recovery('down', '-v', '--remove-orphans')
             print('PASS: independent recovery environment removed', flush=True)
