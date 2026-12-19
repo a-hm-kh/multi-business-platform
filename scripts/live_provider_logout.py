@@ -54,9 +54,20 @@ def verify_live_logout(metadata, base, user, password, subject, root, receiver, 
                 'Missing provider-aware session gate evidence')
         print(f'PASS: live access token internal session eligibility ({stage}); provider-aware gate ({provider_state})', flush=True)
 
-    with control_fixture(root, metadata['issuer'], subject, tokens['access_token'], with_receipt_writer=True) as (config, seed, _, _, set_database_available):
+    with control_fixture(root, metadata['issuer'], subject, tokens['access_token'], with_receipt_writer=True) as (config, seed, _, _, set_database_available, prepare_restore):
         seed()
         probe('active', config, 'active')
+        reconcile_restore = prepare_restore()
+        # A stale snapshot remains quarantined if no authoritative committed
+        # receipt is available. Do not invent a successful reconciliation.
+        try:
+            reconcile_restore()
+        except RuntimeError as error:
+            require(str(error) == 'Missing authoritative committed restore receipt',
+                    'Unexpected early restore reconciliation failure')
+        else:
+            raise RuntimeError('Restore reconciliation accepted missing receipt')
+        print('PASS: missing committed receipt prevents restore reconciliation', flush=True)
         # Actual provider rejects invalid confidential-client credentials; the
         # gate must deny access as unavailable, not treat it as a valid token.
         probe('active', config, 'unavailable', '0' * 64)
@@ -105,6 +116,7 @@ def verify_live_logout(metadata, base, user, password, subject, root, receiver, 
         require('PASS: actual verified logout applied by scoped writer' in result.stdout, 'Missing live database writer evidence')
         print('PASS: actual verified logout applied by scoped writer with concurrent and repeated delivery', flush=True)
         probe('revoked', config, 'local-denied')
+        reconcile_restore()
         print('PASS: live Keycloak logout event validated using live discovery keys; tampered/access/ID tokens denied', flush=True)
         status, body, _ = request(metadata['token_endpoint'], {
             'grant_type': 'refresh_token', 'client_id': 'business-native',
