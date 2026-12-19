@@ -26,6 +26,7 @@ INSERT INTO control.external_identities(issuer,subject,account_id,is_active)
 VALUES (:'issuer',:'subject' || '-restore-suspension',:'suspend_id',true);
 SELECT :'suspend_id';
 COMMIT;""")
+    suspension_org = sql("SELECT :'other_org';")
     suspension_sessions = sql("""SELECT control.issue_customer_session(
  :'issuer', :'subject' || '-restore-suspension', :'sid' || '-suspend-' || n, :'other_org')::text
 FROM generate_series(1,2) n;""").splitlines()
@@ -39,7 +40,8 @@ FROM generate_series(1,2) n;""").splitlines()
                    'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject,
                    '-v', 'sid=' + sid, '-v', 'org=' + organization, '-v', 'session=' + session,
                    '-v', 'other=' + other, '-v', 'admin_session=' + admin_session,
-                   '-v', 'suspended_account=' + suspended_account, *values, input_text=statement)
+                   '-v', 'suspended_account=' + suspended_account,
+                   '-v', 'suspension_org=' + suspension_org, *values, input_text=statement)
 
     run('exec', '-T', 'postgres', 'sh', '-ec',
         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
@@ -156,7 +158,7 @@ COMMIT;""")
                               'account': sql("SELECT account_id FROM control.customer_sessions WHERE id=:'session';"),
                               'org': organization},
                     'suspension': {'account': suspended_account,
-                                   'org': sql("SELECT :'other_org';"), 'active': False,
+                                   'org': suspension_org, 'active': False,
                                    'sessions': sorted(suspension_sessions)}}
         if evidence != expected:
             raise RuntimeError('Authoritative denial evidence incomplete or mismatched')
@@ -166,18 +168,27 @@ COMMIT;""")
         # a different account merely because a provider subject resembles it.
         def apply(evidence):
             return restored("""BEGIN;
-CREATE TEMP TABLE restore_evidence AS SELECT :'evidence'::jsonb AS data;
+CREATE TEMP TABLE restore_evidence AS SELECT :'evidence'::jsonb AS data,
+ :'issuer'::text AS issuer, :'subject'::text AS subject, :'sid'::text AS sid,
+ :'admin_session'::uuid AS admin_session, :'suspended_account'::uuid AS suspended_account;
 DO $check$
 DECLARE d jsonb := (SELECT data FROM restore_evidence);
 BEGIN
  IF NOT EXISTS (
    SELECT 1 FROM control.customer_sessions s
-   WHERE s.id=(d->'admin'->>'session')::uuid
+   JOIN control.customer_session_bindings b ON b.session_id=s.id AND b.account_id=s.account_id
+   CROSS JOIN restore_evidence r
+   WHERE s.id=r.admin_session AND b.issuer=r.issuer AND b.subject=r.subject
+   AND b.provider_session_id=r.sid || '-restore-admin'
+   AND s.id=(d->'admin'->>'session')::uuid
    AND s.account_id=(d->'admin'->>'account')::uuid
    AND s.organization_id=(d->'admin'->>'org')::uuid
  ) OR NOT EXISTS (
    SELECT 1 FROM control.identity_accounts a
-   WHERE a.id=(d->'suspension'->>'account')::uuid
+   JOIN control.external_identities e ON e.account_id=a.id
+   CROSS JOIN restore_evidence r
+   WHERE a.id=r.suspended_account AND e.issuer=r.issuer AND e.subject=r.subject || '-restore-suspension'
+   AND a.id=(d->'suspension'->>'account')::uuid
    AND a.organization_id=(d->'suspension'->>'org')::uuid
  ) OR d->'suspension'->'active' IS DISTINCT FROM 'false'::jsonb
  OR (SELECT jsonb_agg(s.id ORDER BY s.id) FROM control.customer_sessions s
@@ -224,7 +235,7 @@ COMMIT;""", '-v', 'evidence=' + json.dumps(evidence, separators=(',', ':')))
         denied = restored("""SET ROLE platform_session_writer;
 SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-admin',:'org') IS NULL;
 SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-new', 
- (SELECT organization_id FROM control.identity_accounts WHERE id=:'suspended_account')) IS NULL;
+ :'suspension_org') IS NULL;
 RESET ROLE;""")
         if denied.splitlines() != ['t','t']:
             raise RuntimeError('Restored revoked or suspended account could be issued a session')
