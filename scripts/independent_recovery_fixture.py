@@ -216,6 +216,1052 @@ CREATE TABLE recovery_fixture.receipt_outbox (
  event_id text NOT NULL, PRIMARY KEY (issuer,event_id)
 );
 REVOKE ALL ON TABLE recovery_fixture.receipt_outbox FROM PUBLIC;
+CREATE TABLE recovery_fixture.export_ack (
+ singleton boolean PRIMARY KEY CHECK (singleton),
+ base_sha256 text NOT NULL CHECK (base_sha256 ~ '^[0-9a-f]{64}
+CREATE FUNCTION recovery_fixture.capture_receipt() RETURNS trigger
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ BEGIN
+  INSERT INTO recovery_fixture.receipt_outbox(issuer,subject,provider_session_id,event_id)
+  VALUES (NEW.issuer,NEW.subject,NEW.provider_session_id,NEW.event_id);
+  RETURN NEW;
+ END;
+ $fn$;
+REVOKE ALL ON FUNCTION recovery_fixture.capture_receipt() FROM PUBLIC;
+CREATE TRIGGER fixture_receipt_outbox AFTER INSERT ON control.provider_logout_receipts
+ FOR EACH ROW EXECUTE FUNCTION recovery_fixture.capture_receipt();
+COMMIT;""")
+        if maintenance("""SELECT
+ has_schema_privilege('platform_runtime','recovery_fixture','USAGE'),
+ has_table_privilege('platform_runtime','recovery_fixture.receipt_outbox','SELECT'),
+ has_table_privilege('platform_logout_runtime','recovery_fixture.receipt_outbox','INSERT'),
+ has_function_privilege('platform_logout_runtime','recovery_fixture.capture_receipt()','EXECUTE'),
+ has_table_privilege('platform_runtime','recovery_fixture.export_ack','SELECT'),
+ has_table_privilege('platform_logout_runtime','recovery_fixture.export_ack','INSERT');""") != 'f|f|f|f|f|f':
+            raise RuntimeError('Fixture outbox privileges not isolated')
+
+        events = [uuid.uuid4().hex for _ in range(2)]
+
+        def receipt_statement(n):
+            return ("SELECT control.apply_provider_logout_event(:'issuer',:'subject',"
+                    ":'sid' || '-post-backup-" + str(n) + "','" + events[n - 1] + "');")
+
+        # Prove a rolled-back denial never appears as exportable evidence.
+        if sql('BEGIN;\n' + receipt_statement(1) + '\nROLLBACK;') != 't':
+            raise RuntimeError('Rolled-back receipt test failed')
+        if (maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '0'
+                or json.loads(sql(snapshot_query())) != expected):
+            raise RuntimeError('Rolled-back denial escaped into outbox or source state')
+
+        for n in (1, 2):
+            if sql(receipt_statement(n)) != 't' or sql(receipt_statement(n)) != 't':
+                raise RuntimeError('Post-backup receipt commit or exact retry failed')
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Committed receipt capture or exact retry failed')
+
+        # Simulate exporter downtime: stop the source before exporting a
+        # journal, restart with the same volume, then read the durable outbox.
+        run('stop', 'postgres')
+        run('up', '-d', '--wait', 'postgres', timeout=300)
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Committed outbox lost on source restart')
+        raw = maintenance("""SELECT jsonb_agg(jsonb_build_object(
+ 'issuer',r.issuer,'subject',r.subject,'sid',r.provider_session_id,
+ 'event',r.event_id,'session',s.id,'account',s.account_id,'org',s.organization_id)
+ ORDER BY r.provider_session_id)::text
+ FROM recovery_fixture.receipt_outbox r
+ JOIN control.provider_logout_receipts p
+ ON p.issuer=r.issuer AND p.event_id=r.event_id AND p.subject=r.subject
+ AND p.provider_session_id=r.provider_session_id
+ JOIN control.customer_session_bindings b ON b.issuer=r.issuer AND b.subject=r.subject AND b.provider_session_id=r.provider_session_id
+ JOIN control.customer_sessions s ON s.id=b.session_id AND s.account_id=b.account_id
+ WHERE s.revoked_at IS NOT NULL;""")
+        evidence = json.loads(raw)
+        if ([r['event'] for r in evidence] != events or
+                [r['session'] for r in evidence] != late_sessions):
+            raise RuntimeError('Post-backup committed evidence mismatch')
+        print('PASS: transactional outbox captures committed receipts once, excludes rolled-back events, and survives source restart before export', flush=True)
+        journal_key = secrets.token_hex(32)
+        checkpoint_key = secrets.token_hex(32)
+
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
+        def encode_journal(record):
+            return crypt('backup-encrypt', canonical(record), journal_key)
+
+        def journal_record(receipts):
+            return {'backup_sha256': digest.hex(), 'entries': [
+                {'sequence': i, 'receipt': receipt}
+                for i, receipt in enumerate(receipts, 1)]}
+
+        record = journal_record(evidence)
+        terminal = {'backup_sha256': digest.hex(), 'count': len(record['entries']),
+                    'journal_sha256': hashlib.sha256(canonical(record)).hexdigest()}
+        journal_bytes = encode_journal(record)
+        terminal_bytes = crypt('backup-encrypt', canonical(terminal), checkpoint_key)
+        journal_digest = hashlib.sha256(journal_bytes).hexdigest()
+        terminal_digest = hashlib.sha256(terminal_bytes).digest()
+
+        def ack_count():
+            return maintenance('SELECT count(*) FROM recovery_fixture.export_ack;')
+
+        def acknowledge(journal_path, checkpoint_path, rollback=False, conflict=False):
+            # Do not record success based only on the publisher response.
+            # Read back the published ciphertexts, authenticate both, and match
+            # the full source-derived record and pinned terminal commitment.
+            if not journal_path.is_file() or not checkpoint_path.is_file():
+                return False
+            j, t = journal_path.read_bytes(), checkpoint_path.read_bytes()
+            if hashlib.sha256(j).hexdigest() != journal_digest or hashlib.sha256(t).digest() != terminal_digest:
+                return False
+            if (json.loads(crypt('backup-decrypt', j, journal_key)) != record
+                    or json.loads(crypt('backup-decrypt', t, checkpoint_key)) != terminal):
+                return False
+            # Fixed-format generated hex digests and integer count only.
+            # The conflict flag is exclusively a test of the database guard.
+            jhash = '0' * 64 if conflict else journal_digest
+            base_hash, thash, count = digest.hex(), terminal_digest.hex(), terminal['count']
+            result = maintenance(f"""BEGIN;
+INSERT INTO recovery_fixture.export_ack(singleton,base_sha256,journal_sha256,terminal_sha256,entry_count)
+SELECT true,'{base_hash}','{jhash}','{thash}',{count}
+WHERE (SELECT count(*) FROM recovery_fixture.receipt_outbox) = {count}
+ON CONFLICT (singleton) DO NOTHING;
+SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
+ WHERE singleton AND base_sha256='{base_hash}' AND journal_sha256='{jhash}'
+ AND terminal_sha256='{thash}' AND entry_count={count})
+ AND (SELECT count(*) FROM recovery_fixture.receipt_outbox) = {count};
+{'ROLLBACK' if rollback else 'COMMIT'};""")
+            return result == 't'
+
+        if acknowledge(Path(tmp) / 'absent-journal', Path(tmp) / 'absent-terminal') or ack_count() != '0':
+            raise RuntimeError('Unpublished bundle acknowledged')
+        journal, checkpoint = verify_publication(
+            Path(tmp), journal_bytes, terminal_bytes, work, env)
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Publication retries altered the authoritative outbox')
+        print('PASS: encrypted journal bundle publication survives worker exits before and after atomic rename; exact retry and conflict refusal verified', flush=True)
+
+        corrupt = Path(tmp) / 'corrupt-ack.encrypted'
+        corrupt.write_bytes(journal_bytes[:-1])
+        if acknowledge(corrupt, checkpoint) or ack_count() != '0':
+            raise RuntimeError('Corrupt bundle acknowledged')
+        if not acknowledge(journal, checkpoint, rollback=True) or ack_count() != '0':
+            raise RuntimeError('Rolled-back acknowledgement persisted')
+        # A committed bundle may be retried after loss of the success response.
+        if not acknowledge(journal, checkpoint) or ack_count() != '1':
+            raise RuntimeError('Verified bundle acknowledgement failed')
+        run('stop', 'postgres')
+        run('up', '-d', '--wait', 'postgres', timeout=300)
+        if ack_count() != '1' or not acknowledge(journal, checkpoint) or acknowledge(journal, checkpoint, conflict=True):
+            raise RuntimeError('Acknowledgement persistence, retry or conflict refusal failed')
+        if ack_count() != '1' or maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Acknowledgement changed source retention state')
+        print('PASS: verified journal acknowledgement rejects absent/corrupt evidence, survives source restart, supports exact retry and refuses conflicting acknowledgement without deleting outbox', flush=True)
+        del journal_bytes, terminal_bytes
+        del evidence, raw, events, record, terminal
+        print('PASS: two committed post-backup denials and independent terminal checkpoint captured', flush=True)
+
+        run('down', '-v', '--remove-orphans')
+        # Check successful Docker responses, not an ambiguous failed inspect.
+        for args in (['volume', 'ls', '-q'], ['ps', '-aq']):
+            result = subprocess.run(
+                ['docker', *args, '--filter', 'label=com.docker.compose.project=' + project],
+                cwd=work, env=env, capture_output=True, text=True, timeout=30)
+            if result.returncode or result.stdout.strip():
+                raise RuntimeError('Source database containers or volumes still exist')
+        print('PASS: actual original disposable database containers and volumes removed; committed backup survives outside source', flush=True)
+
+        recovery_prefix = list(prefix)
+        recovery_prefix[recovery_prefix.index('-p') + 1] = 'liverecovery' + uuid.uuid4().hex[:12]
+        recovery_env = dict(env)
+        for role in ('BOOTSTRAP', 'MIGRATOR', 'RUNTIME'):
+            recovery_env['PLATFORM_' + role + '_PASSWORD'] = secrets.token_hex(32)
+
+        def recovery(*args, input_text=None, timeout=180):
+            result = subprocess.run(
+                [*recovery_prefix, *args], cwd=work, env=recovery_env,
+                input=input_text, capture_output=True, text=True, timeout=timeout)
+            if result.returncode:
+                raise RuntimeError('Independent recovery fixture command failed: ' + args[0])
+            return result.stdout.strip()
+
+        def restored(statement, *values):
+            return recovery('exec', '-T', 'postgres', 'sh', '-ec',
+                'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
+                '-U platform_bootstrap -d security_recovery_fixture -v ON_ERROR_STOP=1 -Atq "$@"',
+                'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
+                '-v', 'org=' + org, '-v', 'other_org=' + other_org, *values, input_text=statement)
+
+        try:
+            recovery('up', '-d', '--wait', 'postgres', timeout=300)
+            # Restore object ACL references using the same role names but no
+            # original credentials. A fresh bootstrap has created other roles.
+            recovery('exec', '-T', 'postgres', 'sh', '-ec',
+                'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
+                '-U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                input_text="""CREATE ROLE platform_logout_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE DATABASE security_recovery_fixture TEMPLATE template0;
+REVOKE ALL ON DATABASE security_recovery_fixture FROM PUBLIC;
+REVOKE CONNECT ON DATABASE security_recovery_fixture FROM platform_runtime,platform_logout_runtime,platform_migrator;
+""")
+            plaintext = crypt('backup-decrypt', backup.read_bytes())
+            if hashlib.sha256(plaintext).digest() != digest:
+                raise RuntimeError('Committed backup integrity mismatch')
+            result = subprocess.run(
+                [*recovery_prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
+                 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_restore -h 127.0.0.1 '
+                 '-U platform_bootstrap -d security_recovery_fixture --exit-on-error --single-transaction'],
+                cwd=work, env=recovery_env, input=plaintext, capture_output=True, timeout=90)
+            del plaintext
+            if result.returncode:
+                raise RuntimeError('Independent committed backup restoration failed')
+
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Recovered security rows or audit timestamps differ from committed source')
+            if restored("""SELECT
+ has_database_privilege('platform_runtime',current_database(),'CONNECT'),
+ has_database_privilege('platform_migrator',current_database(),'CONNECT'),
+ has_database_privilege('platform_logout_runtime',current_database(),'CONNECT'),
+ has_table_privilege('platform_runtime','control.customer_sessions','UPDATE'),
+ has_function_privilege('platform_runtime','control.apply_provider_logout_event(text,text,text,text)','EXECUTE');""") != 'f|f|f|f|f':
+                raise RuntimeError('Independent recovery quarantine or privileges failed')
+            recovery('exec', '-T', 'postgres', 'sh', '-ec', """
+export PGPASSWORD="$PLATFORM_RUNTIME_PASSWORD"
+if output=$(psql -X -h 127.0.0.1 -U platform_runtime -d security_recovery_fixture -Atc 'SELECT 1' 2>&1); then
+    exit 1
+fi
+case "$output" in
+    *"permission denied for database"*) exit 0 ;;
+    *) exit 1 ;;
+esac
+""")
+            # Exercise the actual restored database functions with the restricted
+            # role. Roll back so the final snapshot is still exact.
+            result = restored("""BEGIN;
+SET LOCAL ROLE platform_session_writer;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-admin',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-1',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-2',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-new',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+ROLLBACK;""")
+            if result.splitlines() != ['t'] * 6 or json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Recovered session denial, unaffected device or rollback failed')
+            print('PASS: fresh PostgreSQL cluster restored committed security rows and original audit timestamps after source loss; revoked/suspended denied, unrelated device active, runtime quarantined', flush=True)
+
+            # The restored base has both late devices active. Verify the
+            # terminal commitment and all entry scopes before any SQL replay.
+            targets = json.loads(restored("""SELECT jsonb_agg(jsonb_build_object(
+ 'issuer',b.issuer,'subject',b.subject,'sid',b.provider_session_id,
+ 'session',s.id,'account',s.account_id,'org',s.organization_id)
+ ORDER BY b.provider_session_id)::text
+ FROM control.customer_session_bindings b JOIN control.customer_sessions s
+ ON s.id=b.session_id AND s.account_id=b.account_id
+ WHERE b.issuer=:'issuer' AND b.subject=:'subject'
+ AND b.provider_session_id IN (:'sid' || '-post-backup-1', :'sid' || '-post-backup-2');"""))
+            if [r['session'] for r in targets] != late_sessions:
+                raise RuntimeError('Restored post-backup target mismatch')
+
+            def read_journal(path, terminal_path):
+                if not path.is_file() or not terminal_path.is_file():
+                    raise ValueError('Missing journal or checkpoint')
+                terminal_bytes = terminal_path.read_bytes()
+                if hashlib.sha256(terminal_bytes).digest() != terminal_digest:
+                    raise ValueError('Unexpected terminal checkpoint')
+                terminal = json.loads(crypt('backup-decrypt', terminal_bytes, checkpoint_key))
+                record = json.loads(crypt('backup-decrypt', path.read_bytes(), journal_key))
+                if (not isinstance(record, dict) or set(record) != {'backup_sha256', 'entries'}
+                        or record['backup_sha256'] != digest.hex()
+                        or terminal['backup_sha256'] != digest.hex()
+                        or not isinstance(record['entries'], list)
+                        or len(record['entries']) != terminal['count']
+                        or len(record['entries']) != len(targets)
+                        or hashlib.sha256(canonical(record)).hexdigest() != terminal['journal_sha256']):
+                    raise ValueError('Post-backup journal completeness mismatch')
+                receipts = []
+                for i, (entry, target) in enumerate(zip(record['entries'], targets), 1):
+                    if (not isinstance(entry, dict) or set(entry) != {'sequence', 'receipt'}
+                            or type(entry['sequence']) is not int or entry['sequence'] != i):
+                        raise ValueError('Post-backup journal sequence mismatch')
+                    receipt = entry['receipt']
+                    if (not isinstance(receipt, dict) or set(receipt) != set(target) | {'event'}
+                            or any(receipt[k] != v for k, v in target.items())
+                            or not isinstance(receipt['event'], str)
+                            or not re.fullmatch(r'[0-9a-f]{32}', receipt['event'])):
+                        raise ValueError('Post-backup receipt scope mismatch')
+                    receipts.append(receipt)
+                if len({r['event'] for r in receipts}) != len(receipts):
+                    raise ValueError('Duplicate journal event')
+                return receipts
+
+            def replay_receipts(receipts):
+                # The two verified entries are applied in a single transaction.
+                # A false result must cause rollback, not a partial commit.
+                return restored("""BEGIN;
+SET LOCAL ROLE platform_logout_runtime;
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-1',:'event1') AS first_ok \\gset
+\\if :first_ok
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-2',:'event2') AS second_ok \\gset
+\\if :second_ok
+COMMIT;
+SELECT true;
+\\else
+ROLLBACK;
+SELECT false;
+\\endif
+\\else
+ROLLBACK;
+SELECT false;
+\\endif
+""", '-v', 'event1=' + receipts[0]['event'], '-v', 'event2=' + receipts[1]['event'])
+
+            def apply_journal(path, terminal_path=checkpoint):
+                return replay_receipts(read_journal(path, terminal_path))
+
+            valid = read_journal(journal, checkpoint)
+            # Directly exercise transaction rollback with a conflicting second
+            # receipt, using an event ID already bound to another base session.
+            conflict = dict(valid[1], event=expected['provider_logout_receipts'][0]['event_id'])
+            if replay_receipts([valid[0], conflict]) != 'f':
+                raise RuntimeError('Conflicting second receipt did not reject replay')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Conflicting second receipt did not roll back first receipt')
+            print('PASS: conflicting second replay rolls back the first committed operation within the recovery transaction', flush=True)
+            wrong = Path(tmp) / 'wrong.encrypted'
+            wrong_checkpoint = Path(tmp) / 'wrong-terminal.encrypted'
+            prefix = journal_record(valid[:1])
+            wrong_checkpoint.write_bytes(crypt('backup-encrypt', canonical({
+                'backup_sha256': digest.hex(), 'count': 1,
+                'journal_sha256': hashlib.sha256(canonical(prefix)).hexdigest()}), checkpoint_key))
+            variants = [
+                dict(journal_record(valid), backup_sha256='0' * 64),
+                journal_record([dict(valid[0], org=other_org), valid[1]]),
+                prefix, journal_record(valid[1:]), journal_record(valid[::-1]),
+                journal_record([valid[0], valid[0]]),
+                {'backup_sha256': digest.hex(), 'entries': [
+                    {'sequence': 1, 'receipt': valid[0]}, {'sequence': 3, 'receipt': valid[1]}]},
+            ]
+            for record in variants:
+                wrong.write_bytes(encode_journal(record))
+                try:
+                    apply_journal(wrong)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError('Invalid journal was accepted')
+            wrong.write_bytes(encode_journal(prefix))
+            for path, terminal_path in (
+                (wrong, wrong_checkpoint),
+                (journal, Path(tmp) / 'missing-terminal.encrypted'),
+                (Path(tmp) / 'missing.encrypted', checkpoint),
+            ):
+                try:
+                    apply_journal(path, terminal_path)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError('Missing or stale checkpoint evidence accepted')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Rejected journal changed restored state')
+
+            if apply_journal(journal) != 't':
+                raise RuntimeError('Post-backup receipt replay failed')
+            after = json.loads(restored(snapshot_query()))
+            if apply_journal(journal) != 't' or json.loads(restored(snapshot_query())) != after:
+                raise RuntimeError('Post-backup replay was not idempotent')
+            for table in TABLES:
+                if table not in ('customer_sessions', 'session_lifecycle_audit',
+                                 'provider_session_logout_barriers', 'provider_logout_receipts') and after[table] != expected[table]:
+                    raise RuntimeError('Post-backup replay changed unrelated registry state')
+            before_sessions = {row['id']: row for row in expected['customer_sessions']}
+            after_sessions = {row['id']: row for row in after['customer_sessions']}
+            if (before_sessions.keys() != after_sessions.keys() or
+                    any(before_sessions[k]['revoked_at'] is not None or after_sessions[k]['revoked_at'] is None for k in late_sessions) or
+                    any(after_sessions[k] != v for k, v in before_sessions.items() if k not in late_sessions)):
+                raise RuntimeError('Post-backup replay affected unrelated sessions')
+            for table in ('session_lifecycle_audit', 'provider_session_logout_barriers', 'provider_logout_receipts'):
+                if len(after[table]) != len(expected[table]) + 2 or any(row not in after[table] for row in expected[table]):
+                    raise RuntimeError('Post-backup replay audit or receipt mismatch')
+            if restored("""BEGIN;
+SET LOCAL ROLE platform_session_writer;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-1',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-2',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+ROLLBACK;""").splitlines() != ['t', 't', 't']:
+                raise RuntimeError('Post-backup denial or unaffected device failed')
+            if restored("""SELECT
+ has_database_privilege('platform_runtime',current_database(),'CONNECT'),
+ has_database_privilege('platform_migrator',current_database(),'CONNECT'),
+ has_database_privilege('platform_logout_runtime',current_database(),'CONNECT');""") != 'f|f|f':
+                raise RuntimeError('Post-backup reconciliation lost quarantine')
+            print('PASS: two post-backup denials recovered atomically after source loss; missing, truncated, reordered, duplicate and stale checkpoint evidence rejected; replay idempotent, unrelated device active, quarantine preserved', flush=True)
+        finally:
+            recovery('down', '-v', '--remove-orphans')
+            print('PASS: independent recovery environment removed', flush=True)
+),
+ journal_sha256 text NOT NULL CHECK (journal_sha256 ~ '^[0-9a-f]{64}
+CREATE FUNCTION recovery_fixture.capture_receipt() RETURNS trigger
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ BEGIN
+  INSERT INTO recovery_fixture.receipt_outbox(issuer,subject,provider_session_id,event_id)
+  VALUES (NEW.issuer,NEW.subject,NEW.provider_session_id,NEW.event_id);
+  RETURN NEW;
+ END;
+ $fn$;
+REVOKE ALL ON FUNCTION recovery_fixture.capture_receipt() FROM PUBLIC;
+CREATE TRIGGER fixture_receipt_outbox AFTER INSERT ON control.provider_logout_receipts
+ FOR EACH ROW EXECUTE FUNCTION recovery_fixture.capture_receipt();
+COMMIT;""")
+        if maintenance("""SELECT
+ has_schema_privilege('platform_runtime','recovery_fixture','USAGE'),
+ has_table_privilege('platform_runtime','recovery_fixture.receipt_outbox','SELECT'),
+ has_table_privilege('platform_logout_runtime','recovery_fixture.receipt_outbox','INSERT'),
+ has_function_privilege('platform_logout_runtime','recovery_fixture.capture_receipt()','EXECUTE');""") != 'f|f|f|f':
+            raise RuntimeError('Fixture outbox privileges not isolated')
+
+        events = [uuid.uuid4().hex for _ in range(2)]
+
+        def receipt_statement(n):
+            return ("SELECT control.apply_provider_logout_event(:'issuer',:'subject',"
+                    ":'sid' || '-post-backup-" + str(n) + "','" + events[n - 1] + "');")
+
+        # Prove a rolled-back denial never appears as exportable evidence.
+        if sql('BEGIN;\n' + receipt_statement(1) + '\nROLLBACK;') != 't':
+            raise RuntimeError('Rolled-back receipt test failed')
+        if (maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '0'
+                or json.loads(sql(snapshot_query())) != expected):
+            raise RuntimeError('Rolled-back denial escaped into outbox or source state')
+
+        for n in (1, 2):
+            if sql(receipt_statement(n)) != 't' or sql(receipt_statement(n)) != 't':
+                raise RuntimeError('Post-backup receipt commit or exact retry failed')
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Committed receipt capture or exact retry failed')
+
+        # Simulate exporter downtime: stop the source before exporting a
+        # journal, restart with the same volume, then read the durable outbox.
+        run('stop', 'postgres')
+        run('up', '-d', '--wait', 'postgres', timeout=300)
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Committed outbox lost on source restart')
+        raw = maintenance("""SELECT jsonb_agg(jsonb_build_object(
+ 'issuer',r.issuer,'subject',r.subject,'sid',r.provider_session_id,
+ 'event',r.event_id,'session',s.id,'account',s.account_id,'org',s.organization_id)
+ ORDER BY r.provider_session_id)::text
+ FROM recovery_fixture.receipt_outbox r
+ JOIN control.provider_logout_receipts p
+ ON p.issuer=r.issuer AND p.event_id=r.event_id AND p.subject=r.subject
+ AND p.provider_session_id=r.provider_session_id
+ JOIN control.customer_session_bindings b ON b.issuer=r.issuer AND b.subject=r.subject AND b.provider_session_id=r.provider_session_id
+ JOIN control.customer_sessions s ON s.id=b.session_id AND s.account_id=b.account_id
+ WHERE s.revoked_at IS NOT NULL;""")
+        evidence = json.loads(raw)
+        if ([r['event'] for r in evidence] != events or
+                [r['session'] for r in evidence] != late_sessions):
+            raise RuntimeError('Post-backup committed evidence mismatch')
+        print('PASS: transactional outbox captures committed receipts once, excludes rolled-back events, and survives source restart before export', flush=True)
+        journal_key = secrets.token_hex(32)
+        checkpoint_key = secrets.token_hex(32)
+
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
+        def encode_journal(record):
+            return crypt('backup-encrypt', canonical(record), journal_key)
+
+        def journal_record(receipts):
+            return {'backup_sha256': digest.hex(), 'entries': [
+                {'sequence': i, 'receipt': receipt}
+                for i, receipt in enumerate(receipts, 1)]}
+
+        record = journal_record(evidence)
+        terminal = {'backup_sha256': digest.hex(), 'count': len(record['entries']),
+                    'journal_sha256': hashlib.sha256(canonical(record)).hexdigest()}
+        journal, checkpoint = verify_publication(
+            Path(tmp), encode_journal(record),
+            crypt('backup-encrypt', canonical(terminal), checkpoint_key), work, env)
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Publication retries altered the authoritative outbox')
+        print('PASS: encrypted journal bundle publication survives worker exits before and after atomic rename; exact retry and conflict refusal verified', flush=True)
+        # Pin the terminal ciphertext digest in test memory. A valid older
+        # checkpoint cannot replace the expected terminal checkpoint here.
+        terminal_digest = hashlib.sha256(checkpoint.read_bytes()).digest()
+        del evidence, raw, events, record, terminal
+        print('PASS: two committed post-backup denials and independent terminal checkpoint captured', flush=True)
+
+        run('down', '-v', '--remove-orphans')
+        # Check successful Docker responses, not an ambiguous failed inspect.
+        for args in (['volume', 'ls', '-q'], ['ps', '-aq']):
+            result = subprocess.run(
+                ['docker', *args, '--filter', 'label=com.docker.compose.project=' + project],
+                cwd=work, env=env, capture_output=True, text=True, timeout=30)
+            if result.returncode or result.stdout.strip():
+                raise RuntimeError('Source database containers or volumes still exist')
+        print('PASS: actual original disposable database containers and volumes removed; committed backup survives outside source', flush=True)
+
+        recovery_prefix = list(prefix)
+        recovery_prefix[recovery_prefix.index('-p') + 1] = 'liverecovery' + uuid.uuid4().hex[:12]
+        recovery_env = dict(env)
+        for role in ('BOOTSTRAP', 'MIGRATOR', 'RUNTIME'):
+            recovery_env['PLATFORM_' + role + '_PASSWORD'] = secrets.token_hex(32)
+
+        def recovery(*args, input_text=None, timeout=180):
+            result = subprocess.run(
+                [*recovery_prefix, *args], cwd=work, env=recovery_env,
+                input=input_text, capture_output=True, text=True, timeout=timeout)
+            if result.returncode:
+                raise RuntimeError('Independent recovery fixture command failed: ' + args[0])
+            return result.stdout.strip()
+
+        def restored(statement, *values):
+            return recovery('exec', '-T', 'postgres', 'sh', '-ec',
+                'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
+                '-U platform_bootstrap -d security_recovery_fixture -v ON_ERROR_STOP=1 -Atq "$@"',
+                'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
+                '-v', 'org=' + org, '-v', 'other_org=' + other_org, *values, input_text=statement)
+
+        try:
+            recovery('up', '-d', '--wait', 'postgres', timeout=300)
+            # Restore object ACL references using the same role names but no
+            # original credentials. A fresh bootstrap has created other roles.
+            recovery('exec', '-T', 'postgres', 'sh', '-ec',
+                'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
+                '-U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                input_text="""CREATE ROLE platform_logout_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE DATABASE security_recovery_fixture TEMPLATE template0;
+REVOKE ALL ON DATABASE security_recovery_fixture FROM PUBLIC;
+REVOKE CONNECT ON DATABASE security_recovery_fixture FROM platform_runtime,platform_logout_runtime,platform_migrator;
+""")
+            plaintext = crypt('backup-decrypt', backup.read_bytes())
+            if hashlib.sha256(plaintext).digest() != digest:
+                raise RuntimeError('Committed backup integrity mismatch')
+            result = subprocess.run(
+                [*recovery_prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
+                 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_restore -h 127.0.0.1 '
+                 '-U platform_bootstrap -d security_recovery_fixture --exit-on-error --single-transaction'],
+                cwd=work, env=recovery_env, input=plaintext, capture_output=True, timeout=90)
+            del plaintext
+            if result.returncode:
+                raise RuntimeError('Independent committed backup restoration failed')
+
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Recovered security rows or audit timestamps differ from committed source')
+            if restored("""SELECT
+ has_database_privilege('platform_runtime',current_database(),'CONNECT'),
+ has_database_privilege('platform_migrator',current_database(),'CONNECT'),
+ has_database_privilege('platform_logout_runtime',current_database(),'CONNECT'),
+ has_table_privilege('platform_runtime','control.customer_sessions','UPDATE'),
+ has_function_privilege('platform_runtime','control.apply_provider_logout_event(text,text,text,text)','EXECUTE');""") != 'f|f|f|f|f':
+                raise RuntimeError('Independent recovery quarantine or privileges failed')
+            recovery('exec', '-T', 'postgres', 'sh', '-ec', """
+export PGPASSWORD="$PLATFORM_RUNTIME_PASSWORD"
+if output=$(psql -X -h 127.0.0.1 -U platform_runtime -d security_recovery_fixture -Atc 'SELECT 1' 2>&1); then
+    exit 1
+fi
+case "$output" in
+    *"permission denied for database"*) exit 0 ;;
+    *) exit 1 ;;
+esac
+""")
+            # Exercise the actual restored database functions with the restricted
+            # role. Roll back so the final snapshot is still exact.
+            result = restored("""BEGIN;
+SET LOCAL ROLE platform_session_writer;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-admin',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-1',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-2',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-new',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+ROLLBACK;""")
+            if result.splitlines() != ['t'] * 6 or json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Recovered session denial, unaffected device or rollback failed')
+            print('PASS: fresh PostgreSQL cluster restored committed security rows and original audit timestamps after source loss; revoked/suspended denied, unrelated device active, runtime quarantined', flush=True)
+
+            # The restored base has both late devices active. Verify the
+            # terminal commitment and all entry scopes before any SQL replay.
+            targets = json.loads(restored("""SELECT jsonb_agg(jsonb_build_object(
+ 'issuer',b.issuer,'subject',b.subject,'sid',b.provider_session_id,
+ 'session',s.id,'account',s.account_id,'org',s.organization_id)
+ ORDER BY b.provider_session_id)::text
+ FROM control.customer_session_bindings b JOIN control.customer_sessions s
+ ON s.id=b.session_id AND s.account_id=b.account_id
+ WHERE b.issuer=:'issuer' AND b.subject=:'subject'
+ AND b.provider_session_id IN (:'sid' || '-post-backup-1', :'sid' || '-post-backup-2');"""))
+            if [r['session'] for r in targets] != late_sessions:
+                raise RuntimeError('Restored post-backup target mismatch')
+
+            def read_journal(path, terminal_path):
+                if not path.is_file() or not terminal_path.is_file():
+                    raise ValueError('Missing journal or checkpoint')
+                terminal_bytes = terminal_path.read_bytes()
+                if hashlib.sha256(terminal_bytes).digest() != terminal_digest:
+                    raise ValueError('Unexpected terminal checkpoint')
+                terminal = json.loads(crypt('backup-decrypt', terminal_bytes, checkpoint_key))
+                record = json.loads(crypt('backup-decrypt', path.read_bytes(), journal_key))
+                if (not isinstance(record, dict) or set(record) != {'backup_sha256', 'entries'}
+                        or record['backup_sha256'] != digest.hex()
+                        or terminal['backup_sha256'] != digest.hex()
+                        or not isinstance(record['entries'], list)
+                        or len(record['entries']) != terminal['count']
+                        or len(record['entries']) != len(targets)
+                        or hashlib.sha256(canonical(record)).hexdigest() != terminal['journal_sha256']):
+                    raise ValueError('Post-backup journal completeness mismatch')
+                receipts = []
+                for i, (entry, target) in enumerate(zip(record['entries'], targets), 1):
+                    if (not isinstance(entry, dict) or set(entry) != {'sequence', 'receipt'}
+                            or type(entry['sequence']) is not int or entry['sequence'] != i):
+                        raise ValueError('Post-backup journal sequence mismatch')
+                    receipt = entry['receipt']
+                    if (not isinstance(receipt, dict) or set(receipt) != set(target) | {'event'}
+                            or any(receipt[k] != v for k, v in target.items())
+                            or not isinstance(receipt['event'], str)
+                            or not re.fullmatch(r'[0-9a-f]{32}', receipt['event'])):
+                        raise ValueError('Post-backup receipt scope mismatch')
+                    receipts.append(receipt)
+                if len({r['event'] for r in receipts}) != len(receipts):
+                    raise ValueError('Duplicate journal event')
+                return receipts
+
+            def replay_receipts(receipts):
+                # The two verified entries are applied in a single transaction.
+                # A false result must cause rollback, not a partial commit.
+                return restored("""BEGIN;
+SET LOCAL ROLE platform_logout_runtime;
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-1',:'event1') AS first_ok \\gset
+\\if :first_ok
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-2',:'event2') AS second_ok \\gset
+\\if :second_ok
+COMMIT;
+SELECT true;
+\\else
+ROLLBACK;
+SELECT false;
+\\endif
+\\else
+ROLLBACK;
+SELECT false;
+\\endif
+""", '-v', 'event1=' + receipts[0]['event'], '-v', 'event2=' + receipts[1]['event'])
+
+            def apply_journal(path, terminal_path=checkpoint):
+                return replay_receipts(read_journal(path, terminal_path))
+
+            valid = read_journal(journal, checkpoint)
+            # Directly exercise transaction rollback with a conflicting second
+            # receipt, using an event ID already bound to another base session.
+            conflict = dict(valid[1], event=expected['provider_logout_receipts'][0]['event_id'])
+            if replay_receipts([valid[0], conflict]) != 'f':
+                raise RuntimeError('Conflicting second receipt did not reject replay')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Conflicting second receipt did not roll back first receipt')
+            print('PASS: conflicting second replay rolls back the first committed operation within the recovery transaction', flush=True)
+            wrong = Path(tmp) / 'wrong.encrypted'
+            wrong_checkpoint = Path(tmp) / 'wrong-terminal.encrypted'
+            prefix = journal_record(valid[:1])
+            wrong_checkpoint.write_bytes(crypt('backup-encrypt', canonical({
+                'backup_sha256': digest.hex(), 'count': 1,
+                'journal_sha256': hashlib.sha256(canonical(prefix)).hexdigest()}), checkpoint_key))
+            variants = [
+                dict(journal_record(valid), backup_sha256='0' * 64),
+                journal_record([dict(valid[0], org=other_org), valid[1]]),
+                prefix, journal_record(valid[1:]), journal_record(valid[::-1]),
+                journal_record([valid[0], valid[0]]),
+                {'backup_sha256': digest.hex(), 'entries': [
+                    {'sequence': 1, 'receipt': valid[0]}, {'sequence': 3, 'receipt': valid[1]}]},
+            ]
+            for record in variants:
+                wrong.write_bytes(encode_journal(record))
+                try:
+                    apply_journal(wrong)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError('Invalid journal was accepted')
+            wrong.write_bytes(encode_journal(prefix))
+            for path, terminal_path in (
+                (wrong, wrong_checkpoint),
+                (journal, Path(tmp) / 'missing-terminal.encrypted'),
+                (Path(tmp) / 'missing.encrypted', checkpoint),
+            ):
+                try:
+                    apply_journal(path, terminal_path)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError('Missing or stale checkpoint evidence accepted')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Rejected journal changed restored state')
+
+            if apply_journal(journal) != 't':
+                raise RuntimeError('Post-backup receipt replay failed')
+            after = json.loads(restored(snapshot_query()))
+            if apply_journal(journal) != 't' or json.loads(restored(snapshot_query())) != after:
+                raise RuntimeError('Post-backup replay was not idempotent')
+            for table in TABLES:
+                if table not in ('customer_sessions', 'session_lifecycle_audit',
+                                 'provider_session_logout_barriers', 'provider_logout_receipts') and after[table] != expected[table]:
+                    raise RuntimeError('Post-backup replay changed unrelated registry state')
+            before_sessions = {row['id']: row for row in expected['customer_sessions']}
+            after_sessions = {row['id']: row for row in after['customer_sessions']}
+            if (before_sessions.keys() != after_sessions.keys() or
+                    any(before_sessions[k]['revoked_at'] is not None or after_sessions[k]['revoked_at'] is None for k in late_sessions) or
+                    any(after_sessions[k] != v for k, v in before_sessions.items() if k not in late_sessions)):
+                raise RuntimeError('Post-backup replay affected unrelated sessions')
+            for table in ('session_lifecycle_audit', 'provider_session_logout_barriers', 'provider_logout_receipts'):
+                if len(after[table]) != len(expected[table]) + 2 or any(row not in after[table] for row in expected[table]):
+                    raise RuntimeError('Post-backup replay audit or receipt mismatch')
+            if restored("""BEGIN;
+SET LOCAL ROLE platform_session_writer;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-1',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-2',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+ROLLBACK;""").splitlines() != ['t', 't', 't']:
+                raise RuntimeError('Post-backup denial or unaffected device failed')
+            if restored("""SELECT
+ has_database_privilege('platform_runtime',current_database(),'CONNECT'),
+ has_database_privilege('platform_migrator',current_database(),'CONNECT'),
+ has_database_privilege('platform_logout_runtime',current_database(),'CONNECT');""") != 'f|f|f':
+                raise RuntimeError('Post-backup reconciliation lost quarantine')
+            print('PASS: two post-backup denials recovered atomically after source loss; missing, truncated, reordered, duplicate and stale checkpoint evidence rejected; replay idempotent, unrelated device active, quarantine preserved', flush=True)
+        finally:
+            recovery('down', '-v', '--remove-orphans')
+            print('PASS: independent recovery environment removed', flush=True)
+),
+ terminal_sha256 text NOT NULL CHECK (terminal_sha256 ~ '^[0-9a-f]{64}
+CREATE FUNCTION recovery_fixture.capture_receipt() RETURNS trigger
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ BEGIN
+  INSERT INTO recovery_fixture.receipt_outbox(issuer,subject,provider_session_id,event_id)
+  VALUES (NEW.issuer,NEW.subject,NEW.provider_session_id,NEW.event_id);
+  RETURN NEW;
+ END;
+ $fn$;
+REVOKE ALL ON FUNCTION recovery_fixture.capture_receipt() FROM PUBLIC;
+CREATE TRIGGER fixture_receipt_outbox AFTER INSERT ON control.provider_logout_receipts
+ FOR EACH ROW EXECUTE FUNCTION recovery_fixture.capture_receipt();
+COMMIT;""")
+        if maintenance("""SELECT
+ has_schema_privilege('platform_runtime','recovery_fixture','USAGE'),
+ has_table_privilege('platform_runtime','recovery_fixture.receipt_outbox','SELECT'),
+ has_table_privilege('platform_logout_runtime','recovery_fixture.receipt_outbox','INSERT'),
+ has_function_privilege('platform_logout_runtime','recovery_fixture.capture_receipt()','EXECUTE');""") != 'f|f|f|f':
+            raise RuntimeError('Fixture outbox privileges not isolated')
+
+        events = [uuid.uuid4().hex for _ in range(2)]
+
+        def receipt_statement(n):
+            return ("SELECT control.apply_provider_logout_event(:'issuer',:'subject',"
+                    ":'sid' || '-post-backup-" + str(n) + "','" + events[n - 1] + "');")
+
+        # Prove a rolled-back denial never appears as exportable evidence.
+        if sql('BEGIN;\n' + receipt_statement(1) + '\nROLLBACK;') != 't':
+            raise RuntimeError('Rolled-back receipt test failed')
+        if (maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '0'
+                or json.loads(sql(snapshot_query())) != expected):
+            raise RuntimeError('Rolled-back denial escaped into outbox or source state')
+
+        for n in (1, 2):
+            if sql(receipt_statement(n)) != 't' or sql(receipt_statement(n)) != 't':
+                raise RuntimeError('Post-backup receipt commit or exact retry failed')
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Committed receipt capture or exact retry failed')
+
+        # Simulate exporter downtime: stop the source before exporting a
+        # journal, restart with the same volume, then read the durable outbox.
+        run('stop', 'postgres')
+        run('up', '-d', '--wait', 'postgres', timeout=300)
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Committed outbox lost on source restart')
+        raw = maintenance("""SELECT jsonb_agg(jsonb_build_object(
+ 'issuer',r.issuer,'subject',r.subject,'sid',r.provider_session_id,
+ 'event',r.event_id,'session',s.id,'account',s.account_id,'org',s.organization_id)
+ ORDER BY r.provider_session_id)::text
+ FROM recovery_fixture.receipt_outbox r
+ JOIN control.provider_logout_receipts p
+ ON p.issuer=r.issuer AND p.event_id=r.event_id AND p.subject=r.subject
+ AND p.provider_session_id=r.provider_session_id
+ JOIN control.customer_session_bindings b ON b.issuer=r.issuer AND b.subject=r.subject AND b.provider_session_id=r.provider_session_id
+ JOIN control.customer_sessions s ON s.id=b.session_id AND s.account_id=b.account_id
+ WHERE s.revoked_at IS NOT NULL;""")
+        evidence = json.loads(raw)
+        if ([r['event'] for r in evidence] != events or
+                [r['session'] for r in evidence] != late_sessions):
+            raise RuntimeError('Post-backup committed evidence mismatch')
+        print('PASS: transactional outbox captures committed receipts once, excludes rolled-back events, and survives source restart before export', flush=True)
+        journal_key = secrets.token_hex(32)
+        checkpoint_key = secrets.token_hex(32)
+
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
+        def encode_journal(record):
+            return crypt('backup-encrypt', canonical(record), journal_key)
+
+        def journal_record(receipts):
+            return {'backup_sha256': digest.hex(), 'entries': [
+                {'sequence': i, 'receipt': receipt}
+                for i, receipt in enumerate(receipts, 1)]}
+
+        record = journal_record(evidence)
+        terminal = {'backup_sha256': digest.hex(), 'count': len(record['entries']),
+                    'journal_sha256': hashlib.sha256(canonical(record)).hexdigest()}
+        journal, checkpoint = verify_publication(
+            Path(tmp), encode_journal(record),
+            crypt('backup-encrypt', canonical(terminal), checkpoint_key), work, env)
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Publication retries altered the authoritative outbox')
+        print('PASS: encrypted journal bundle publication survives worker exits before and after atomic rename; exact retry and conflict refusal verified', flush=True)
+        # Pin the terminal ciphertext digest in test memory. A valid older
+        # checkpoint cannot replace the expected terminal checkpoint here.
+        terminal_digest = hashlib.sha256(checkpoint.read_bytes()).digest()
+        del evidence, raw, events, record, terminal
+        print('PASS: two committed post-backup denials and independent terminal checkpoint captured', flush=True)
+
+        run('down', '-v', '--remove-orphans')
+        # Check successful Docker responses, not an ambiguous failed inspect.
+        for args in (['volume', 'ls', '-q'], ['ps', '-aq']):
+            result = subprocess.run(
+                ['docker', *args, '--filter', 'label=com.docker.compose.project=' + project],
+                cwd=work, env=env, capture_output=True, text=True, timeout=30)
+            if result.returncode or result.stdout.strip():
+                raise RuntimeError('Source database containers or volumes still exist')
+        print('PASS: actual original disposable database containers and volumes removed; committed backup survives outside source', flush=True)
+
+        recovery_prefix = list(prefix)
+        recovery_prefix[recovery_prefix.index('-p') + 1] = 'liverecovery' + uuid.uuid4().hex[:12]
+        recovery_env = dict(env)
+        for role in ('BOOTSTRAP', 'MIGRATOR', 'RUNTIME'):
+            recovery_env['PLATFORM_' + role + '_PASSWORD'] = secrets.token_hex(32)
+
+        def recovery(*args, input_text=None, timeout=180):
+            result = subprocess.run(
+                [*recovery_prefix, *args], cwd=work, env=recovery_env,
+                input=input_text, capture_output=True, text=True, timeout=timeout)
+            if result.returncode:
+                raise RuntimeError('Independent recovery fixture command failed: ' + args[0])
+            return result.stdout.strip()
+
+        def restored(statement, *values):
+            return recovery('exec', '-T', 'postgres', 'sh', '-ec',
+                'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
+                '-U platform_bootstrap -d security_recovery_fixture -v ON_ERROR_STOP=1 -Atq "$@"',
+                'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
+                '-v', 'org=' + org, '-v', 'other_org=' + other_org, *values, input_text=statement)
+
+        try:
+            recovery('up', '-d', '--wait', 'postgres', timeout=300)
+            # Restore object ACL references using the same role names but no
+            # original credentials. A fresh bootstrap has created other roles.
+            recovery('exec', '-T', 'postgres', 'sh', '-ec',
+                'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
+                '-U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                input_text="""CREATE ROLE platform_logout_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE DATABASE security_recovery_fixture TEMPLATE template0;
+REVOKE ALL ON DATABASE security_recovery_fixture FROM PUBLIC;
+REVOKE CONNECT ON DATABASE security_recovery_fixture FROM platform_runtime,platform_logout_runtime,platform_migrator;
+""")
+            plaintext = crypt('backup-decrypt', backup.read_bytes())
+            if hashlib.sha256(plaintext).digest() != digest:
+                raise RuntimeError('Committed backup integrity mismatch')
+            result = subprocess.run(
+                [*recovery_prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
+                 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_restore -h 127.0.0.1 '
+                 '-U platform_bootstrap -d security_recovery_fixture --exit-on-error --single-transaction'],
+                cwd=work, env=recovery_env, input=plaintext, capture_output=True, timeout=90)
+            del plaintext
+            if result.returncode:
+                raise RuntimeError('Independent committed backup restoration failed')
+
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Recovered security rows or audit timestamps differ from committed source')
+            if restored("""SELECT
+ has_database_privilege('platform_runtime',current_database(),'CONNECT'),
+ has_database_privilege('platform_migrator',current_database(),'CONNECT'),
+ has_database_privilege('platform_logout_runtime',current_database(),'CONNECT'),
+ has_table_privilege('platform_runtime','control.customer_sessions','UPDATE'),
+ has_function_privilege('platform_runtime','control.apply_provider_logout_event(text,text,text,text)','EXECUTE');""") != 'f|f|f|f|f':
+                raise RuntimeError('Independent recovery quarantine or privileges failed')
+            recovery('exec', '-T', 'postgres', 'sh', '-ec', """
+export PGPASSWORD="$PLATFORM_RUNTIME_PASSWORD"
+if output=$(psql -X -h 127.0.0.1 -U platform_runtime -d security_recovery_fixture -Atc 'SELECT 1' 2>&1); then
+    exit 1
+fi
+case "$output" in
+    *"permission denied for database"*) exit 0 ;;
+    *) exit 1 ;;
+esac
+""")
+            # Exercise the actual restored database functions with the restricted
+            # role. Roll back so the final snapshot is still exact.
+            result = restored("""BEGIN;
+SET LOCAL ROLE platform_session_writer;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-admin',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-1',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-2',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-new',:'other_org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+ROLLBACK;""")
+            if result.splitlines() != ['t'] * 6 or json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Recovered session denial, unaffected device or rollback failed')
+            print('PASS: fresh PostgreSQL cluster restored committed security rows and original audit timestamps after source loss; revoked/suspended denied, unrelated device active, runtime quarantined', flush=True)
+
+            # The restored base has both late devices active. Verify the
+            # terminal commitment and all entry scopes before any SQL replay.
+            targets = json.loads(restored("""SELECT jsonb_agg(jsonb_build_object(
+ 'issuer',b.issuer,'subject',b.subject,'sid',b.provider_session_id,
+ 'session',s.id,'account',s.account_id,'org',s.organization_id)
+ ORDER BY b.provider_session_id)::text
+ FROM control.customer_session_bindings b JOIN control.customer_sessions s
+ ON s.id=b.session_id AND s.account_id=b.account_id
+ WHERE b.issuer=:'issuer' AND b.subject=:'subject'
+ AND b.provider_session_id IN (:'sid' || '-post-backup-1', :'sid' || '-post-backup-2');"""))
+            if [r['session'] for r in targets] != late_sessions:
+                raise RuntimeError('Restored post-backup target mismatch')
+
+            def read_journal(path, terminal_path):
+                if not path.is_file() or not terminal_path.is_file():
+                    raise ValueError('Missing journal or checkpoint')
+                terminal_bytes = terminal_path.read_bytes()
+                if hashlib.sha256(terminal_bytes).digest() != terminal_digest:
+                    raise ValueError('Unexpected terminal checkpoint')
+                terminal = json.loads(crypt('backup-decrypt', terminal_bytes, checkpoint_key))
+                record = json.loads(crypt('backup-decrypt', path.read_bytes(), journal_key))
+                if (not isinstance(record, dict) or set(record) != {'backup_sha256', 'entries'}
+                        or record['backup_sha256'] != digest.hex()
+                        or terminal['backup_sha256'] != digest.hex()
+                        or not isinstance(record['entries'], list)
+                        or len(record['entries']) != terminal['count']
+                        or len(record['entries']) != len(targets)
+                        or hashlib.sha256(canonical(record)).hexdigest() != terminal['journal_sha256']):
+                    raise ValueError('Post-backup journal completeness mismatch')
+                receipts = []
+                for i, (entry, target) in enumerate(zip(record['entries'], targets), 1):
+                    if (not isinstance(entry, dict) or set(entry) != {'sequence', 'receipt'}
+                            or type(entry['sequence']) is not int or entry['sequence'] != i):
+                        raise ValueError('Post-backup journal sequence mismatch')
+                    receipt = entry['receipt']
+                    if (not isinstance(receipt, dict) or set(receipt) != set(target) | {'event'}
+                            or any(receipt[k] != v for k, v in target.items())
+                            or not isinstance(receipt['event'], str)
+                            or not re.fullmatch(r'[0-9a-f]{32}', receipt['event'])):
+                        raise ValueError('Post-backup receipt scope mismatch')
+                    receipts.append(receipt)
+                if len({r['event'] for r in receipts}) != len(receipts):
+                    raise ValueError('Duplicate journal event')
+                return receipts
+
+            def replay_receipts(receipts):
+                # The two verified entries are applied in a single transaction.
+                # A false result must cause rollback, not a partial commit.
+                return restored("""BEGIN;
+SET LOCAL ROLE platform_logout_runtime;
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-1',:'event1') AS first_ok \\gset
+\\if :first_ok
+SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-2',:'event2') AS second_ok \\gset
+\\if :second_ok
+COMMIT;
+SELECT true;
+\\else
+ROLLBACK;
+SELECT false;
+\\endif
+\\else
+ROLLBACK;
+SELECT false;
+\\endif
+""", '-v', 'event1=' + receipts[0]['event'], '-v', 'event2=' + receipts[1]['event'])
+
+            def apply_journal(path, terminal_path=checkpoint):
+                return replay_receipts(read_journal(path, terminal_path))
+
+            valid = read_journal(journal, checkpoint)
+            # Directly exercise transaction rollback with a conflicting second
+            # receipt, using an event ID already bound to another base session.
+            conflict = dict(valid[1], event=expected['provider_logout_receipts'][0]['event_id'])
+            if replay_receipts([valid[0], conflict]) != 'f':
+                raise RuntimeError('Conflicting second receipt did not reject replay')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Conflicting second receipt did not roll back first receipt')
+            print('PASS: conflicting second replay rolls back the first committed operation within the recovery transaction', flush=True)
+            wrong = Path(tmp) / 'wrong.encrypted'
+            wrong_checkpoint = Path(tmp) / 'wrong-terminal.encrypted'
+            prefix = journal_record(valid[:1])
+            wrong_checkpoint.write_bytes(crypt('backup-encrypt', canonical({
+                'backup_sha256': digest.hex(), 'count': 1,
+                'journal_sha256': hashlib.sha256(canonical(prefix)).hexdigest()}), checkpoint_key))
+            variants = [
+                dict(journal_record(valid), backup_sha256='0' * 64),
+                journal_record([dict(valid[0], org=other_org), valid[1]]),
+                prefix, journal_record(valid[1:]), journal_record(valid[::-1]),
+                journal_record([valid[0], valid[0]]),
+                {'backup_sha256': digest.hex(), 'entries': [
+                    {'sequence': 1, 'receipt': valid[0]}, {'sequence': 3, 'receipt': valid[1]}]},
+            ]
+            for record in variants:
+                wrong.write_bytes(encode_journal(record))
+                try:
+                    apply_journal(wrong)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError('Invalid journal was accepted')
+            wrong.write_bytes(encode_journal(prefix))
+            for path, terminal_path in (
+                (wrong, wrong_checkpoint),
+                (journal, Path(tmp) / 'missing-terminal.encrypted'),
+                (Path(tmp) / 'missing.encrypted', checkpoint),
+            ):
+                try:
+                    apply_journal(path, terminal_path)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError('Missing or stale checkpoint evidence accepted')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Rejected journal changed restored state')
+
+            if apply_journal(journal) != 't':
+                raise RuntimeError('Post-backup receipt replay failed')
+            after = json.loads(restored(snapshot_query()))
+            if apply_journal(journal) != 't' or json.loads(restored(snapshot_query())) != after:
+                raise RuntimeError('Post-backup replay was not idempotent')
+            for table in TABLES:
+                if table not in ('customer_sessions', 'session_lifecycle_audit',
+                                 'provider_session_logout_barriers', 'provider_logout_receipts') and after[table] != expected[table]:
+                    raise RuntimeError('Post-backup replay changed unrelated registry state')
+            before_sessions = {row['id']: row for row in expected['customer_sessions']}
+            after_sessions = {row['id']: row for row in after['customer_sessions']}
+            if (before_sessions.keys() != after_sessions.keys() or
+                    any(before_sessions[k]['revoked_at'] is not None or after_sessions[k]['revoked_at'] is None for k in late_sessions) or
+                    any(after_sessions[k] != v for k, v in before_sessions.items() if k not in late_sessions)):
+                raise RuntimeError('Post-backup replay affected unrelated sessions')
+            for table in ('session_lifecycle_audit', 'provider_session_logout_barriers', 'provider_logout_receipts'):
+                if len(after[table]) != len(expected[table]) + 2 or any(row not in after[table] for row in expected[table]):
+                    raise RuntimeError('Post-backup replay audit or receipt mismatch')
+            if restored("""BEGIN;
+SET LOCAL ROLE platform_session_writer;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-1',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-2',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+ROLLBACK;""").splitlines() != ['t', 't', 't']:
+                raise RuntimeError('Post-backup denial or unaffected device failed')
+            if restored("""SELECT
+ has_database_privilege('platform_runtime',current_database(),'CONNECT'),
+ has_database_privilege('platform_migrator',current_database(),'CONNECT'),
+ has_database_privilege('platform_logout_runtime',current_database(),'CONNECT');""") != 'f|f|f':
+                raise RuntimeError('Post-backup reconciliation lost quarantine')
+            print('PASS: two post-backup denials recovered atomically after source loss; missing, truncated, reordered, duplicate and stale checkpoint evidence rejected; replay idempotent, unrelated device active, quarantine preserved', flush=True)
+        finally:
+            recovery('down', '-v', '--remove-orphans')
+            print('PASS: independent recovery environment removed', flush=True)
+),
+ entry_count integer NOT NULL CHECK (entry_count > 0)
+);
+REVOKE ALL ON TABLE recovery_fixture.export_ack FROM PUBLIC;
 CREATE FUNCTION recovery_fixture.capture_receipt() RETURNS trigger
  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  BEGIN
