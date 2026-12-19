@@ -116,11 +116,68 @@ def verify_publication(root, journal_bytes, checkpoint_bytes, cwd, env):
     return journal, checkpoint
 
 
+ACTIVATION_WORKER = r"""
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+fault = sys.argv[2]
+payload = sys.stdin.buffer.read()
+active = root / 'active.encrypted'
+fd, name = tempfile.mkstemp(prefix='activation-', suffix='.encrypted', dir=root)
+with os.fdopen(fd, 'wb') as file:
+    file.write(payload)
+    file.flush()
+    os.fsync(file.fileno())
+if fault == 'before-replace':
+    os._exit(81)
+os.replace(name, active)
+directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    os.fsync(directory)
+finally:
+    os.close(directory)
+if fault == 'after-replace':
+    os._exit(82)
+print('activated')
+"""
+
+
+def verify_activation(root, initial, candidate, cwd, env):
+    """Single-writer POSIX activation fixture with actual worker exits."""
+    root.mkdir(mode=0o700)
+    active = root / 'active.encrypted'
+
+    def activate(payload, fault, code):
+        result = subprocess.run(
+            [sys.executable, '-c', ACTIVATION_WORKER, str(root), fault],
+            input=payload, capture_output=True, cwd=cwd, env=env, timeout=30)
+        if (result.returncode != code or result.stderr
+                or result.stdout.strip() != (b'activated' if code == 0 else b'')):
+            raise RuntimeError('Unexpected key activation worker result')
+
+    activate(initial, 'none', 0)
+    if active.read_bytes() != initial:
+        raise RuntimeError('Initial activation record mismatch')
+    activate(candidate, 'before-replace', 81)
+    if active.read_bytes() != initial:
+        raise RuntimeError('Interrupted activation replaced previous generation')
+    activate(candidate, 'after-replace', 82)
+    if active.read_bytes() != candidate:
+        raise RuntimeError('Committed activation missing after worker exit')
+    activate(candidate, 'none', 0)
+    if active.read_bytes() != candidate:
+        raise RuntimeError('Activation retry changed committed record')
+    return active
+
+
 @contextmanager
 def archive_volume(work, env, key_archive=False):
     """Separate disposable Docker volume, never attached to the source DB."""
     name = ('livekeyarchive' if key_archive else 'livearchive') + uuid.uuid4().hex[:12]
-    files = (('keys.encrypted', 'keys-rotated.encrypted') if key_archive else
+    files = (('keys.encrypted', 'keys-rotated.encrypted', 'active.encrypted') if key_archive else
              ('committed.encrypted', 'post-backup.encrypted', 'terminal.encrypted'))
 
     def docker(*args, data=None, expect=0):
@@ -444,8 +501,25 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
         for filename, expected_digest in archive_digests.items():
             if hashlib.sha256(archive(filename)).digest() != expected_digest:
                 raise RuntimeError('Wrapping key rotation changed archived data')
-        # Pin the new version only after successful readback and authentication.
-        # This is an in-memory fixture decision, not a durable KMS transaction.
+        # The activation authority is independent of both wrapping keys.
+        # It authenticates the selected generation and exact wrapped envelope.
+        activation_key = secrets.token_hex(32)
+        initial_activation = crypt('backup-encrypt', canonical({
+            'generation': 1, 'wrapped_sha256': wrapped_digest.hex(),
+            'backup_sha256': digest.hex()}), activation_key)
+        next_activation_record = {'generation': 2, 'wrapped_sha256': rotated_digest.hex(),
+                                  'backup_sha256': digest.hex()}
+        next_activation = crypt('backup-encrypt', canonical(next_activation_record), activation_key)
+        active = verify_activation(Path(tmp) / 'activation', initial_activation,
+                                   next_activation, work, env)
+        if json.loads(crypt('backup-decrypt', active.read_bytes(), activation_key)) != next_activation_record:
+            raise RuntimeError('Active generation authentication mismatch')
+        activation_digest = hashlib.sha256(active.read_bytes()).digest()
+        key_archive('active.encrypted', active.read_bytes())
+        if hashlib.sha256(key_archive('active.encrypted')).digest() != activation_digest:
+            raise RuntimeError('Activation archive readback mismatch')
+        del next_activation, next_activation_record
+        print('PASS: atomic generation activation preserves old record before replace and new record after worker exit; exact retry verified', flush=True)
         wrapped_digest = rotated_digest
         wrapping_key = next_wrapping_key
         del next_wrapping_key, rotated_record, rotated, rotated_digest
@@ -485,8 +559,33 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
         print('PASS: fresh archive readers recovered exact encrypted files after source volume loss', flush=True)
         # Explicitly deny recovery without the wrapping key, with a different
         # wrapping key, or with modified/truncated wrapped key ciphertext.
+        def read_activation(candidate):
+            if hashlib.sha256(candidate).digest() != activation_digest:
+                raise ValueError('Unexpected active generation record')
+            record = json.loads(crypt('backup-decrypt', candidate, activation_key))
+            if record != {'generation': 2, 'wrapped_sha256': wrapped_digest.hex(),
+                          'backup_sha256': digest.hex()}:
+                raise ValueError('Activation scope mismatch')
+            return record
+
+        activated = key_archive('active.encrypted')
+        tampered_activation = bytearray(activated)
+        tampered_activation[-1] ^= 1
+        crypt('backup-decrypt', bytes(tampered_activation), activation_key, reject=True)
+        for invalid in (b'', initial_activation, bytes(tampered_activation)):
+            try:
+                read_activation(invalid)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError('Missing, stale or altered activation accepted')
+        selected = read_activation(activated)
         stale = key_archive('keys.encrypted')
         wrapped = key_archive('keys-rotated.encrypted')
+        if hashlib.sha256(wrapped).hexdigest() != selected['wrapped_sha256']:
+            raise RuntimeError('Selected wrapped envelope does not match activation')
+        del selected, activated, tampered_activation, initial_activation, activation_key
+        print('PASS: archived active generation recovered after source loss; missing, stale and altered activation refused', flush=True)
         crypt('backup-decrypt', stale, wrapping_key, reject=True)
         crypt('backup-decrypt', wrapped, '', reject=True)
         crypt('backup-decrypt', wrapped, secrets.token_hex(32), reject=True)
