@@ -104,3 +104,6 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #25: actual restore of targeted revocation and multi-device suspension verified and merged.
 - PR #26: independent cluster recovery after disposable source volume loss submitted; CI pending. No production restore or purge.
+
+- PR #26: verified independent PostgreSQL recovery after actual disposable source loss; merged.
+- PR #27: authenticated encrypted backup recovery and negative integrity checks submitted; CI pending. No production format or key management enabled.
