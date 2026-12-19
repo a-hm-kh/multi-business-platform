@@ -216,6 +216,14 @@ CREATE TABLE recovery_fixture.receipt_outbox (
  event_id text NOT NULL, PRIMARY KEY (issuer,event_id)
 );
 REVOKE ALL ON TABLE recovery_fixture.receipt_outbox FROM PUBLIC;
+CREATE TABLE recovery_fixture.export_ack (
+ singleton boolean PRIMARY KEY CHECK (singleton),
+ base_sha256 text NOT NULL CHECK (base_sha256 ~ '^[0-9a-f]{64}$'),
+ journal_sha256 text NOT NULL CHECK (journal_sha256 ~ '^[0-9a-f]{64}$'),
+ terminal_sha256 text NOT NULL CHECK (terminal_sha256 ~ '^[0-9a-f]{64}$'),
+ entry_count integer NOT NULL CHECK (entry_count > 0)
+);
+REVOKE ALL ON TABLE recovery_fixture.export_ack FROM PUBLIC;
 CREATE FUNCTION recovery_fixture.capture_receipt() RETURNS trigger
  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  BEGIN
@@ -232,7 +240,9 @@ COMMIT;""")
  has_schema_privilege('platform_runtime','recovery_fixture','USAGE'),
  has_table_privilege('platform_runtime','recovery_fixture.receipt_outbox','SELECT'),
  has_table_privilege('platform_logout_runtime','recovery_fixture.receipt_outbox','INSERT'),
- has_function_privilege('platform_logout_runtime','recovery_fixture.capture_receipt()','EXECUTE');""") != 'f|f|f|f':
+ has_function_privilege('platform_logout_runtime','recovery_fixture.capture_receipt()','EXECUTE'),
+ has_table_privilege('platform_runtime','recovery_fixture.export_ack','SELECT'),
+ has_table_privilege('platform_logout_runtime','recovery_fixture.export_ack','INSERT');""") != 'f|f|f|f|f|f':
             raise RuntimeError('Fixture outbox privileges not isolated')
 
         events = [uuid.uuid4().hex for _ in range(2)]
@@ -293,15 +303,67 @@ COMMIT;""")
         record = journal_record(evidence)
         terminal = {'backup_sha256': digest.hex(), 'count': len(record['entries']),
                     'journal_sha256': hashlib.sha256(canonical(record)).hexdigest()}
+        journal_bytes = encode_journal(record)
+        terminal_bytes = crypt('backup-encrypt', canonical(terminal), checkpoint_key)
+        journal_digest = hashlib.sha256(journal_bytes).hexdigest()
+        terminal_digest = hashlib.sha256(terminal_bytes).digest()
+
+        def ack_count():
+            return maintenance('SELECT count(*) FROM recovery_fixture.export_ack;')
+
+        def acknowledge(journal_path, checkpoint_path, rollback=False, conflict=False):
+            # Do not record success based only on the publisher response.
+            # Read back the published ciphertexts, authenticate both, and match
+            # the full source-derived record and pinned terminal commitment.
+            if not journal_path.is_file() or not checkpoint_path.is_file():
+                return False
+            j, t = journal_path.read_bytes(), checkpoint_path.read_bytes()
+            if hashlib.sha256(j).hexdigest() != journal_digest or hashlib.sha256(t).digest() != terminal_digest:
+                return False
+            if (json.loads(crypt('backup-decrypt', j, journal_key)) != record
+                    or json.loads(crypt('backup-decrypt', t, checkpoint_key)) != terminal):
+                return False
+            # Fixed-format generated hex digests and integer count only.
+            # The conflict flag is exclusively a test of the database guard.
+            jhash = '0' * 64 if conflict else journal_digest
+            base_hash, thash, count = digest.hex(), terminal_digest.hex(), terminal['count']
+            result = maintenance(f"""BEGIN;
+INSERT INTO recovery_fixture.export_ack(singleton,base_sha256,journal_sha256,terminal_sha256,entry_count)
+SELECT true,'{base_hash}','{jhash}','{thash}',{count}
+WHERE (SELECT count(*) FROM recovery_fixture.receipt_outbox) = {count}
+ON CONFLICT (singleton) DO NOTHING;
+SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
+ WHERE singleton AND base_sha256='{base_hash}' AND journal_sha256='{jhash}'
+ AND terminal_sha256='{thash}' AND entry_count={count})
+ AND (SELECT count(*) FROM recovery_fixture.receipt_outbox) = {count};
+{'ROLLBACK' if rollback else 'COMMIT'};""")
+            return result == 't'
+
+        if acknowledge(Path(tmp) / 'absent-journal', Path(tmp) / 'absent-terminal') or ack_count() != '0':
+            raise RuntimeError('Unpublished bundle acknowledged')
         journal, checkpoint = verify_publication(
-            Path(tmp), encode_journal(record),
-            crypt('backup-encrypt', canonical(terminal), checkpoint_key), work, env)
+            Path(tmp), journal_bytes, terminal_bytes, work, env)
         if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
             raise RuntimeError('Publication retries altered the authoritative outbox')
         print('PASS: encrypted journal bundle publication survives worker exits before and after atomic rename; exact retry and conflict refusal verified', flush=True)
-        # Pin the terminal ciphertext digest in test memory. A valid older
-        # checkpoint cannot replace the expected terminal checkpoint here.
-        terminal_digest = hashlib.sha256(checkpoint.read_bytes()).digest()
+
+        corrupt = Path(tmp) / 'corrupt-ack.encrypted'
+        corrupt.write_bytes(journal_bytes[:-1])
+        if acknowledge(corrupt, checkpoint) or ack_count() != '0':
+            raise RuntimeError('Corrupt bundle acknowledged')
+        if not acknowledge(journal, checkpoint, rollback=True) or ack_count() != '0':
+            raise RuntimeError('Rolled-back acknowledgement persisted')
+        # A committed bundle may be retried after loss of the success response.
+        if not acknowledge(journal, checkpoint) or ack_count() != '1':
+            raise RuntimeError('Verified bundle acknowledgement failed')
+        run('stop', 'postgres')
+        run('up', '-d', '--wait', 'postgres', timeout=300)
+        if ack_count() != '1' or not acknowledge(journal, checkpoint) or acknowledge(journal, checkpoint, conflict=True):
+            raise RuntimeError('Acknowledgement persistence, retry or conflict refusal failed')
+        if ack_count() != '1' or maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Acknowledgement changed source retention state')
+        print('PASS: verified journal acknowledgement rejects absent/corrupt evidence, survives source restart, supports exact retry and refuses conflicting acknowledgement without deleting outbox', flush=True)
+        del journal_bytes, terminal_bytes
         del evidence, raw, events, record, terminal
         print('PASS: two committed post-backup denials and independent terminal checkpoint captured', flush=True)
 
