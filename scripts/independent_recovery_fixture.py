@@ -55,7 +55,7 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
             ['dotnet', str(probe), mode], input=data, capture_output=True,
             cwd=root, env=dict(env, PROBE_BACKUP_KEY=secret), timeout=45)
         if reject:
-            if result.returncode == 0 or result.stdout:
+            if result.returncode != 1 or result.stdout or result.stderr.strip() != b'Backup fixture operation rejected.':
                 raise RuntimeError('Invalid encrypted backup was not rejected without plaintext')
             return None
         if result.returncode or not result.stdout:
@@ -85,6 +85,7 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
             crypt('backup-decrypt', bytes(changed), reject=True)
         crypt('backup-decrypt', encrypted[:-1], reject=True)
         crypt('backup-decrypt', encrypted, secrets.token_hex(32), reject=True)
+        crypt('backup-decrypt', encrypted, '', reject=True)
         backup.write_bytes(encrypted)
         if hashlib.sha256(crypt('backup-decrypt', backup.read_bytes())).digest() != digest:
             raise RuntimeError('Encrypted backup round trip failed')
