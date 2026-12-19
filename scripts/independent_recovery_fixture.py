@@ -86,6 +86,20 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
         crypt('backup-decrypt', encrypted[:-1], reject=True)
         crypt('backup-decrypt', encrypted, secrets.token_hex(32), reject=True)
         crypt('backup-decrypt', encrypted, '', reject=True)
+        # Boundary and malformed-key checks exercise the actual probe, not mocks.
+        for invalid_key in ('zz' * 32, '00' * 31, '00' * 33):
+            crypt('backup-decrypt', encrypted, invalid_key, reject=True)
+        for invalid_payload in (b'', b'x', b'PLATFORM-FIXTURE-BACKUP-1'):
+            crypt('backup-decrypt', invalid_payload, reject=True)
+        crypt('backup-encrypt', b'', reject=True)
+        crypt('backup-encrypt', b'x' * (16 * 1024 * 1024 + 1), reject=True)
+        boundary = b'x' * (16 * 1024 * 1024)
+        boundary_envelope = crypt('backup-encrypt', boundary)
+        if crypt('backup-decrypt', boundary_envelope) != boundary:
+            raise RuntimeError('Maximum supported backup size round trip failed')
+        crypt('backup-decrypt', boundary_envelope + b'x', reject=True)
+        del boundary, boundary_envelope
+        print('PASS: backup envelope size boundaries and malformed keys verified', flush=True)
         backup.write_bytes(encrypted)
         if hashlib.sha256(crypt('backup-decrypt', backup.read_bytes())).digest() != digest:
             raise RuntimeError('Encrypted backup round trip failed')
