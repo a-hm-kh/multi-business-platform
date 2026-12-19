@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import uuid
 
@@ -30,6 +31,88 @@ def snapshot_query():
         f"to_jsonb(t)::text COLLATE \"C\"),'[]'::jsonb) FROM control.{table} t)"
         for table in TABLES)
     return 'SELECT jsonb_build_object(' + fields + ')::text;'
+
+
+# POSIX test-only publisher. A single worker owns a private temporary directory.
+# A journal and its checkpoint become visible together via directory rename.
+# No source outbox deletion or production acknowledgement is performed.
+PUBLISH_WORKER = r"""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+fault = sys.argv[2]
+payload = json.load(sys.stdin)
+files = {name: bytes.fromhex(payload[name]) for name in
+         ('post-backup.encrypted', 'terminal.encrypted')}
+final = root / 'published'
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+if final.exists():
+    if not final.is_dir() or set(p.name for p in final.iterdir()) != set(files):
+        sys.exit(41)
+    if any((final / name).read_bytes() != data for name, data in files.items()):
+        sys.exit(41)
+    sync_dir(final)
+    sync_dir(root)
+else:
+    stage = Path(tempfile.mkdtemp(prefix='staging-', dir=root))
+    for index, (name, data) in enumerate(files.items()):
+        with (stage / name).open('xb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if index == 0 and fault == 'after-first-file':
+            os._exit(71)
+    sync_dir(stage)
+    if fault == 'before-rename':
+        os._exit(72)
+    stage.rename(final)
+    sync_dir(root)
+    if fault == 'after-rename':
+        os._exit(73)
+print('published')
+"""
+
+
+def verify_publication(root, journal_bytes, checkpoint_bytes, cwd, env):
+    # Only encrypted payloads cross the publisher process boundary.
+    payload = json.dumps({'post-backup.encrypted': journal_bytes.hex(),
+                          'terminal.encrypted': checkpoint_bytes.hex()})
+    final = root / 'published'
+
+    def publish(fault, code, data=payload):
+        result = subprocess.run(
+            [sys.executable, '-c', PUBLISH_WORKER, str(root), fault],
+            input=data, text=True, capture_output=True, cwd=cwd, env=env, timeout=30)
+        if result.returncode != code or result.stderr or result.stdout.strip() != ('published' if code == 0 else ''):
+            raise RuntimeError('Unexpected fixture publisher result')
+
+    for fault, code in (('after-first-file', 71), ('before-rename', 72)):
+        publish(fault, code)
+        if final.exists():
+            raise RuntimeError('Partial journal bundle became visible')
+    publish('after-rename', 73)
+    if not final.is_dir():
+        raise RuntimeError('Published journal bundle missing after worker exit')
+    publish('none', 0)
+    # A different valid ciphertext must not silently overwrite an accepted bundle.
+    conflict = json.dumps({'post-backup.encrypted': journal_bytes.hex(),
+                           'terminal.encrypted': (checkpoint_bytes + b'x').hex()})
+    publish('none', 41, conflict)
+    journal, checkpoint = final / 'post-backup.encrypted', final / 'terminal.encrypted'
+    if journal.read_bytes() != journal_bytes or checkpoint.read_bytes() != checkpoint_bytes:
+        raise RuntimeError('Published bundle changed on retry or conflict')
+    return journal, checkpoint
 
 
 def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root):
@@ -195,8 +278,6 @@ COMMIT;""")
         print('PASS: transactional outbox captures committed receipts once, excludes rolled-back events, and survives source restart before export', flush=True)
         journal_key = secrets.token_hex(32)
         checkpoint_key = secrets.token_hex(32)
-        journal = Path(tmp) / 'post-backup.encrypted'
-        checkpoint = Path(tmp) / 'terminal.encrypted'
 
         def canonical(value):
             return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
@@ -212,8 +293,12 @@ COMMIT;""")
         record = journal_record(evidence)
         terminal = {'backup_sha256': digest.hex(), 'count': len(record['entries']),
                     'journal_sha256': hashlib.sha256(canonical(record)).hexdigest()}
-        journal.write_bytes(encode_journal(record))
-        checkpoint.write_bytes(crypt('backup-encrypt', canonical(terminal), checkpoint_key))
+        journal, checkpoint = verify_publication(
+            Path(tmp), encode_journal(record),
+            crypt('backup-encrypt', canonical(terminal), checkpoint_key), work, env)
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Publication retries altered the authoritative outbox')
+        print('PASS: encrypted journal bundle publication survives worker exits before and after atomic rename; exact retry and conflict refusal verified', flush=True)
         # Pin the terminal ciphertext digest in test memory. A valid older
         # checkpoint cannot replace the expected terminal checkpoint here.
         terminal_digest = hashlib.sha256(checkpoint.read_bytes()).digest()
