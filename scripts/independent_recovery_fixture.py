@@ -117,6 +117,8 @@ def verify_publication(root, journal_bytes, checkpoint_bytes, cwd, env):
 
 
 ACTIVATION_WORKER = r"""
+import fcntl
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -124,52 +126,115 @@ import tempfile
 
 root = Path(sys.argv[1])
 fault = sys.argv[2]
+expected = sys.argv[3]
 payload = sys.stdin.buffer.read()
 active = root / 'active.encrypted'
-fd, name = tempfile.mkstemp(prefix='activation-', suffix='.encrypted', dir=root)
-with os.fdopen(fd, 'wb') as file:
-    file.write(payload)
-    file.flush()
-    os.fsync(file.fileno())
-if fault == 'before-replace':
-    os._exit(81)
-os.replace(name, active)
-directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-try:
-    os.fsync(directory)
-finally:
-    os.close(directory)
-if fault == 'after-replace':
-    os._exit(82)
+
+def sync_directory():
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+# All cooperative writers serialize the compare-and-swap and replacement
+# on a stable lock inode, never on the active file that gets replaced.
+with (root / 'activation.lock').open('a+b') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    current = active.read_bytes() if active.exists() else None
+    if current == payload:
+        sync_directory()
+        print('activated')
+        sys.exit(0)
+    actual = hashlib.sha256(current).hexdigest() if current is not None else 'absent'
+    if actual != expected:
+        sys.exit(83)
+    fd, name = tempfile.mkstemp(prefix='activation-', suffix='.encrypted', dir=root)
+    with os.fdopen(fd, 'wb') as file:
+        file.write(payload)
+        file.flush()
+        os.fsync(file.fileno())
+    if fault == 'before-replace':
+        os._exit(81)
+    os.replace(name, active)
+    sync_directory()
+    if fault == 'after-replace':
+        os._exit(82)
 print('activated')
 """
 
 
-def verify_activation(root, initial, candidate, cwd, env):
-    """Single-writer POSIX activation fixture with actual worker exits."""
+def verify_activation(root, initial, candidate, competing, cwd, env):
+    """Cooperative POSIX writers with compare-and-swap and real worker exits."""
     root.mkdir(mode=0o700)
     active = root / 'active.encrypted'
 
-    def activate(payload, fault, code):
-        result = subprocess.run(
-            [sys.executable, '-c', ACTIVATION_WORKER, str(root), fault],
-            input=payload, capture_output=True, cwd=cwd, env=env, timeout=30)
+    def args(fault, expected):
+        return [sys.executable, '-c', ACTIVATION_WORKER, str(root), fault, expected]
+
+    def verify(result, code):
         if (result.returncode != code or result.stderr
                 or result.stdout.strip() != (b'activated' if code == 0 else b'')):
             raise RuntimeError('Unexpected key activation worker result')
 
-    activate(initial, 'none', 0)
+    def activate(payload, fault, code, expected):
+        result = subprocess.run(
+            args(fault, expected), input=payload, capture_output=True,
+            cwd=cwd, env=env, timeout=30)
+        verify(result, code)
+
+    initial_hash = hashlib.sha256(initial).hexdigest()
+    activate(initial, 'none', 0, 'absent')
     if active.read_bytes() != initial:
         raise RuntimeError('Initial activation record mismatch')
-    activate(candidate, 'before-replace', 81)
+    activate(candidate, 'before-replace', 81, initial_hash)
     if active.read_bytes() != initial:
         raise RuntimeError('Interrupted activation replaced previous generation')
-    activate(candidate, 'after-replace', 82)
+    activate(candidate, 'after-replace', 82, initial_hash)
     if active.read_bytes() != candidate:
         raise RuntimeError('Committed activation missing after worker exit')
-    activate(candidate, 'none', 0)
+    activate(candidate, 'none', 0, initial_hash)
+    activate(initial, 'none', 83, 'absent')
+    activate(competing, 'none', 83, initial_hash)
     if active.read_bytes() != candidate:
-        raise RuntimeError('Activation retry changed committed record')
+        raise RuntimeError('Activation retry or stale writer changed committed record')
+
+    # Race two independently authenticated competing records against the same
+    # predecessor in a separate disposable directory. Exactly one can win.
+    race = root / 'race'
+    race.mkdir(mode=0o700)
+    race_active = race / 'active.encrypted'
+    race_active.write_bytes(initial)
+    processes = []
+    try:
+        for payload in (candidate, competing):
+            p = subprocess.Popen(
+                [sys.executable, '-c', ACTIVATION_WORKER, str(race), 'none', initial_hash],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=cwd, env=env)
+            processes.append(p)
+            p.stdin.write(payload)
+            p.stdin.close()
+            p.stdin = None
+        codes = []
+        for p in processes:
+            out, err = p.communicate(timeout=30)
+            if p.returncode not in (0, 83):
+                raise RuntimeError('Unexpected concurrent activation status')
+            verify(subprocess.CompletedProcess(p.args, p.returncode, out, err), p.returncode)
+            codes.append(p.returncode)
+        if sorted(codes) != [0, 83]:
+            raise RuntimeError('Concurrent activation did not select exactly one winner')
+        winner = (candidate, competing)[codes.index(0)]
+        if race_active.read_bytes() != winner:
+            raise RuntimeError('Concurrent activation winner mismatch')
+    finally:
+        for p in processes:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=10)
+    # The lock implements expected-predecessor CAS, not authority to
+    # authenticate or advance a generation. The parent validates/pins records.
     return active
 
 
@@ -510,8 +575,14 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
         next_activation_record = {'generation': 2, 'wrapped_sha256': rotated_digest.hex(),
                                   'backup_sha256': digest.hex()}
         next_activation = crypt('backup-encrypt', canonical(next_activation_record), activation_key)
+        # A different authenticated record with the same logical generation
+        # and a competing envelope digest exercises lost-update protection.
+        competing_activation = crypt('backup-encrypt', canonical(dict(
+            next_activation_record, wrapped_sha256=secrets.token_hex(32))), activation_key)
         active = verify_activation(Path(tmp) / 'activation', initial_activation,
-                                   next_activation, work, env)
+                                   next_activation, competing_activation, work, env)
+        del competing_activation
+        print('PASS: concurrent generation activation compare-and-swap selects one winner and rejects stale predecessors', flush=True)
         if json.loads(crypt('backup-decrypt', active.read_bytes(), activation_key)) != next_activation_record:
             raise RuntimeError('Active generation authentication mismatch')
         activation_digest = hashlib.sha256(active.read_bytes()).digest()
