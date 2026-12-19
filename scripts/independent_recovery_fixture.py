@@ -300,8 +300,7 @@ ROLLBACK;""")
                     raise ValueError('Duplicate journal event')
                 return receipts
 
-            def apply_journal(path, terminal_path=checkpoint):
-                receipts = read_journal(path, terminal_path)
+            def replay_receipts(receipts):
                 # The two verified entries are applied in a single transaction.
                 # A false result must cause rollback, not a partial commit.
                 return restored("""BEGIN;
@@ -322,7 +321,18 @@ SELECT false;
 \\endif
 """, '-v', 'event1=' + receipts[0]['event'], '-v', 'event2=' + receipts[1]['event'])
 
+            def apply_journal(path, terminal_path=checkpoint):
+                return replay_receipts(read_journal(path, terminal_path))
+
             valid = read_journal(journal, checkpoint)
+            # Directly exercise transaction rollback with a conflicting second
+            # receipt, using an event ID already bound to another base session.
+            conflict = dict(valid[1], event=expected['provider_logout_receipts'][0]['event_id'])
+            if replay_receipts([valid[0], conflict]) != 'f':
+                raise RuntimeError('Conflicting second receipt did not reject replay')
+            if json.loads(restored(snapshot_query())) != expected:
+                raise RuntimeError('Conflicting second receipt did not roll back first receipt')
+            print('PASS: conflicting second replay rolls back the first committed operation within the recovery transaction', flush=True)
             wrong = Path(tmp) / 'wrong.encrypted'
             wrong_checkpoint = Path(tmp) / 'wrong-terminal.encrypted'
             prefix = journal_record(valid[:1])
