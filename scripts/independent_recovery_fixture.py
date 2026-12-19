@@ -4,6 +4,7 @@ Only called after the disposable live logout and restore tests. The original
 Compose project and volume are removed before the recovery cluster is created.
 No operational backup job or permission to serve restored data is provided.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -115,6 +116,40 @@ def verify_publication(root, journal_bytes, checkpoint_bytes, cwd, env):
     return journal, checkpoint
 
 
+@contextmanager
+def archive_volume(work, env):
+    """Separate disposable Docker volume, never attached to the source DB."""
+    name = 'livearchive' + uuid.uuid4().hex[:12]
+    files = ('committed.encrypted', 'post-backup.encrypted', 'terminal.encrypted')
+
+    def docker(*args, data=None, expect=0):
+        result = subprocess.run(
+            ['docker', *args], input=data, capture_output=True,
+            cwd=work, env=env, timeout=90)
+        if result.returncode != expect:
+            raise RuntimeError('Independent archive fixture command failed: ' + args[0])
+        return result.stdout
+
+    def transfer(filename, data=None):
+        if filename not in files:
+            raise ValueError('Unexpected fixture archive filename')
+        mount = 'type=volume,source=' + name + ',target=/archive'
+        if data is None:
+            return docker('run', '--rm', '--network', 'none', '--read-only',
+                          '--mount', mount + ',readonly', '--entrypoint', 'sh',
+                          'postgres:17.12', '-ec', 'cat "/archive/$1"', 'sh', filename)
+        docker('run', '--rm', '-i', '--network', 'none', '--read-only',
+               '--mount', mount, '--entrypoint', 'sh', 'postgres:17.12',
+               '-ec', 'umask 077; set -C; cat > "/archive/$1"; sync',
+               'sh', filename, data=data)
+
+    docker('volume', 'create', '--label', 'platform.fixture=independent-archive', name)
+    try:
+        yield transfer
+    finally:
+        docker('volume', 'rm', name)
+
+
 def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root):
     project = prefix[prefix.index('-p') + 1]
     if not re.fullmatch(r'livecontrol[0-9a-f]{12}', project):
@@ -156,7 +191,7 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
             raise RuntimeError('Authenticated backup fixture operation failed')
         return result.stdout
 
-    with tempfile.TemporaryDirectory(prefix='control-recovery-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='control-recovery-') as tmp, archive_volume(work, env) as archive:
         backup = Path(tmp) / 'committed.encrypted'
         result = subprocess.run(
             [*prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -363,8 +398,26 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
         if ack_count() != '1' or maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
             raise RuntimeError('Acknowledgement changed source retention state')
         print('PASS: verified journal acknowledgement rejects absent/corrupt evidence, survives source restart, supports exact retry and refuses conflicting acknowledgement without deleting outbox', flush=True)
-        del journal_bytes, terminal_bytes
+        # Copy only encrypted data to an independently named Docker volume.
+        # Every write/read uses a separate short-lived network-disabled container.
+        archive_files = {'committed.encrypted': backup,
+                         'post-backup.encrypted': journal, 'terminal.encrypted': checkpoint}
+        archive_digests = {}
+        for filename, path in archive_files.items():
+            ciphertext = path.read_bytes()
+            archive_digests[filename] = hashlib.sha256(ciphertext).digest()
+            archive(filename, ciphertext)
+            if hashlib.sha256(archive(filename)).digest() != archive_digests[filename]:
+                raise RuntimeError('Independent archive readback mismatch')
+        del ciphertext, journal_bytes, terminal_bytes
         del evidence, raw, events, record, terminal
+        # Remove every local encrypted copy, including failed publication staging
+        # files. The archive volume is now the sole retained ciphertext source.
+        for path in Path(tmp).rglob('*.encrypted'):
+            path.unlink()
+        if any(Path(tmp).rglob('*.encrypted')):
+            raise RuntimeError('Local encrypted fixture copy survived cleanup')
+        print('PASS: encrypted backup and journal copied to distinct archive volume and local copies removed', flush=True)
         print('PASS: two committed post-backup denials and independent terminal checkpoint captured', flush=True)
 
         run('down', '-v', '--remove-orphans')
@@ -376,6 +429,15 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
             if result.returncode or result.stdout.strip():
                 raise RuntimeError('Source database containers or volumes still exist')
         print('PASS: actual original disposable database containers and volumes removed; committed backup survives outside source', flush=True)
+        # Retrieve through fresh read-only archive containers only after source
+        # deletion. Keep prior authenticated recovery gates on retrieved files.
+        for filename, path in archive_files.items():
+            ciphertext = archive(filename)
+            if hashlib.sha256(ciphertext).digest() != archive_digests[filename]:
+                raise RuntimeError('Independent archive changed after source loss')
+            path.write_bytes(ciphertext)
+        del ciphertext
+        print('PASS: fresh archive readers recovered exact encrypted files after source volume loss', flush=True)
 
         recovery_prefix = list(prefix)
         recovery_prefix[recovery_prefix.index('-p') + 1] = 'liverecovery' + uuid.uuid4().hex[:12]
