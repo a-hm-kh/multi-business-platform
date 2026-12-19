@@ -117,10 +117,11 @@ def verify_publication(root, journal_bytes, checkpoint_bytes, cwd, env):
 
 
 @contextmanager
-def archive_volume(work, env):
+def archive_volume(work, env, key_archive=False):
     """Separate disposable Docker volume, never attached to the source DB."""
-    name = 'livearchive' + uuid.uuid4().hex[:12]
-    files = ('committed.encrypted', 'post-backup.encrypted', 'terminal.encrypted')
+    name = ('livekeyarchive' if key_archive else 'livearchive') + uuid.uuid4().hex[:12]
+    files = (('keys.encrypted',) if key_archive else
+             ('committed.encrypted', 'post-backup.encrypted', 'terminal.encrypted'))
 
     def docker(*args, data=None, expect=0):
         result = subprocess.run(
@@ -179,7 +180,9 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
     key = secrets.token_hex(32)
     probe = root / 'tests/Platform.LiveIdentity.Probe/bin/Release/net10.0/Platform.LiveIdentity.Probe.dll'
 
-    def crypt(mode, data, secret=key, reject=False):
+    def crypt(mode, data, secret=None, reject=False):
+        if secret is None:
+            secret = key
         result = subprocess.run(
             ['dotnet', str(probe), mode], input=data, capture_output=True,
             cwd=root, env=dict(env, PROBE_BACKUP_KEY=secret), timeout=45)
@@ -191,7 +194,12 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
             raise RuntimeError('Authenticated backup fixture operation failed')
         return result.stdout
 
-    with tempfile.TemporaryDirectory(prefix='control-recovery-') as tmp, archive_volume(work, env) as archive:
+    # A separate key archive contains only authenticated wrapped fixture keys.
+    # The wrapping key remains in trusted test memory, never on either volume.
+    wrapping_key = secrets.token_hex(32)
+    with (tempfile.TemporaryDirectory(prefix='control-recovery-') as tmp,
+          archive_volume(work, env) as archive,
+          archive_volume(work, env, key_archive=True) as key_archive):
         backup = Path(tmp) / 'committed.encrypted'
         result = subprocess.run(
             [*prefix, 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -409,8 +417,22 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
             archive(filename, ciphertext)
             if hashlib.sha256(archive(filename)).digest() != archive_digests[filename]:
                 raise RuntimeError('Independent archive readback mismatch')
+        # Bind the three data keys to this exact backup, journal and terminal.
+        # Archive only wrapped ciphertext, never plaintext key material.
+        key_record = {'version': 1, 'backup_sha256': digest.hex(),
+                      'archive_sha256': {n: h.hex() for n, h in archive_digests.items()},
+                      'keys': {'backup': key, 'journal': journal_key, 'terminal': checkpoint_key}}
+        wrapped = crypt('backup-encrypt', canonical(key_record), wrapping_key)
+        wrapped_digest = hashlib.sha256(wrapped).digest()
+        key_archive('keys.encrypted', wrapped)
+        if hashlib.sha256(key_archive('keys.encrypted')).digest() != wrapped_digest:
+            raise RuntimeError('Wrapped key archive readback mismatch')
+        # Remove active data-key references; the crypt helper has no captured
+        # default key. This is logical reference removal, not memory erasure.
+        del key_record, wrapped, key, journal_key, checkpoint_key
         del ciphertext, journal_bytes, terminal_bytes
         del evidence, raw, events, record, terminal
+        print('PASS: independent wrapped data-key archive created and active key references removed', flush=True)
         # Remove every local encrypted copy, including failed publication staging
         # files. The archive volume is now the sole retained ciphertext source.
         for path in Path(tmp).rglob('*.encrypted'):
@@ -438,6 +460,51 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
             path.write_bytes(ciphertext)
         del ciphertext
         print('PASS: fresh archive readers recovered exact encrypted files after source volume loss', flush=True)
+        # Explicitly deny recovery without the wrapping key, with a different
+        # wrapping key, or with modified/truncated wrapped key ciphertext.
+        wrapped = key_archive('keys.encrypted')
+        crypt('backup-decrypt', wrapped, '', reject=True)
+        crypt('backup-decrypt', wrapped, secrets.token_hex(32), reject=True)
+        crypt('backup-decrypt', wrapped[:-1], wrapping_key, reject=True)
+        altered = bytearray(wrapped)
+        altered[-1] ^= 1
+        crypt('backup-decrypt', bytes(altered), wrapping_key, reject=True)
+
+        def unwrap(candidate):
+            if hashlib.sha256(candidate).digest() != wrapped_digest:
+                raise ValueError('Unexpected wrapped key archive')
+            decoded = json.loads(crypt('backup-decrypt', candidate, wrapping_key))
+            if (not isinstance(decoded, dict)
+                    or set(decoded) != {'version', 'backup_sha256', 'archive_sha256', 'keys'}
+                    or decoded['version'] != 1
+                    or decoded['backup_sha256'] != digest.hex()
+                    or decoded['archive_sha256'] != {n: h.hex() for n, h in archive_digests.items()}
+                    or not isinstance(decoded['keys'], dict)
+                    or set(decoded['keys']) != {'backup', 'journal', 'terminal'}
+                    or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v)
+                           for v in decoded['keys'].values())
+                    or len(set(decoded['keys'].values())) != 3):
+                raise ValueError('Wrapped key scope or format mismatch')
+            return decoded['keys']
+
+        for invalid in (b'', bytes(altered)):
+            try:
+                unwrap(invalid)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError('Missing or altered wrapped key archive accepted')
+        keys = unwrap(wrapped)
+        key, journal_key, checkpoint_key = keys['backup'], keys['journal'], keys['terminal']
+        del keys, wrapped, altered, wrapping_key
+        # Separation of purpose: no key may decrypt the other two files.
+        encrypted_files = [(backup, key), (journal, journal_key), (checkpoint, checkpoint_key)]
+        for path, correct in encrypted_files:
+            for _, wrong in encrypted_files:
+                if wrong != correct:
+                    crypt('backup-decrypt', path.read_bytes(), wrong, reject=True)
+        del encrypted_files, correct, wrong
+        print('PASS: wrapped keys recovered after source loss; missing, wrong and tampered key material rejected; cross-purpose decryption denied', flush=True)
 
         recovery_prefix = list(prefix)
         recovery_prefix[recovery_prefix.index('-p') + 1] = 'liverecovery' + uuid.uuid4().hex[:12]
