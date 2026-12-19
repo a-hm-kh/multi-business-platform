@@ -217,7 +217,7 @@ COMMIT;""")
         # Pin the terminal ciphertext digest in test memory. A valid older
         # checkpoint cannot replace the expected terminal checkpoint here.
         terminal_digest = hashlib.sha256(checkpoint.read_bytes()).digest()
-        del evidence, raw, events, event, record, terminal
+        del evidence, raw, events, record, terminal
         print('PASS: two committed post-backup denials and independent terminal checkpoint captured', flush=True)
 
         run('down', '-v', '--remove-orphans')
