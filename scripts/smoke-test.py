@@ -185,6 +185,7 @@ def provider_logout_receipt_checks():
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Logout receipt fixture rollback failed'
     print('PASS: durable logout replay receipts, exact retry, conflict denial, targeted revocation, audit and rollback')
+    print('PASS: synthetic receipt history removal preserves denial barriers, revoked sessions and audit; replay safe in rollback fixture')
 
 
 def main():

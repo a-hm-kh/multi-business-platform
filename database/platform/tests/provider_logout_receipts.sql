@@ -100,4 +100,41 @@ BEGIN
 END
 $deny$;
 RESET ROLE;
+-- DEC-027 isolation proof, not an actual cleanup policy. Remove only synthetic
+-- historical receipts inside this rollback-only fixture. Keep denial state.
+DELETE FROM control.provider_logout_receipts WHERE issuer='https://receipt.invalid';
+SET LOCAL ROLE platform_session_writer;
+DO $retention$
+DECLARE
+ i text := 'https://receipt.invalid';
+ oa uuid := '10000000-0000-4000-8000-000000000001';
+ ob uuid := '10000000-0000-4000-8000-000000000002';
+BEGIN
+ IF control.issue_customer_session(i,'subject-a','device-1',oa) IS NOT NULL
+ OR control.issue_customer_session(i,'subject-a','before',oa) IS NOT NULL THEN
+  RAISE EXCEPTION 'Removing receipt history revived a revoked or barred session';
+ END IF;
+ IF control.issue_customer_session(i,'subject-a','device-2',oa) IS NULL
+ OR control.issue_customer_session(i,'subject-b','device-1',ob) IS NULL THEN
+  RAISE EXCEPTION 'Removing receipt history affected unrelated sessions';
+ END IF;
+ IF NOT control.apply_provider_logout_event(i,'subject-a','device-1','event-1')
+ OR NOT control.apply_provider_logout_event(i,'subject-a','before','event-3')
+ OR control.issue_customer_session(i,'subject-a','device-1',oa) IS NOT NULL
+ OR control.issue_customer_session(i,'subject-a','before',oa) IS NOT NULL THEN
+  RAISE EXCEPTION 'Replaying a previously processed event revived a session';
+ END IF;
+END
+$retention$;
+RESET ROLE;
+DO $retention_verify$
+BEGIN
+ IF (SELECT count(*) FROM control.provider_logout_receipts)<>2
+ OR (SELECT count(*) FROM control.provider_session_logout_barriers)<>2
+ OR (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='revoked')<>1
+ OR (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NOT NULL)<>1 THEN
+  RAISE EXCEPTION 'Receipt history deletion changed durable revocation state or audit';
+ END IF;
+END
+$retention_verify$;
 ROLLBACK;
