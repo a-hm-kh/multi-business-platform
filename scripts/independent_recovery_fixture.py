@@ -117,28 +117,82 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
         del encrypted
         print('PASS: actual committed PostgreSQL backup encrypted with AES-256-GCM; modified/truncated envelopes and wrong key rejected without plaintext', flush=True)
 
-        # Commit two synthetic receipts AFTER the base backup. Keep the
-        # expected terminal checkpoint separate from the encrypted journal.
-        events = []
+        # Install a disposable, logged transactional outbox AFTER the base
+        # backup. It is intentionally not a production migration or grant.
+        def maintenance(statement):
+            return run('exec', '-T', 'postgres', 'sh', '-ec',
+                'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
+                '-U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1 -Atq',
+                input_text=statement)
+
+        maintenance("""BEGIN;
+CREATE SCHEMA recovery_fixture;
+REVOKE ALL ON SCHEMA recovery_fixture FROM PUBLIC;
+CREATE TABLE recovery_fixture.receipt_outbox (
+ issuer text NOT NULL, subject text NOT NULL, provider_session_id text NOT NULL,
+ event_id text NOT NULL, PRIMARY KEY (issuer,event_id)
+);
+REVOKE ALL ON TABLE recovery_fixture.receipt_outbox FROM PUBLIC;
+CREATE FUNCTION recovery_fixture.capture_receipt() RETURNS trigger
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ BEGIN
+  INSERT INTO recovery_fixture.receipt_outbox(issuer,subject,provider_session_id,event_id)
+  VALUES (NEW.issuer,NEW.subject,NEW.provider_session_id,NEW.event_id);
+  RETURN NEW;
+ END;
+ $fn$;
+REVOKE ALL ON FUNCTION recovery_fixture.capture_receipt() FROM PUBLIC;
+CREATE TRIGGER fixture_receipt_outbox AFTER INSERT ON control.provider_logout_receipts
+ FOR EACH ROW EXECUTE FUNCTION recovery_fixture.capture_receipt();
+COMMIT;""")
+        if maintenance("""SELECT
+ has_schema_privilege('platform_runtime','recovery_fixture','USAGE'),
+ has_table_privilege('platform_runtime','recovery_fixture.receipt_outbox','SELECT'),
+ has_table_privilege('platform_logout_runtime','recovery_fixture.receipt_outbox','INSERT'),
+ has_function_privilege('platform_logout_runtime','recovery_fixture.capture_receipt()','EXECUTE');""") != 'f|f|f|f':
+            raise RuntimeError('Fixture outbox privileges not isolated')
+
+        events = [uuid.uuid4().hex for _ in range(2)]
+
+        def receipt_statement(n):
+            return ("SELECT control.apply_provider_logout_event(:'issuer',:'subject',"
+                    ":'sid' || '-post-backup-" + str(n) + "','" + events[n - 1] + "');")
+
+        # Prove a rolled-back denial never appears as exportable evidence.
+        if sql('BEGIN;\n' + receipt_statement(1) + '\nROLLBACK;') != 't':
+            raise RuntimeError('Rolled-back receipt test failed')
+        if (maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '0'
+                or json.loads(sql(snapshot_query())) != expected):
+            raise RuntimeError('Rolled-back denial escaped into outbox or source state')
+
         for n in (1, 2):
-            event = uuid.uuid4().hex
-            if sql("SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid' || '-post-backup-" + str(n) + "','" + event + "');") != 't':
-                raise RuntimeError('Post-backup receipt commit failed')
-            events.append(event)
-        raw = sql("""SELECT jsonb_agg(jsonb_build_object(
+            if sql(receipt_statement(n)) != 't' or sql(receipt_statement(n)) != 't':
+                raise RuntimeError('Post-backup receipt commit or exact retry failed')
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Committed receipt capture or exact retry failed')
+
+        # Simulate exporter downtime: stop the source before exporting a
+        # journal, restart with the same volume, then read the durable outbox.
+        run('stop', 'postgres')
+        run('up', '-d', '--wait', 'postgres', timeout=300)
+        if maintenance('SELECT count(*) FROM recovery_fixture.receipt_outbox;') != '2':
+            raise RuntimeError('Committed outbox lost on source restart')
+        raw = maintenance("""SELECT jsonb_agg(jsonb_build_object(
  'issuer',r.issuer,'subject',r.subject,'sid',r.provider_session_id,
  'event',r.event_id,'session',s.id,'account',s.account_id,'org',s.organization_id)
  ORDER BY r.provider_session_id)::text
- FROM control.provider_logout_receipts r
+ FROM recovery_fixture.receipt_outbox r
+ JOIN control.provider_logout_receipts p
+ ON p.issuer=r.issuer AND p.event_id=r.event_id AND p.subject=r.subject
+ AND p.provider_session_id=r.provider_session_id
  JOIN control.customer_session_bindings b ON b.issuer=r.issuer AND b.subject=r.subject AND b.provider_session_id=r.provider_session_id
  JOIN control.customer_sessions s ON s.id=b.session_id AND s.account_id=b.account_id
- WHERE r.issuer=:'issuer' AND r.subject=:'subject'
- AND r.provider_session_id IN (:'sid' || '-post-backup-1', :'sid' || '-post-backup-2')
- AND s.revoked_at IS NOT NULL;""")
+ WHERE s.revoked_at IS NOT NULL;""")
         evidence = json.loads(raw)
         if ([r['event'] for r in evidence] != events or
                 [r['session'] for r in evidence] != late_sessions):
             raise RuntimeError('Post-backup committed evidence mismatch')
+        print('PASS: transactional outbox captures committed receipts once, excludes rolled-back events, and survives source restart before export', flush=True)
         journal_key = secrets.token_hex(32)
         checkpoint_key = secrets.token_hex(32)
         journal = Path(tmp) / 'post-backup.encrypted'
