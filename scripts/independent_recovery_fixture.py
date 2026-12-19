@@ -105,7 +105,7 @@ def verify_publication(root, journal_bytes, checkpoint_bytes, cwd, env):
     if not final.is_dir():
         raise RuntimeError('Published journal bundle missing after worker exit')
     publish('none', 0)
-    # A different valid ciphertext must not silently overwrite an accepted bundle.
+    # Different ciphertext bytes must not silently overwrite an accepted bundle.
     conflict = json.dumps({'post-backup.encrypted': journal_bytes.hex(),
                            'terminal.encrypted': (checkpoint_bytes + b'x').hex()})
     publish('none', 41, conflict)
