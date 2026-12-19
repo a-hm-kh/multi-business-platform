@@ -95,3 +95,6 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #22: provider-aware fail-closed eligibility before delayed logout receipt verified in live fixture; merged.
 - PR #23: DEC-027 read-only retention assessment and rollback-only receipt history isolation tests submitted; CI pending. No deletion job or backup restore acceptance.
+
+- PR #23: verified DEC-027 retention assessment and receipt history isolation; merged.
+- PR #24: actual quarantined logical restore and committed receipt replay tests submitted; CI pending. No production recovery or deletion enabled.
