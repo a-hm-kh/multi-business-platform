@@ -11,6 +11,7 @@ import tempfile
 import uuid
 
 from restore_logout_fixture import quarantined_restore
+from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
@@ -161,6 +162,7 @@ has_table_privilege('platform_logout_runtime','control.provider_logout_receipts'
                 if counts != '1|1|1|1':
                     raise RuntimeError('Concurrent live logout receipt, barrier and audit mismatch')
                 print('PASS: one durable receipt, logout barrier and revocation audit after concurrent retries; scoped writer privileges', flush=True)
+                verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org)
         finally:
             run('down', '-v', '--remove-orphans')
             print('PASS: disposable live control database removed', flush=True)
