@@ -167,25 +167,39 @@ def verify_live_login(metadata, base, user, password, subject, root, suspend_ins
         print('PASS: refresh rotation, old refresh token and authorization code replay rejected', flush=True)
 
 
-def verify_live_enrollment(metadata, base, user, password, subject, other_user, other_password, root):
+def verify_live_enrollment(metadata, base, user, password, subject, other_user, other_password, root, introspection_secret):
     _, _, tokens = browser_login(metadata, base, user, password)
-    _, _, other_tokens = browser_login(metadata, base, other_user, other_password)
+    actor_request, _, other_tokens = browser_login(metadata, base, other_user, other_password)
     with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
                          with_enrollment_writer=True, enrollment_actor_token=other_tokens['access_token']) as config:
         env = dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
                    PROBE_ACCESS_TOKEN=tokens['access_token'],
                    PROBE_ID_TOKEN=tokens['id_token'],
                    PROBE_OTHER_ACCESS_TOKEN=other_tokens['access_token'],
-                   PROBE_EXPECTED_SUBJECT=subject, **config)
-        result = subprocess.run(
-            ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
-             '-c', 'Release', '--no-build', '--no-restore', '--', 'enrollment'],
-            cwd=root, env=env, capture_output=True, text=True, timeout=90)
-        if result.returncode:
-            raise RuntimeError('Live enrollment probe failed (exit ' + str(result.returncode) + ')')
-        require('PASS: live verified approver session' in result.stdout,
-                'Approval probe did not report success')
-        print('PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused', flush=True)
-        require('PASS: verified live enrollment target' in result.stdout,
-                'Enrollment probe did not report success')
-        print('PASS: verified live enrollment target, invalid tokens and wrong subject/organization refused; exact retry and inactive denial', flush=True)
+                   PROBE_EXPECTED_SUBJECT=subject, PROBE_INTROSPECTION_SECRET=introspection_secret, **config)
+
+        def probe(stage):
+            result = subprocess.run(
+                ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                 '-c', 'Release', '--no-build', '--no-restore', '--', 'enrollment'],
+                cwd=root, env=dict(env, PROBE_APPROVAL_STAGE=stage),
+                capture_output=True, text=True, timeout=90)
+            if result.returncode:
+                raise RuntimeError('Live enrollment probe failed at ' + stage + ' (exit ' + str(result.returncode) + ')')
+            return result.stdout
+
+        evidence = probe('active')
+        for marker in (
+            'PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused',
+            'PASS: verified live enrollment target, invalid tokens and wrong subject/organization refused; exact retry and inactive denial',
+            'PASS: unavailable provider refuses approval before database write'):
+            require(marker in evidence, 'Missing live enrollment evidence')
+            print(marker, flush=True)
+
+        # Real provider logout, no callback applied to the disposable control DB.
+        status, _, _ = actor_request(metadata['end_session_endpoint'], {
+            'client_id': 'business-native', 'refresh_token': other_tokens['refresh_token']})
+        require(status == 204, 'Enrollment approver provider logout failed')
+        marker = 'PASS: live provider logout denies new approval and retry before local revocation'
+        require(marker in probe('logged-out'), 'Missing provider logout approval denial evidence')
+        print(marker, flush=True)
