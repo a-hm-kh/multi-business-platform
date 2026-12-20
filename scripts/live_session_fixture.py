@@ -141,6 +141,8 @@ GRANT EXECUTE ON FUNCTION control.resolve_credential_setup_nonce(uuid,uuid,text,
  control.resolve_recipient_handoff_nonce(uuid,uuid,text,text,text),
  control.issue_recipient_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid,bytea),
  control.confirm_recipient_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid,bytea) TO platform_credential_setup_runtime;
+GRANT EXECUTE ON FUNCTION control.resolve_independent_handoff_nonce(uuid,uuid,text,text,text),
+ control.attest_independent_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid) TO platform_credential_setup_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -166,6 +168,10 @@ has_function_privilege('platform_credential_setup_runtime','control.observe_init
 has_function_privilege('platform_credential_setup_runtime','control.resolve_recipient_handoff_nonce(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.issue_recipient_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid,bytea)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.confirm_recipient_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid,bytea)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.resolve_independent_handoff_nonce(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.attest_independent_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid)','EXECUTE'),
+has_table_privilege('platform_credential_setup_runtime','control.enrollment_handoff_verifier_grants','INSERT'),
+has_table_privilege('platform_credential_setup_runtime','control.independent_handoff_attestations','UPDATE'),
 has_table_privilege('platform_credential_setup_runtime','control.recipient_handoff_challenges','SELECT'),
 has_table_privilege('platform_credential_setup_runtime','control.recipient_handoff_challenges','UPDATE'),
 has_table_privilege('platform_credential_setup_runtime','control.initial_credential_writes','UPDATE'),
@@ -175,7 +181,7 @@ has_function_privilege('platform_credential_setup_runtime','control.issue_custom
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','SELECT'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','UPDATE'),
 has_function_privilege('platform_reservation_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE');""")
-                if credential_privileges != 't|t|t|t|t|t|t|t|f|f|f|f|f|f|f|f|f':
+                if credential_privileges != 't|t|t|t|t|t|t|t|t|t|f|f|f|f|f|f|f|f|f|f|f':
                     raise RuntimeError('Credential setup privileges not isolated')
                 config['PROBE_RESERVATION_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_DENIED_REQUEST'] = str(uuid.uuid4())
@@ -215,7 +221,7 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
  FROM control.provider_enrollment_reservations WHERE request_id=:'request';""",
                         '-v', 'request=' + config['PROBE_RESERVATION_REQUEST'])
                     return json.loads(value)
-                def cancellation_state(staged=False):
+                def cancellation_state(staged=False, witnessed=False):
                     counts = sql("""SELECT
 (SELECT count(*) FROM control.provider_enrollment_reservations),
 (SELECT count(*) FROM control.approved_enrollments),
@@ -230,7 +236,7 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                         '-v', 'request=' + config['PROBE_RESERVATION_REQUEST'],
                         '-v', 'missing=' + config['PROBE_CANCEL_MISSING_REQUEST'],
                         '-v', 'orphan=' + config['PROBE_CANCEL_ORPHAN_REQUEST'])
-                    if counts != ('4|2|2|2|3|2|1' if staged else '3|1|1|2|3|2|1'):
+                    if counts != ('4|2|3|4|3|2|1' if witnessed else '4|2|2|2|3|2|1' if staged else '3|1|1|2|3|2|1'):
                         raise RuntimeError('Committed cancellation state mismatch')
                     value = sql("""SELECT json_agg(json_build_object('request',request_id,'nonce',ownership_nonce,
  'subject',provider_subject,'cancelled_at',cancelled_at,'cancelled_by',cancelled_by,'cancelled_session_id',cancelled_session_id)
@@ -289,7 +295,45 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                     if not value:
                         raise RuntimeError('Committed recipient handoff evidence missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state
+                witness_account = str(uuid.uuid4())
+                def seed_witness(high_token, low_token):
+                    def claims_for(raw):
+                        payload = raw.split('.')[1]
+                        return json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+                    high, low = claims_for(high_token), claims_for(low_token)
+                    witness_subject = high.get('sub')
+                    if (not witness_subject or witness_subject == subject or low.get('sub') != witness_subject
+                            or high.get('iss') != issuer or low.get('iss') != issuer
+                            or not high.get('sid') or not low.get('sid') or high['sid'] == low['sid']
+                            or high.get('acr') != 'enrollment-mfa' or low.get('acr') == 'enrollment-mfa'):
+                        raise RuntimeError('Invalid independent witness fixture sessions')
+                    sql("""BEGIN;
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(:'witness',:'org',true);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(:'witness',:'org',true);
+INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(:'issuer',:'witness_subject',:'witness',true);
+INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(:'witness',:'org');
+INSERT INTO control.enrollment_handoff_verifier_grants(account_id,organization_id) VALUES(:'witness',:'org'),(:'account',:'org');
+SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_sid',:'org');
+SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_low_sid',:'org');
+COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witness_subject,
+                        '-v', 'witness_sid=' + high['sid'], '-v', 'witness_low_sid=' + low['sid'])
+                    config['PROBE_WITNESS_TOKEN'] = high_token
+                    config['PROBE_WITNESS_LOW_TOKEN'] = low_token
+                def witness_state():
+                    value = sql("""SELECT json_build_object('request',a.request_id,'verifier',a.verifier_account_id,
+ 'session',a.verifier_session_id,'credential',a.credential_id,'attested_at',a.attested_at)
+ FROM control.independent_handoff_attestations a
+ JOIN control.recipient_handoff_challenges h ON h.request_id=a.request_id
+ JOIN control.initial_credential_writes w ON w.request_id=a.request_id
+ JOIN control.customer_sessions s ON s.id=a.verifier_session_id AND s.account_id=a.verifier_account_id
+ WHERE a.request_id=:'stage_request' AND a.organization_id=:'org' AND a.verifier_account_id=:'witness'
+ AND a.verifier_account_id<>:'account' AND a.attested_at>=h.confirmed_at AND a.attested_at<h.expires_at
+ AND a.credential_id=w.provider_credential_id AND (SELECT count(*) FROM control.independent_handoff_attestations)=1;""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'], '-v', 'witness=' + witness_account)
+                    if not value:
+                        raise RuntimeError('Independent witness evidence missing')
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
