@@ -17,6 +17,8 @@ internal static class ProvisioningCoordinatorProbe
         var organization = Guid.Parse(Required("PROBE_EXPECTED_ORGANIZATION"));
         var other = Guid.Parse(Required("PROBE_OTHER_ORGANIZATION"));
         var requestId = Guid.Parse(Required("PROBE_RESERVATION_REQUEST"));
+        var missingRequest = Guid.Parse(Required("PROBE_CANCEL_MISSING_REQUEST"));
+        var orphanRequest = Guid.Parse(Required("PROBE_CANCEL_ORPHAN_REQUEST"));
         var connection = Required("PROBE_RESERVATION_CONNECTION");
         var actorToken = Required("PROBE_ACCESS_TOKEN");
         using var provider = new ProviderEnrollmentProvisioner(authority, Required("PROBE_PROVISIONING_SECRET"));
@@ -63,6 +65,52 @@ internal static class ProvisioningCoordinatorProbe
             return created.State == ProviderProvisioningState.Disabled && created.Subject is not null
                 ? Results.NoContent() : Results.StatusCode(503);
         })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        static IResult CancellationResult(EnrollmentCancellationResult result) => result.Outcome switch
+        {
+            EnrollmentCancellationOutcome.Denied => Results.StatusCode(403),
+            EnrollmentCancellationOutcome.Unavailable => Results.StatusCode(503),
+            EnrollmentCancellationOutcome.Cancelled => result.Observation switch
+            {
+                ProviderProvisioningState.Missing => Results.NoContent(),
+                ProviderProvisioningState.Disabled => Results.Ok(),
+                ProviderProvisioningState.Unavailable => Results.StatusCode(202),
+                ProviderProvisioningState.Conflict => Results.StatusCode(409),
+                _ => Results.StatusCode(500)
+            },
+            _ => Results.StatusCode(500)
+        };
+        // Status codes only for this disposable probe; no operational HTTP contract.
+        void CancelRoute(string route, Guid request, Guid org, VerifiedProvisioningCoordinator service)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                CancellationResult(await service.CancelAsync(context, request, org, context.RequestAborted))))
+                .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        CancelRoute("/cancel-bound", requestId, organization, coordinator);
+        CancelRoute("/cancel-missing", missingRequest, organization, coordinator);
+        CancelRoute("/cancel-orphan", orphanRequest, organization, coordinator);
+        CancelRoute("/cancel-missing-unavailable", missingRequest, organization, unavailableCoordinator);
+        CancelRoute("/cancel-wrong-org", requestId, other, coordinator);
+        CancelRoute("/cancel-unknown", Guid.Parse(Required("PROBE_DENIED_REQUEST")), organization, coordinator);
+        app.MapPost("/reserve-missing", (Func<HttpContext, Task<IResult>>)(async context =>
+        {
+            var (outcome, reservation) = await coordinator.ReserveAsync(context, missingRequest, organization, context.RequestAborted);
+            return reservation is null ? Result(new(outcome)) : Results.NoContent();
+        })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/interrupt-orphan", (Func<HttpContext, Task<IResult>>)(async context =>
+        {
+            var (outcome, reservation) = await coordinator.ReserveAsync(context, orphanRequest, organization, context.RequestAborted);
+            if (reservation is null) return Result(new(outcome));
+            var created = await provider.CreateDisabledAsync(reservation, context.RequestAborted);
+            return created.State == ProviderProvisioningState.Disabled && created.Subject is not null
+                ? Results.NoContent() : Results.StatusCode(503);
+        })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/retry-missing", (Func<HttpContext, Task<IResult>>)(async context =>
+            Result(await coordinator.ProvisionAsync(context, missingRequest, organization, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/retry-orphan", (Func<HttpContext, Task<IResult>>)(async context =>
+            Result(await coordinator.ProvisionAsync(context, orphanRequest, organization, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
         {
@@ -95,9 +143,36 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/provision", actorToken, HttpStatusCode.NoContent);
                     Console.WriteLine("PASS: resumed verified provisioning and exact binding retry");
                     break;
+                case "cancel":
+                    await Expect("/cancel-bound", null, HttpStatusCode.Unauthorized);
+                    await Expect("/cancel-bound", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/cancel-wrong-org", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/cancel-unknown", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/reserve-missing", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/interrupt-orphan", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/cancel-missing-unavailable", actorToken, HttpStatusCode.Accepted);
+                    await Expect("/retry-missing", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/cancel-missing", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/cancel-orphan", actorToken, HttpStatusCode.OK);
+                    await Expect("/cancel-bound", actorToken, HttpStatusCode.OK);
+                    await Expect("/retry-orphan", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/provision", actorToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: verified cancellation before and after disabled creation and binding; unavailable inspection cannot revive intent");
+                    break;
+                case "cancel-retry":
+                    await Expect("/cancel-missing", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/cancel-orphan", actorToken, HttpStatusCode.OK);
+                    await Expect("/cancel-bound", actorToken, HttpStatusCode.OK);
+                    await Expect("/retry-missing", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/retry-orphan", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/provision", actorToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: read-only cancellation retry observes missing and retained disabled accounts without recreation");
+                    break;
                 case "logged-out":
                     await Expect("/provision", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/new", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/cancel-orphan", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/cancel-unknown", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: actual provider logout denies reservation retry and new request");
                     break;
                 default: throw new InvalidOperationException("Unknown coordinator stage.");

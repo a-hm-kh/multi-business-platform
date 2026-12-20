@@ -6,6 +6,9 @@ namespace Platform.Api.Modules.Identity;
 
 internal enum EnrollmentProvisioningOutcome { Denied, Unavailable, Conflict, Reserved, Bound }
 internal sealed record EnrollmentProvisioningResult(EnrollmentProvisioningOutcome Outcome, Guid? Subject = null);
+internal enum EnrollmentCancellationOutcome { Denied, Unavailable, Cancelled }
+internal sealed record EnrollmentCancellationResult(EnrollmentCancellationOutcome Outcome,
+    ProviderProvisioningState? Observation = null);
 
 // Development-only orchestration. The request and organization come from a
 // trusted server-side lookup. No client-supplied nonce or provider subject.
@@ -60,6 +63,27 @@ internal sealed class VerifiedProvisioningCoordinator
             requestId, organizationId, actor, reservation.OwnershipNonce, subject, cancellationToken);
         if (accepted is not bool bound) throw new InvalidOperationException("Unexpected reservation binding result.");
         return bound ? new(EnrollmentProvisioningOutcome.Bound, subject) : new(EnrollmentProvisioningOutcome.Denied);
+    }
+
+    // Cancellation commits first. The external readback is a point-in-time
+    // observation, not proof of cleanup or permanent absence. An outage must
+    // not undo cancellation. Never issue a create/delete/update on this path.
+    internal async Task<EnrollmentCancellationResult> CancelAsync(HttpContext context, Guid requestId, Guid organizationId,
+        CancellationToken cancellationToken)
+    {
+        if (requestId == Guid.Empty || organizationId == Guid.Empty)
+            return new(EnrollmentCancellationOutcome.Denied);
+        var (gate, actor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+        if (actor is null) return new(gate == EnrollmentApprovalOutcome.ProviderUnavailable
+            ? EnrollmentCancellationOutcome.Unavailable : EnrollmentCancellationOutcome.Denied);
+        if (actor.Issuer != provisioner.Authority) return new(EnrollmentCancellationOutcome.Denied);
+        var result = await ExecuteAsync("SELECT control.cancel_provider_enrollment(@request,@org,@issuer,@subject,@sid)",
+            requestId, organizationId, actor, null, null, cancellationToken);
+        if (result is DBNull) return new(EnrollmentCancellationOutcome.Denied);
+        if (result is not Guid nonce || nonce == Guid.Empty)
+            throw new InvalidOperationException("Unexpected enrollment cancellation result.");
+        var observation = await provisioner.InspectDisabledAsync(new(organizationId, requestId, nonce), cancellationToken);
+        return new(EnrollmentCancellationOutcome.Cancelled, observation.State);
     }
 
     // Separate committed reservation boundary; not an HTTP API. The returned

@@ -125,21 +125,25 @@ CREATE ROLE platform_reservation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATERO
 GRANT CONNECT ON DATABASE platform_control TO platform_reservation_runtime;
 GRANT USAGE ON SCHEMA control TO platform_reservation_runtime;
 GRANT EXECUTE ON FUNCTION control.reserve_provider_enrollment(uuid,uuid,text,text,text),
- control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid) TO platform_reservation_runtime;
+ control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid),
+ control.cancel_provider_enrollment(uuid,uuid,text,text,text) TO platform_reservation_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.cancel_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
 has_table_privilege('platform_reservation_runtime','control.provider_enrollment_reservations','SELECT'),
 has_table_privilege('platform_reservation_runtime','control.approved_enrollments','INSERT');""")
-                if privileges != 't|t|f|f|f|f|f|f':
+                if privileges != 't|t|t|f|f|f|f|f|f':
                     raise RuntimeError('Coordinator privileges not isolated')
                 config['PROBE_RESERVATION_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_DENIED_REQUEST'] = str(uuid.uuid4())
+                config['PROBE_CANCEL_MISSING_REQUEST'] = str(uuid.uuid4())
+                config['PROBE_CANCEL_ORPHAN_REQUEST'] = str(uuid.uuid4())
                 def set_connection(p):
                     config['PROBE_RESERVATION_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_reservation_runtime;Password={reservation_password};SSL Mode=Disable')
@@ -171,7 +175,28 @@ has_table_privilege('platform_reservation_runtime','control.approved_enrollments
  FROM control.provider_enrollment_reservations WHERE request_id=:'request';""",
                         '-v', 'request=' + config['PROBE_RESERVATION_REQUEST'])
                     return json.loads(value)
-                yield config, reservation_state, restart
+                def cancellation_state():
+                    counts = sql("""SELECT
+(SELECT count(*) FROM control.provider_enrollment_reservations),
+(SELECT count(*) FROM control.approved_enrollments),
+(SELECT count(*) FROM control.identity_accounts),
+(SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL),
+(SELECT count(*) FROM control.provider_enrollment_reservations WHERE cancelled_at IS NOT NULL AND cancelled_by=:'account'
+ AND cancelled_session_id=:'session' AND organization_id=:'org'),
+(SELECT count(*) FROM control.provider_enrollment_reservations WHERE request_id IN (:'missing',:'orphan') AND provider_subject IS NULL AND approval_request_id IS NULL),
+(SELECT count(*) FROM control.provider_enrollment_reservations r JOIN control.approved_enrollments a ON a.request_id=r.approval_request_id
+ WHERE r.request_id=:'request' AND r.cancelled_at=a.cancelled_at AND r.cancelled_by=a.cancelled_by
+ AND r.cancelled_session_id=a.cancelled_session_id AND a.staged_at IS NULL);""",
+                        '-v', 'request=' + config['PROBE_RESERVATION_REQUEST'],
+                        '-v', 'missing=' + config['PROBE_CANCEL_MISSING_REQUEST'],
+                        '-v', 'orphan=' + config['PROBE_CANCEL_ORPHAN_REQUEST'])
+                    if counts != '3|1|1|2|3|2|1':
+                        raise RuntimeError('Committed cancellation state mismatch')
+                    value = sql("""SELECT json_agg(json_build_object('request',request_id,'nonce',ownership_nonce,
+ 'subject',provider_subject,'cancelled_at',cancelled_at,'cancelled_by',cancelled_by,'cancelled_session_id',cancelled_session_id)
+ ORDER BY request_id) FROM control.provider_enrollment_reservations;""")
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
