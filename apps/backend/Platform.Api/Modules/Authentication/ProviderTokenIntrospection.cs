@@ -47,7 +47,7 @@ internal sealed class ProviderTokenIntrospection : IDisposable
         client.Timeout = TimeSpan.FromSeconds(5);
     }
 
-    internal async Task<ProviderTokenState> CheckAsync(string token, VerifiedExternalIdentity identity,
+    internal Task<ProviderTokenState> CheckAsync(string token, VerifiedExternalIdentity identity,
         CancellationToken cancellationToken)
         => administrative ? Task.FromResult(ProviderTokenState.Inactive)
             : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId, null, cancellationToken);
