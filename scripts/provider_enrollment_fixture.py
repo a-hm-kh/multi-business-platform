@@ -191,7 +191,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None, recipient_input=None):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
@@ -205,7 +205,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
             stderr = result.stderr.decode('utf-8', errors='replace')
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable|enable-recipient|enable-wrong-org|enable-unavailable|target-identity|target-proof|target-proof-wrong-org|target-proof-cancelled|target-proof-unavailable)) HTTP (\d{3}) expected (\d{3})', stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable|enable-recipient|enable-wrong-org|enable-unavailable|target-identity|target-proof|target-proof-wrong-org|target-proof-cancelled|target-proof-unavailable|capture-actor|activate-local|activate-local-wrong-org|issue-ordinary|list-own|revoke-own|suspend-ordinary)) HTTP (\d{3}) expected (\d{3})', stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
             require(marker in stdout, 'Missing coordinator evidence')
@@ -378,6 +378,23 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         require('PASS: provider-aware session gate (local-denied)' in result.stdout,
                 'Missing inactive local target denial evidence')
         print('PASS: real recipient password and verified provider token still cannot authorize internal account/session/business access', flush=True)
+        # Recheck all inactive-state and cancellation evidence before activation.
+        require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged,
+                'Pre-activation evidence changed')
+        grant_account_management()
+        config['PROBE_TARGET_ACCOUNT'] = staged['account']
+        probe('local-operations', 'PASS: live atomic local activation, original-auth session issuance, self revocation and scoped MFA suspension')
+        operations = operations_state()
+        require(operations['account'] == staged['account'] and operations['active'] is False
+                and operations['membership_active'] is True and operations['identity_active'] is True
+                and operations['activated_at'] is not None and operations['activated_by'] == witnessed['verifier']
+                and operations['audit_count'] == 2 and len(operations['sessions']) == 1
+                and operations['sessions'][0]['revoked'] is True
+                and operations['sessions'][0]['auth'] == target_claims['auth_time']
+                and operations['sessions'][0]['deadline'] == target_claims['auth_time'] + 43200,
+                'Activation, suspension or original-authentication session audit mismatch')
+        restart()
+        require(operations_state() == operations, 'Local operation evidence changed after restart')
         status, _, _ = target_logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': target_tokens['refresh_token']})
         require(status == 204, 'Target provider logout failed')
@@ -386,9 +403,8 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         del config['PROBE_TARGET_TOKEN']
         del config['PROBE_TARGET_SUBJECT']
         restart()
-        probe('enable-retry', 'PASS: external enablement cannot be repeated after process and database restart')
-        require(enablement_state() == enabled_evidence and staging_state() == staged,
-                'Provider enablement evidence or inactive local state changed after restart')
+        require(enablement_state() == enabled_evidence and operations_state() == operations,
+                'Provider enablement or local operation evidence changed after restart')
         status, _, _ = witness_logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': witness_high['refresh_token']})
         require(status == 204, 'Independent witness provider logout failed')
@@ -401,18 +417,18 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         # fixture service identity, not a long-lived bootstrap administrator.
         # All customer and witness logout assertions remain unchanged.
         final_read_token = scoped_fixture_token()
-        require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged and len(reserved_users(final_read_token)) == 6
+        require(cancellation_state(staged=True, witnessed=True) == cancelled and operations_state() == operations and len(reserved_users(final_read_token)) == 6
                 and witness_state() == witnessed and recipient_password_state() == recipient_setup and enablement_state() == enabled_evidence
                 and target_login_state() == target_login
                 and credential_state() == authorization and initial_write_state() == initial_write and handoff_state() == handoff
                 and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False, enabled=True, read_token=final_read_token) == staged['subject'],
                 'Coordinator retry or denied request changed committed cancellation/staging evidence')
         print('PASS: committed cancellation audit preserved, exact disabled orphan retained, missing account not created, no extra internal accounts or sessions', flush=True)
-        print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit and no target local session', flush=True)
-        print('PASS: single committed digest-only authorization and claim audit survive restart and logout; no target session', flush=True)
+        print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit before local activation', flush=True)
+        print('PASS: single committed digest-only authorization and claim audit survive restart and logout', flush=True)
         print('PASS: initial temporary password observation audit survives subsequent replacement, restart and denied retries; target remains locally inactive', flush=True)
-        print('PASS: simulated handoff confirmation audit survives actual database restart and actor logout; no local activation', flush=True)
+        print('PASS: simulated handoff confirmation audit survives actual database restart and actor logout', flush=True)
         print('PASS: independent witness attestation audit survives database restart and both actor logouts; target remains locally inactive', flush=True)
-        print('PASS: one recipient-simulated replacement credential and immutable audit survive restart and logout; no local recipient session', flush=True)
+        print('PASS: one recipient-simulated replacement credential and immutable audit survive restart and logout', flush=True)
         print('PASS: exact provider enablement audit survives restart and logout; real target login verified, internal business access remains denied', flush=True)
-        print('PASS: exact live target login receipt survives restart and logout; no local activation or target session', flush=True)
+        print('PASS: exact live target login receipt survives restart and logout; suspended target and revoked local session remain denied', flush=True)
