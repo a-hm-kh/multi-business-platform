@@ -124,6 +124,7 @@ COMMIT;
                 credential_password = secrets.token_hex(32)
                 activation_password = secrets.token_hex(32)
                 management_password = secrets.token_hex(32)
+                reconciliation_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
                     input_text=f"""BEGIN;
@@ -166,6 +167,11 @@ GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text
  control.list_own_customer_sessions(uuid,text,text,text),control.revoke_own_customer_session(uuid,text,text,text,uuid),
  control.list_managed_customer_sessions(uuid,text,text,text,uuid),control.revoke_managed_customer_session(uuid,text,text,text,uuid),
  control.suspend_ordinary_account(uuid,text,text,text,uuid) TO platform_account_management_runtime;
+CREATE ROLE platform_suspension_reconciliation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reconciliation_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_suspension_reconciliation_runtime;
+GRANT USAGE ON SCHEMA control TO platform_suspension_reconciliation_runtime;
+GRANT EXECUTE ON FUNCTION control.resolve_pending_provider_suspension(uuid),
+ control.observe_provider_suspension(uuid,uuid,uuid,uuid,uuid) TO platform_suspension_reconciliation_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -234,6 +240,8 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_local_activation_runtime;Password={activation_password};SSL Mode=Disable')
                     config['PROBE_ACCOUNT_MANAGEMENT_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_account_management_runtime;Password={management_password};SSL Mode=Disable')
+                    config['PROBE_SUSPENSION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_suspension_reconciliation_runtime;Password={reconciliation_password};SSL Mode=Disable')
                 set_connection(port)
                 def restart():
                     run('stop', 'postgres')
@@ -432,7 +440,17 @@ COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witne
                     if not value:
                         raise RuntimeError('Local activation evidence missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state
+                def suspension_state():
+                    value = sql("""SELECT json_build_object('request',q.request_id,'audit',q.audit_id,
+ 'queued_at',q.queued_at,'observed_at',q.observed_at) FROM control.provider_suspension_reconciliation q
+ JOIN control.account_management_audit h ON h.id=q.audit_id
+ WHERE q.request_id=:'stage_request' AND h.action='account_suspended'
+ AND (SELECT count(*) FROM control.provider_suspension_reconciliation)=1;""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
+                    if not value:
+                        raise RuntimeError('Suspension reconciliation evidence missing')
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
