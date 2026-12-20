@@ -20,7 +20,7 @@ TABLES = (
     'schema_migrations', 'templates', 'organizations', 'identity_accounts',
     'organization_memberships', 'external_identities', 'customer_sessions',
     'customer_session_bindings', 'session_lifecycle_audit', 'account_state_audit',
-    'provider_session_logout_barriers', 'provider_logout_receipts',
+    'provider_session_logout_barriers', 'provider_logout_receipts', 'approved_enrollments',
 )
 
 
@@ -734,7 +734,7 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
                 input_text="""CREATE ROLE platform_logout_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 CREATE DATABASE security_recovery_fixture TEMPLATE template0;
 REVOKE ALL ON DATABASE security_recovery_fixture FROM PUBLIC;
-REVOKE CONNECT ON DATABASE security_recovery_fixture FROM platform_runtime,platform_logout_runtime,platform_migrator;
+REVOKE CONNECT ON DATABASE security_recovery_fixture FROM platform_runtime,platform_logout_runtime,platform_migrator,platform_enrollment_writer;
 """)
             plaintext = crypt('backup-decrypt', backup.read_bytes())
             if hashlib.sha256(plaintext).digest() != digest:
