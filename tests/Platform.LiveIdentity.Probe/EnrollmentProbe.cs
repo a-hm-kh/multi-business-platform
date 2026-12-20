@@ -27,6 +27,7 @@ internal static class EnrollmentProbe
         var unavailableApprover = new VerifiedEnrollmentApprover(Required("PROBE_APPROVAL_CONNECTION"), unavailableProvider);
         var afterLogout = target with { RequestId = Guid.Parse(Required("PROBE_AFTER_LOGOUT_REQUEST")) };
         var unavailable = target with { RequestId = Guid.Parse(Required("PROBE_UNAVAILABLE_REQUEST")) };
+        var lowMfa = target with { RequestId = Guid.Parse(Required("PROBE_LOW_MFA_REQUEST")) };
         static IResult ApprovalResult(EnrollmentApprovalOutcome outcome) => outcome switch
         {
             EnrollmentApprovalOutcome.Approved => Results.NoContent(),
@@ -57,6 +58,9 @@ internal static class EnrollmentProbe
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/approve-unavailable", (Func<HttpContext, Task<IResult>>)(async context =>
             ApprovalResult(await unavailableApprover.ApproveAsync(context, unavailable, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/approve-low-mfa", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.ApproveAsync(context, lowMfa, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/approve-after-logout", (Func<HttpContext, Task<IResult>>)(async context =>
             ApprovalResult(await approver.ApproveAsync(context, afterLogout, context.RequestAborted))))
@@ -114,12 +118,14 @@ internal static class EnrollmentProbe
             var actorToken = Required("PROBE_OTHER_ACCESS_TOKEN");
             await Expect(HttpMethod.Post, "/approve", null, HttpStatusCode.Unauthorized);
             await Expect(HttpMethod.Post, "/approve", access, HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/approve-low-mfa", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
             await Expect(HttpMethod.Post, "/approve-wrong-org", actorToken, HttpStatusCode.Forbidden);
             await Expect(HttpMethod.Post, "/approve-unavailable", actorToken, HttpStatusCode.ServiceUnavailable);
             Console.WriteLine("PASS: unavailable provider refuses approval before database write");
             await Expect(HttpMethod.Post, "/approve", actorToken, HttpStatusCode.NoContent);
             await Expect(HttpMethod.Post, "/approve", actorToken, HttpStatusCode.NoContent);
             Console.WriteLine("PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused");
+            Console.WriteLine("PASS: granted password-only session denied while MFA approver session accepted");
             var first = await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.OK);
             var repeat = await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.OK);
             if (first is null || first == Guid.Empty || first != repeat)
