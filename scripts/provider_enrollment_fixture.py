@@ -172,7 +172,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
@@ -184,7 +184,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 capture_output=True, text=True, timeout=120)
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable)) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable)) HTTP (\d{3}) expected (\d{3})', result.stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
             require(marker in result.stdout, 'Missing coordinator evidence')
@@ -199,7 +199,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         def reservation_username(request_id):
             return 'enroll-' + config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '') + '-' + request_id.replace('-', '')
 
-        def provider_account(reservation, request_id=None, credential_id=None):
+        def provider_account(reservation, request_id=None, credential_id=None, temporary=True):
             username = reservation_username(request_id or config['PROBE_RESERVATION_REQUEST'])
             matches = admin_json('/users?' + urllib.parse.urlencode({'username': username, 'exact': 'true', 'max': 2}))
             require(len(matches) == 1, 'Expected exactly one reserved provider account')
@@ -214,7 +214,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
             else:
                 require(len(credentials) == 1 and credentials[0].get('id') == credential_id
                         and credentials[0].get('type') == 'password'
-                        and 'UPDATE_PASSWORD' in user.get('requiredActions', []),
+                        and ('UPDATE_PASSWORD' in user.get('requiredActions', [])) == temporary,
                         'Exact temporary password metadata not observed')
             return user['id']
 
@@ -289,6 +289,14 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         restart()
         probe('witness-retry', 'PASS: independent attestation cannot be replayed after database restart')
         require(witness_state() == witnessed, 'Independent attestation audit changed after restart')
+        probe('recipient-password', 'PASS: actual recipient-simulated password replaces discarded temporary credential once while account remains disabled')
+        recipient_setup = recipient_password_state()
+        require(provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False) == staged['subject']
+                and staging_state() == staged and witness_state() == witnessed and initial_write_state() == initial_write,
+                'Recipient replacement changed identity or prior audit')
+        restart()
+        probe('recipient-password-retry', 'PASS: recipient password replacement denied after process and database restart')
+        require(recipient_password_state() == recipient_setup, 'Recipient password audit changed after restart')
         status, _, _ = witness_logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': witness_high['refresh_token']})
         require(status == 204, 'Independent witness provider logout failed')
@@ -298,13 +306,14 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         require(status == 204, 'Coordinator actor provider logout failed')
         probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
         require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged and len(reserved_users()) == 6
-                and witness_state() == witnessed
+                and witness_state() == witnessed and recipient_password_state() == recipient_setup
                 and credential_state() == authorization and initial_write_state() == initial_write and handoff_state() == handoff
-                and provider_account(staged, config['PROBE_STAGE_REQUEST'], initial_write['credential_id']) == staged['subject'],
+                and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False) == staged['subject'],
                 'Coordinator retry or denied request changed committed cancellation/staging evidence')
         print('PASS: committed cancellation audit preserved, exact disabled orphan retained, missing account not created, no extra internal accounts or sessions', flush=True)
         print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit and no target session', flush=True)
         print('PASS: single committed digest-only authorization and claim audit survive restart and logout; no target session', flush=True)
-        print('PASS: one exact temporary password credential and committed observation audit survive restart and denied retries; target remains disabled and inactive', flush=True)
+        print('PASS: initial temporary password observation audit survives subsequent replacement, restart and denied retries; target remains disabled and inactive', flush=True)
         print('PASS: simulated handoff confirmation audit survives actual database restart and actor logout; no recipient login or activation', flush=True)
         print('PASS: independent witness attestation audit survives database restart and both actor logouts; target remains disabled', flush=True)
+        print('PASS: one recipient-simulated replacement credential and immutable audit survive restart and logout; no recipient session', flush=True)
