@@ -72,7 +72,7 @@ $fn$;
 -- Issue only for an already activated provider-backed ordinary account.
 -- The caller verifies the exact signed bearer and current provider session.
 -- Privileged issuance remains on the distinct MFA policy path.
-CREATE FUNCTION control.issue_ordinary_customer_session(p_org uuid,p_issuer text,p_subject text,p_sid text)
+CREATE FUNCTION control.issue_ordinary_customer_session(p_org uuid,p_issuer text,p_subject text,p_sid text,p_auth timestamptz)
 RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
 DECLARE v_account uuid;
 BEGIN
@@ -96,7 +96,7 @@ BEGIN
  OR EXISTS(SELECT 1 FROM control.enrollment_activator_grants WHERE account_id=v_account AND organization_id=p_org)
  OR EXISTS(SELECT 1 FROM control.enrollment_handoff_verifier_grants WHERE account_id=v_account AND organization_id=p_org)
  THEN RETURN NULL; END IF;
- RETURN control.issue_customer_session(p_issuer,p_subject,p_sid,p_org);
+ RETURN control.issue_customer_session(p_issuer,p_subject,p_sid,p_org,p_auth);
 END
 $fn$;
 
@@ -196,7 +196,7 @@ $fn$;
 
 REVOKE ALL ON FUNCTION control.resolve_account_operation_actor(uuid,text,text,text),
  control.can_manage_ordinary_account(uuid,uuid,uuid),control.list_own_customer_sessions(uuid,text,text,text),
- control.issue_ordinary_customer_session(uuid,text,text,text),control.list_managed_customer_sessions(uuid,text,text,text,uuid),
+ control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz),control.list_managed_customer_sessions(uuid,text,text,text,uuid),
  control.revoke_managed_customer_session(uuid,text,text,text,uuid),
  control.revoke_own_customer_session(uuid,text,text,text,uuid),control.suspend_ordinary_account(uuid,text,text,text,uuid)
  FROM PUBLIC,platform_runtime,platform_session_writer,platform_enrollment_writer;
