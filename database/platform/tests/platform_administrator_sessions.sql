@@ -6,7 +6,7 @@ GRANT EXECUTE ON FUNCTION control.issue_platform_administrator_session(text,text
  TO platform_admin_session_fixture;
 DO $test$
 DECLARE iss text:='http://127.0.0.1:5081/realms/platform-admin'; auth timestamptz:=date_trunc('second',clock_timestamp())-interval '1 hour';
- first_id uuid; second_id uuid; other_id uuid;
+ first_id uuid; second_id uuid; other_id uuid; fresh_id uuid; barrier timestamptz; fresh_auth timestamptz;
 BEGIN
  INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(iss,'allowed',true),(iss,'other',true),(iss,'inactive',false);
  IF has_function_privilege('platform_runtime','control.issue_platform_administrator_session(text,text,text,timestamptz)','EXECUTE')
@@ -48,14 +48,30 @@ BEGIN
  EXCEPTION WHEN check_violation THEN NULL;
  END;
  UPDATE control.platform_administrator_grants SET is_active=false WHERE issuer=iss AND subject='allowed';
- UPDATE control.platform_administrator_grants SET is_active=true WHERE issuer=iss AND subject='allowed';
+ UPDATE control.platform_administrator_grants SET is_active=true WHERE issuer=iss AND subject='allowed'
+ RETURNING reauthenticate_after INTO barrier;
+ IF barrier IS NULL OR barrier<=auth THEN RAISE EXCEPTION 'Missing reauthentication barrier'; END IF;
+ BEGIN
+  UPDATE control.platform_administrator_grants SET reauthenticate_after=NULL WHERE issuer=iss AND subject='allowed';
+  RAISE EXCEPTION 'Grant barrier reset accepted';
+ EXCEPTION WHEN check_violation THEN NULL;
+ END;
  SET LOCAL ROLE platform_admin_session_fixture;
  IF control.resolve_platform_administrator_session(iss,'allowed','second',auth) IS NOT NULL
  OR control.issue_platform_administrator_session(iss,'allowed','second',auth) IS NOT NULL
+ OR control.issue_platform_administrator_session(iss,'allowed','previously-unseen',auth) IS NOT NULL
+ OR control.issue_platform_administrator_session(iss,'allowed','boundary',barrier) IS NOT NULL
  OR control.resolve_platform_administrator_session(iss,'other','sid',auth) IS DISTINCT FROM other_id
  THEN RAISE EXCEPTION 'Administrative suspension isolation failed'; END IF;
+ -- Signed auth_time is second-resolution: do not accept the transition second.
+ PERFORM pg_sleep(1.1);
+ fresh_auth:=date_trunc('second',clock_timestamp());
+ fresh_id:=control.issue_platform_administrator_session(iss,'allowed','fresh',fresh_auth);
+ IF fresh_id IS NULL OR control.resolve_platform_administrator_session(iss,'allowed','fresh',fresh_auth) IS DISTINCT FROM fresh_id
+ OR control.issue_platform_administrator_session(iss,'allowed','fresh',auth) IS NOT NULL
+ THEN RAISE EXCEPTION 'Fresh authentication after reactivation not isolated'; END IF;
  RESET ROLE;
- IF (SELECT count(*) FROM control.platform_administrator_session_audit)<>5
+ IF (SELECT count(*) FROM control.platform_administrator_session_audit)<>6
  THEN RAISE EXCEPTION 'Administrative session audit mismatch'; END IF;
 END
 $test$;

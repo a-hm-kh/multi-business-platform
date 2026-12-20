@@ -431,6 +431,8 @@ def verified_identity_operations_checks():
 def administrator_session_checks():
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=29")
     assert result.returncode == 0 and result.stdout.strip() == 'platform_administrator_sessions'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=30")
+    assert result.returncode == 0 and result.stdout.strip() == 'administrator_grant_reauthentication'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -440,6 +442,7 @@ def administrator_session_checks():
     result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_admin_session_fixture'")
     assert result.returncode == 0 and result.stdout.strip() == '0'
     print('PASS: independent administrative grants, immutable original-auth deadline, revocation, suspension isolation and audit')
+    print('PASS: reactivated administrator requires fresh authentication; old unseen session and exact barrier denied')
 
 
 def main():

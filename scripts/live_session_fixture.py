@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -125,6 +125,21 @@ COMMIT;""")
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_session_runtime;Password={admin_writer_password};SSL Mode=Disable')
                 sql("INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'admin_issuer',:'admin_subject',true);",
                     '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject)
+                if admin_reactivated:
+                    sql("""BEGIN;
+UPDATE control.platform_administrator_grants SET is_active=false WHERE issuer=:'admin_issuer' AND subject=:'admin_subject';
+UPDATE control.platform_administrator_grants SET is_active=true WHERE issuer=:'admin_issuer' AND subject=:'admin_subject';
+COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject)
+                    yield config
+                    counts = sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_grants WHERE is_active AND reauthenticate_after IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions),
+ (SELECT count(*) FROM control.platform_administrator_session_audit),
+ (SELECT count(*) FROM control.customer_sessions);""")
+                    if counts != '1|0|0|0':
+                        raise RuntimeError('Previously unseen administrative session was not blocked')
+                    print('PASS: actual pre-reactivation provider identity left no local session or audit', flush=True)
+                    return
                 yield config
                 counts = sql("""SELECT
  (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NOT NULL AND expires_at=authenticated_at+interval '12 hours'),

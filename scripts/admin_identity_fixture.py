@@ -90,6 +90,11 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
         require(marker in result.stdout, 'Missing administrative probe evidence: ' + stage)
         print(marker, flush=True)
 
+    # The still-live MFA token has never issued a local session in this database.
+    with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
+                         customer['access_token'], admin_grant=(admin['issuer'], subject), admin_reactivated=True) as config:
+        probe(config, 'reactivated-old', 'PASS: actual pre-reactivation MFA token is live but cannot issue an unseen local session')
+
     # Separate disposable databases preserve the previous local revocation test
     # and independently prove external logout denial before any local revocation.
     with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
