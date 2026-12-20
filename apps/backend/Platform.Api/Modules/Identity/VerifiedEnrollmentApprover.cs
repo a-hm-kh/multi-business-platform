@@ -33,12 +33,21 @@ internal sealed class VerifiedEnrollmentApprover
 
     // Call only from the same authenticated request; the bearer header is the
     // token that produced the normalized principal, not a second caller input.
-    internal async Task<EnrollmentApprovalOutcome> ApproveAsync(HttpContext context, ApprovedEnrollmentTarget target,
-        CancellationToken cancellationToken)
+    internal Task<EnrollmentApprovalOutcome> ApproveAsync(HttpContext context, ApprovedEnrollmentTarget target,
+        CancellationToken cancellationToken) =>
+        ExecuteAsync(context, target.RequestId, target.OrganizationId, target, cancellationToken);
+
+    // Cancellation is scoped by a trusted server request/org lookup, never an actor ID.
+    internal Task<EnrollmentApprovalOutcome> CancelAsync(HttpContext context, Guid requestId, Guid organizationId,
+        CancellationToken cancellationToken) =>
+        ExecuteAsync(context, requestId, organizationId, null, cancellationToken);
+
+    private async Task<EnrollmentApprovalOutcome> ExecuteAsync(HttpContext context, Guid requestId, Guid organizationId,
+        ApprovedEnrollmentTarget? approval, CancellationToken cancellationToken)
     {
         var actor = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
         if (actor is null || !CustomerBearerAuthentication.HasEnrollmentMfa(context.User, DateTimeOffset.UtcNow) ||
-            target.RequestId == Guid.Empty || target.OrganizationId == Guid.Empty ||
+            requestId == Guid.Empty || organizationId == Guid.Empty ||
             !AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization.ToString(), out var header) ||
             !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrEmpty(header.Parameter))
@@ -54,15 +63,21 @@ internal sealed class VerifiedEnrollmentApprover
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(
             System.Data.IsolationLevel.ReadCommitted, cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "SELECT control.approve_customer_enrollment(@request,@org,@actorIssuer,@actorSubject,@sid,@issuer,@subject)", connection, transaction);
-        command.Parameters.AddWithValue("request", NpgsqlDbType.Uuid, target.RequestId);
-        command.Parameters.AddWithValue("org", NpgsqlDbType.Uuid, target.OrganizationId);
+        // Both statements are fixed, parameterized and share the same security gate.
+        var statement = approval is null
+            ? "SELECT control.cancel_customer_enrollment(@request,@org,@actorIssuer,@actorSubject,@sid)"
+            : "SELECT control.approve_customer_enrollment(@request,@org,@actorIssuer,@actorSubject,@sid,@issuer,@subject)";
+        await using var command = new NpgsqlCommand(statement, connection, transaction);
+        command.Parameters.AddWithValue("request", NpgsqlDbType.Uuid, requestId);
+        command.Parameters.AddWithValue("org", NpgsqlDbType.Uuid, organizationId);
         command.Parameters.AddWithValue("actorIssuer", NpgsqlDbType.Text, actor.Issuer);
         command.Parameters.AddWithValue("actorSubject", NpgsqlDbType.Text, actor.Subject);
         command.Parameters.AddWithValue("sid", NpgsqlDbType.Text, actor.ProviderSessionId);
-        command.Parameters.AddWithValue("issuer", NpgsqlDbType.Text, target.Issuer);
-        command.Parameters.AddWithValue("subject", NpgsqlDbType.Text, target.Subject);
+        if (approval is not null)
+        {
+            command.Parameters.AddWithValue("issuer", NpgsqlDbType.Text, approval.Issuer);
+            command.Parameters.AddWithValue("subject", NpgsqlDbType.Text, approval.Subject);
+        }
         var result = await command.ExecuteScalarAsync(cancellationToken);
         if (result is not bool accepted) throw new InvalidOperationException("Unexpected approval result.");
         await transaction.CommitAsync(cancellationToken);

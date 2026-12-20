@@ -142,7 +142,7 @@ GRANT EXECUTE ON FUNCTION control.stage_customer_enrollment(uuid,uuid,text,text)
 CREATE ROLE platform_enrollment_approval_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{approval_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_enrollment_approval_runtime;
 GRANT USAGE ON SCHEMA control TO platform_enrollment_approval_runtime;
-GRANT EXECUTE ON FUNCTION control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text) TO platform_enrollment_approval_runtime;
+GRANT EXECUTE ON FUNCTION control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text), control.cancel_customer_enrollment(uuid,uuid,text,text,text) TO platform_enrollment_approval_runtime;
 COMMIT;""")
                 sql("""
 INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
@@ -174,11 +174,13 @@ has_function_privilege('platform_enrollment_approval_runtime','control.approve_c
 has_function_privilege('platform_enrollment_approval_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_approval_runtime','control.cancel_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_table_privilege('platform_enrollment_approval_runtime','control.approved_enrollments','UPDATE');""")
-                if privileges != 't|f|f|f|f|f|t|f|f|f':
+                if privileges != 't|f|f|f|f|f|t|f|t|f':
                     raise RuntimeError('Enrollment runtime privilege isolation failed')
                 config['PROBE_APPROVAL_CONNECTION'] = (
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_enrollment_approval_runtime;Password={approval_password};SSL Mode=Disable')
                 config['PROBE_ENROLLMENT_REQUEST'] = enrollment_request
+                config['PROBE_CANCEL_REQUEST'] = str(uuid.uuid4())
+                config['PROBE_PENDING_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_AFTER_LOGOUT_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_UNAVAILABLE_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_ENROLLMENT_CONNECTION'] = (
@@ -192,11 +194,17 @@ has_table_privilege('platform_enrollment_approval_runtime','control.approved_enr
 (SELECT count(*) FROM control.approved_enrollments r JOIN control.customer_sessions s ON s.id=r.approved_session_id AND s.account_id=r.approved_by WHERE r.organization_id=:'org' AND r.staged_at IS NOT NULL),
 (SELECT count(*) FROM control.customer_sessions),
 (SELECT count(*) FROM control.approved_enrollments),
-(SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""")
-                if counts != '1|2|1|1|1|2|1|2':
+(SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL),
+(SELECT count(*) FROM control.approved_enrollments r JOIN control.customer_sessions s ON s.id=r.cancelled_session_id AND s.account_id=r.cancelled_by
+ WHERE r.request_id=:'cancel_request' AND r.organization_id=:'org' AND r.cancelled_at IS NOT NULL AND r.staged_at IS NULL
+ AND r.approved_by=r.cancelled_by AND r.approved_session_id=r.cancelled_session_id),
+(SELECT count(*) FROM control.approved_enrollments WHERE request_id=:'pending_request' AND organization_id=:'org' AND cancelled_at IS NULL AND staged_at IS NULL);""",
+                    '-v', 'cancel_request=' + config['PROBE_CANCEL_REQUEST'], '-v', 'pending_request=' + config['PROBE_PENDING_REQUEST'])
+                if counts != '1|2|1|1|1|2|3|2|1|1':
                     raise RuntimeError('Live enrollment staging state mismatch')
                 print('PASS: live enrollment persisted one inactive account and no session for it with isolated writers', flush=True)
                 print('PASS: provider-denied requests left no approval rows while local approver session remained active', flush=True)
+                print('PASS: exact cancelled request audit persisted and pending request remained unchanged after provider logout', flush=True)
                 return
             if with_receipt_writer:
                 # The login role exists only inside this uniquely named disposable

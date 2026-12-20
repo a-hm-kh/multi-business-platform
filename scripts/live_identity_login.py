@@ -215,7 +215,7 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
             if result.returncode:
                 # Report only fixed route names and numeric statuses, not raw stderr.
                 import re
-                match = re.search(r'Unexpected enrollment probe status: (/(?:stage|wrong-org|eligible|approve|approve-wrong-org|approve-unavailable|approve-after-logout|approve-low-mfa)) (\d{3}); expected (\d{3})\.', result.stderr)
+                match = re.search(r'Unexpected enrollment probe status: (/(?:stage|wrong-org|eligible|approve|approve-wrong-org|approve-unavailable|approve-after-logout|approve-low-mfa|approve-cancel-target|approve-pending-target|cancel|cancel-wrong-org|cancel-unknown|cancel-unavailable|cancel-pending|cancel-staged|stage-cancelled)) (\d{3}); expected (\d{3})\.', result.stderr)
                 detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
                 raise RuntimeError('Live enrollment probe failed at ' + stage + ' (exit ' + str(result.returncode) + ')' + detail)
             return result.stdout
@@ -225,7 +225,8 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
             'PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused',
             'PASS: verified live enrollment target, invalid tokens and wrong subject/organization refused; exact retry and inactive denial',
             'PASS: unavailable provider refuses approval before database write',
-            'PASS: granted password-only session denied while MFA approver session accepted'):
+            'PASS: granted password-only session denied while MFA approver session accepted',
+            'PASS: verified MFA cancellation, exact retry, scope and outage denial, cancelled staging and staged cancellation refused'):
             require(marker in evidence, 'Missing live enrollment evidence')
             print(marker, flush=True)
 
@@ -234,5 +235,9 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
             'client_id': 'business-native', 'refresh_token': other_tokens['refresh_token']})
         require(status == 204, 'Enrollment approver provider logout failed')
         marker = 'PASS: live provider logout denies new approval and retry before local revocation'
-        require(marker in probe('logged-out'), 'Missing provider logout approval denial evidence')
+        evidence = probe('logged-out')
+        require(marker in evidence, 'Missing provider logout approval denial evidence')
+        print(marker, flush=True)
+        marker = 'PASS: live provider logout denies cancellation and cancellation retry before local revocation'
+        require(marker in evidence, 'Missing provider logout cancellation denial evidence')
         print(marker, flush=True)

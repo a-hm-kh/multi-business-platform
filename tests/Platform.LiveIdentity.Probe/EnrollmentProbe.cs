@@ -28,6 +28,8 @@ internal static class EnrollmentProbe
         var afterLogout = target with { RequestId = Guid.Parse(Required("PROBE_AFTER_LOGOUT_REQUEST")) };
         var unavailable = target with { RequestId = Guid.Parse(Required("PROBE_UNAVAILABLE_REQUEST")) };
         var lowMfa = target with { RequestId = Guid.Parse(Required("PROBE_LOW_MFA_REQUEST")) };
+        var cancelTarget = target with { RequestId = Guid.Parse(Required("PROBE_CANCEL_REQUEST")) };
+        var pendingTarget = target with { RequestId = Guid.Parse(Required("PROBE_PENDING_REQUEST")) };
         static IResult ApprovalResult(EnrollmentApprovalOutcome outcome) => outcome switch
         {
             EnrollmentApprovalOutcome.Approved => Results.NoContent(),
@@ -65,6 +67,35 @@ internal static class EnrollmentProbe
         app.MapPost("/approve-after-logout", (Func<HttpContext, Task<IResult>>)(async context =>
             ApprovalResult(await approver.ApproveAsync(context, afterLogout, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/approve-cancel-target", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.ApproveAsync(context, cancelTarget, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/approve-pending-target", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.ApproveAsync(context, pendingTarget, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/cancel", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.CancelAsync(context, cancelTarget.RequestId, cancelTarget.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/cancel-wrong-org", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.CancelAsync(context, cancelTarget.RequestId, other.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/cancel-unknown", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.CancelAsync(context, lowMfa.RequestId, target.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/cancel-unavailable", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await unavailableApprover.CancelAsync(context, cancelTarget.RequestId, cancelTarget.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/cancel-pending", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.CancelAsync(context, pendingTarget.RequestId, pendingTarget.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/cancel-staged", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.CancelAsync(context, target.RequestId, target.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/stage-cancelled", (Func<HttpContext, Task<IResult>>)(async context =>
+        {
+            var id = await writer.StageAsync(context.User, cancelTarget, context.RequestAborted);
+            return id is null ? Results.StatusCode(403) : Results.StatusCode(500);
+        })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/stage", async (HttpContext context) =>
         {
             var id = await writer.StageAsync(context.User, target, context.RequestAborted);
@@ -103,6 +134,9 @@ internal static class EnrollmentProbe
                 var oldActorToken = Required("PROBE_OTHER_ACCESS_TOKEN");
                 await Expect(HttpMethod.Post, "/approve-after-logout", oldActorToken, HttpStatusCode.Forbidden);
                 await Expect(HttpMethod.Post, "/approve", oldActorToken, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/cancel-pending", oldActorToken, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/cancel", oldActorToken, HttpStatusCode.Forbidden);
+                Console.WriteLine("PASS: live provider logout denies cancellation and cancellation retry before local revocation");
                 Console.WriteLine("PASS: live provider logout denies new approval and retry before local revocation");
                 return;
             }
@@ -126,11 +160,24 @@ internal static class EnrollmentProbe
             await Expect(HttpMethod.Post, "/approve", actorToken, HttpStatusCode.NoContent);
             Console.WriteLine("PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused");
             Console.WriteLine("PASS: granted password-only session denied while MFA approver session accepted");
+            await Expect(HttpMethod.Post, "/approve-cancel-target", actorToken, HttpStatusCode.NoContent);
+            await Expect(HttpMethod.Post, "/approve-pending-target", actorToken, HttpStatusCode.NoContent);
+            await Expect(HttpMethod.Post, "/cancel", null, HttpStatusCode.Unauthorized);
+            await Expect(HttpMethod.Post, "/cancel", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/cancel-wrong-org", actorToken, HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/cancel-unknown", actorToken, HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/cancel-unavailable", actorToken, HttpStatusCode.ServiceUnavailable);
+            await Expect(HttpMethod.Post, "/cancel", actorToken, HttpStatusCode.NoContent);
+            await Expect(HttpMethod.Post, "/cancel", actorToken, HttpStatusCode.NoContent);
+            await Expect(HttpMethod.Post, "/approve-cancel-target", actorToken, HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/stage-cancelled", access, HttpStatusCode.Forbidden);
             var first = await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.OK);
             var repeat = await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.OK);
             if (first is null || first == Guid.Empty || first != repeat)
                 throw new InvalidOperationException("Enrollment exact retry mismatch.");
+            await Expect(HttpMethod.Post, "/cancel-staged", actorToken, HttpStatusCode.Forbidden);
             await Expect(HttpMethod.Get, "/eligible", access, HttpStatusCode.Forbidden);
+            Console.WriteLine("PASS: verified MFA cancellation, exact retry, scope and outage denial, cancelled staging and staged cancellation refused");
             Console.WriteLine("PASS: verified live enrollment target, invalid tokens and wrong subject/organization refused; exact retry and inactive denial");
         }
         finally { await app.StopAsync(); }
