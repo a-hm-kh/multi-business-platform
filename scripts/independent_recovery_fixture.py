@@ -273,7 +273,7 @@ def archive_volume(work, env, key_archive=False):
         docker('volume', 'rm', name)
 
 
-def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root):
+def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root, auth):
     project = prefix[prefix.index('-p') + 1]
     if not re.fullmatch(r'livecontrol[0-9a-f]{12}', project):
         raise RuntimeError('Refusing source removal outside a disposable fixture')
@@ -289,7 +289,7 @@ def verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, si
     # Add a second active device before the backup, so post-backup revocation
     # can be exercised without sacrificing the existing unaffected device.
     late_sessions = sql("""SELECT control.issue_customer_session(
- :'issuer', :'subject', :'sid' || '-post-backup-' || n, :'org')::text
+ :'issuer', :'subject', :'sid' || '-post-backup-' || n, :'org',to_timestamp(:'auth'::double precision))::text
  FROM generate_series(1,2) n;""").splitlines()
     if len(late_sessions) != 2 or not all(late_sessions) or len(set(late_sessions)) != 2:
         raise RuntimeError('Post-backup fixture device issuance failed')
@@ -722,7 +722,7 @@ SELECT EXISTS (SELECT 1 FROM recovery_fixture.export_ack
                 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
                 '-U platform_bootstrap -d security_recovery_fixture -v ON_ERROR_STOP=1 -Atq "$@"',
                 'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
-                '-v', 'org=' + org, '-v', 'other_org=' + other_org, *values, input_text=statement)
+                '-v', 'org=' + org, '-v', 'other_org=' + other_org, '-v', 'auth=' + str(auth), *values, input_text=statement)
 
         try:
             recovery('up', '-d', '--wait', 'postgres', timeout=300)
@@ -771,12 +771,12 @@ esac
             # role. Roll back so the final snapshot is still exact.
             result = restored("""BEGIN;
 SET LOCAL ROLE platform_session_writer;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid',:'org') IS NULL;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-admin',:'org') IS NULL;
-SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-1',:'other_org') IS NULL;
-SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-2',:'other_org') IS NULL;
-SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-new',:'other_org') IS NULL;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid',:'org',to_timestamp(:'auth'::double precision)) IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-admin',:'org',to_timestamp(:'auth'::double precision)) IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-1',:'other_org',to_timestamp(:'auth'::double precision)) IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-suspend-2',:'other_org',to_timestamp(:'auth'::double precision)) IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-new',:'other_org',to_timestamp(:'auth'::double precision)) IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org',to_timestamp(:'auth'::double precision)) IS NOT NULL;
 ROLLBACK;""")
             if result.splitlines() != ['t'] * 6 or json.loads(restored(snapshot_query())) != expected:
                 raise RuntimeError('Recovered session denial, unaffected device or rollback failed')
@@ -917,9 +917,9 @@ SELECT false;
                     raise RuntimeError('Post-backup replay audit or receipt mismatch')
             if restored("""BEGIN;
 SET LOCAL ROLE platform_session_writer;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-1',:'org') IS NULL;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-2',:'org') IS NULL;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org') IS NOT NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-1',:'org',to_timestamp(:'auth'::double precision)) IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-post-backup-2',:'org',to_timestamp(:'auth'::double precision)) IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org',to_timestamp(:'auth'::double precision)) IS NOT NULL;
 ROLLBACK;""").splitlines() != ['t', 't', 't']:
                 raise RuntimeError('Post-backup denial or unaffected device failed')
             if restored("""SELECT
