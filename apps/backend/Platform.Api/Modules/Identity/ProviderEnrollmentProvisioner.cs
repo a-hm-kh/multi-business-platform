@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace Platform.Api.Modules.Identity;
 
-internal enum ProviderProvisioningState { Disabled, Conflict, Unavailable }
+internal enum ProviderProvisioningState { Disabled, Conflict, Unavailable, Missing }
 internal sealed record ProviderProvisioningResult(ProviderProvisioningState State, string? Subject = null,
     string? DiagnosticStage = null, int? HttpStatus = null);
 // Fixed stage and numeric HTTP status only; never expose tokens or response bodies.
@@ -47,8 +47,16 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         };
     }
 
-    internal async Task<ProviderProvisioningResult> CreateDisabledAsync(ProviderEnrollmentReservation reservation,
-        CancellationToken cancellationToken)
+    internal Task<ProviderProvisioningResult> CreateDisabledAsync(ProviderEnrollmentReservation reservation,
+        CancellationToken cancellationToken) => ExecuteAsync(reservation, true, cancellationToken);
+
+    // Read-only observation. Missing is not proof of permanent absence: a
+    // previously dispatched create may still commit. Never create on this path.
+    internal Task<ProviderProvisioningResult> InspectDisabledAsync(ProviderEnrollmentReservation reservation,
+        CancellationToken cancellationToken) => ExecuteAsync(reservation, false, cancellationToken);
+
+    private async Task<ProviderProvisioningResult> ExecuteAsync(ProviderEnrollmentReservation reservation,
+        bool allowCreate, CancellationToken cancellationToken)
     {
         if (reservation.OrganizationId == Guid.Empty || reservation.RequestId == Guid.Empty ||
             reservation.OwnershipNonce == Guid.Empty)
@@ -74,6 +82,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             stage = "initial-lookup";
             var existing = await LookupAsync(reservation, token, deadline.Token);
             if (existing is not null) return existing;
+            if (!allowCreate) return new(ProviderProvisioningState.Missing);
             stage = "create";
             using var create = Request(HttpMethod.Post, "/users", token);
             // Buffer the small, fixed JSON representation so POST has a known content length.
