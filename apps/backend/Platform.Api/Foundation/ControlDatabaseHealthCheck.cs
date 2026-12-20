@@ -39,7 +39,9 @@ internal sealed class ControlDatabaseHealthCheck : IHealthCheck
             m.Name == "bound_enrollment_approval", cancellationToken);
         var sessionApprovalVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 12 &&
             m.Name == "session_bound_enrollment_approval", cancellationToken);
-        if (!sessionApprovalVersion || !boundEnrollmentVersion || !enrollmentVersion || !version || !identityVersion || !externalVersion || !bindingVersion || !lifecycleVersion || !logoutVersion || !scopeVersion || !continuousVersion || !receiptVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
+        var activationVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 13 &&
+            m.Name == "controlled_enrollment_activation", cancellationToken);
+        if (!activationVersion || !sessionApprovalVersion || !boundEnrollmentVersion || !enrollmentVersion || !version || !identityVersion || !externalVersion || !bindingVersion || !lifecycleVersion || !logoutVersion || !scopeVersion || !continuousVersion || !receiptVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
         // Verify read permissions and table/column mappings without returning registry data.
         await db.Organizations.Take(1).ToListAsync(cancellationToken);
         await db.TenantDatabases.Take(1).ToListAsync(cancellationToken);
