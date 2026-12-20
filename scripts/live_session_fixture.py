@@ -137,7 +137,10 @@ GRANT EXECUTE ON FUNCTION control.resolve_credential_setup_nonce(uuid,uuid,text,
  control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea),
  control.claim_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea),
  control.begin_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea),
- control.observe_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea,uuid) TO platform_credential_setup_runtime;
+ control.observe_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea,uuid),
+ control.resolve_recipient_handoff_nonce(uuid,uuid,text,text,text),
+ control.issue_recipient_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid,bytea),
+ control.confirm_recipient_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid,bytea) TO platform_credential_setup_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -160,6 +163,11 @@ has_function_privilege('platform_credential_setup_runtime','control.issue_creden
 has_function_privilege('platform_credential_setup_runtime','control.claim_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.begin_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.observe_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea,uuid)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.resolve_recipient_handoff_nonce(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.issue_recipient_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid,bytea)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.confirm_recipient_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid,bytea)','EXECUTE'),
+has_table_privilege('platform_credential_setup_runtime','control.recipient_handoff_challenges','SELECT'),
+has_table_privilege('platform_credential_setup_runtime','control.recipient_handoff_challenges','UPDATE'),
 has_table_privilege('platform_credential_setup_runtime','control.initial_credential_writes','UPDATE'),
 has_function_privilege('platform_credential_setup_runtime','control.stage_reserved_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -167,7 +175,7 @@ has_function_privilege('platform_credential_setup_runtime','control.issue_custom
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','SELECT'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','UPDATE'),
 has_function_privilege('platform_reservation_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE');""")
-                if credential_privileges != 't|t|t|t|t|f|f|f|f|f|f|f':
+                if credential_privileges != 't|t|t|t|t|t|t|t|f|f|f|f|f|f|f|f|f':
                     raise RuntimeError('Credential setup privileges not isolated')
                 config['PROBE_RESERVATION_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_DENIED_REQUEST'] = str(uuid.uuid4())
@@ -269,7 +277,19 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                     if not value:
                         raise RuntimeError('Committed initial credential observation missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state
+                def handoff_state():
+                    value = sql("""SELECT json_build_object('request',h.request_id,'issued_at',h.issued_at,'expires_at',h.expires_at,
+ 'issued_session_id',h.issued_session_id,'confirmed_at',h.confirmed_at,'confirmed_session_id',h.confirmed_session_id)
+ FROM control.recipient_handoff_challenges h JOIN control.initial_credential_writes w ON w.request_id=h.request_id
+ JOIN control.provider_enrollment_reservations r ON r.request_id=h.request_id
+ WHERE h.request_id=:'stage_request' AND h.issued_session_id=:'session' AND h.confirmed_session_id=:'session'
+ AND h.issued_at>=w.observed_at AND h.expires_at<=r.expires_at AND h.confirmed_at IS NOT NULL
+ AND octet_length(h.challenge_digest)=32 AND (SELECT count(*) FROM control.recipient_handoff_challenges)=1;""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
+                    if not value:
+                        raise RuntimeError('Committed recipient handoff evidence missing')
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
