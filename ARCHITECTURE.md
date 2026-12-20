@@ -24,3 +24,6 @@ Independent credentials and provider subjects per organization; no global employ
 
 ## DEC-026 continuous operation
 Separate application uptime, authentication session, employee duty shift and cash-register shift. No fixed opening/closing hour or forced shift closure at authentication expiry. Ordinary employee sessions are open-ended at policy level, revocable and subject to valid security credentials. Privileged security remains separate. Provider renewal architecture and extended-duration tests required before acceptance.
+
+## DEC-028 unified authentication window (binding, 21 December 2026)
+Both business and platform-admin identity boundaries apply the same absolute 12-hour maximum from original authentication. The verified original auth_time is distinct from access-token iat and internal issuance time. Store and enforce a non-extending deadline, reject missing/mismatched/stale evidence, and require fresh interactive authentication at the exact boundary. Token rotation, reuse detection, five-minute access tokens, no idle termination, existing MFA and server-owned permissions remain unchanged. Authentication interruption must not implicitly close business/cash shifts. Existing sessions lacking verifiable original authentication are not grandfathered; they require new sign-in. No new public routes or deployment authorization.
