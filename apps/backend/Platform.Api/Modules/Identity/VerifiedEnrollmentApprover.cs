@@ -7,8 +7,8 @@ namespace Platform.Api.Modules.Identity;
 
 internal enum EnrollmentApprovalOutcome { Denied, ProviderUnavailable, Approved }
 
-// Internal prerequisite only. Privileged MFA and final authorization remain
-// required before exposing any operational endpoint. No positive cache.
+// Internal prerequisite only. Require signed recent MFA evidence and live
+// provider state; final operational authorization and recovery remain pending.
 internal sealed class VerifiedEnrollmentApprover
 {
     private readonly string connectionString;
@@ -37,7 +37,8 @@ internal sealed class VerifiedEnrollmentApprover
         CancellationToken cancellationToken)
     {
         var actor = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
-        if (actor is null || target.RequestId == Guid.Empty || target.OrganizationId == Guid.Empty ||
+        if (actor is null || !CustomerBearerAuthentication.HasEnrollmentMfa(context.User, DateTimeOffset.UtcNow) ||
+            target.RequestId == Guid.Empty || target.OrganizationId == Guid.Empty ||
             !AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization.ToString(), out var header) ||
             !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrEmpty(header.Parameter))
