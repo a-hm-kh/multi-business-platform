@@ -178,6 +178,8 @@ def main():
         admin_fixture['users'] = [admin_actor]
         admin_native = admin_fixture['clients'][0]
         require(admin_native['enabled'] is False, 'Checked-in admin client must remain disabled')
+        admin_native['attributes']['backchannel.logout.url'] = 'http://logout-receiver:8080/admin-backchannel'
+        admin_native['attributes']['backchannel.logout.session.required'] = 'true'
         admin_native['protocolMappers'] = [{
             'name': 'admin-api-audience', 'protocol': 'openid-connect',
             'protocolMapper': 'oidc-audience-mapper', 'consentRequired': False,
@@ -324,7 +326,8 @@ def main():
             # token to prove the API rejects it, then enforce provider minimum MFA.
             from admin_identity_fixture import verify_admin_identity
             verify_admin_identity(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT, admin, business,
-                                  admin_user, admin_password, admin_subject, admin_otp, username, password, admin_introspection_secret)
+                                  admin_user, admin_password, admin_subject, admin_otp, username, password, admin_introspection_secret,
+                                  'http://' + address)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')

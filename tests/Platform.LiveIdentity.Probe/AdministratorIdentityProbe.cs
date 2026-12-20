@@ -53,6 +53,9 @@ internal static class AdministratorIdentityProbe
             var state = await provider.CheckAdministratorAsync(token, identity, context.RequestAborted);
             return Results.StatusCode(state == ProviderTokenState.Active ? 204 : state == ProviderTokenState.Inactive ? 403 : 503);
         }).RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/admin-session-revoke-unavailable", async (HttpContext context) =>
+            await unavailableSessions.RevokeAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
+            .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
         app.MapGet("/admin-session-unavailable", async (HttpContext context) =>
             await unavailableSessions.ResolveAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
             .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
@@ -110,6 +113,17 @@ internal static class AdministratorIdentityProbe
                 Console.WriteLine("PASS: actual new interactive MFA login after reactivation issued and revoked one local session");
                 return;
             }
+            if (Required("PROBE_ADMIN_STAGE") is "callback-before" or "callback-after")
+            {
+                await Expect("/admin-identity", admin, HttpStatusCode.NoContent);
+                await Expect("/admin-provider-state", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-session-issue", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+                if (Required("PROBE_ADMIN_STAGE") == "callback-after")
+                    await Expect("/admin-session-revoke", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+                Console.WriteLine("PASS: actual administrator provider logout denied access at " + Required("PROBE_ADMIN_STAGE"));
+                return;
+            }
             if (Required("PROBE_ADMIN_STAGE") == "logged-out")
             {
                 await Expect("/admin-identity", admin, HttpStatusCode.NoContent);
@@ -143,7 +157,7 @@ internal static class AdministratorIdentityProbe
             await Expect("/admin-session", admin, HttpStatusCode.NoContent);
             if (Required("PROBE_ADMIN_STAGE") == "local-revoke")
             {
-                await Expect("/admin-session-revoke", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+                await Expect("/admin-session-revoke-unavailable", admin, HttpStatusCode.NoContent, HttpMethod.Post);
                 await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
                 await Expect("/admin-session-issue", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
             }

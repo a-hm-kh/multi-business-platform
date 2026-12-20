@@ -18,7 +18,7 @@ def claims(token):
 
 
 def verify_admin_identity(base, bootstrap_password, root, admin, business,
-                          user, password, subject, otp, customer_user, customer_password, introspection_secret):
+                          user, password, subject, otp, customer_user, customer_password, introspection_secret, receiver):
     require(base.startswith('http://127.0.0.1:'), 'Admin fixture requires loopback')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
@@ -38,6 +38,27 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
             payload = response.read(262145)
             require(len(payload) <= 262144, 'Admin fixture response too large')
             return response.status, payload
+
+    def take_admin(expected_sid):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                response = opener.open(receiver + '/admin-take', timeout=5)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                status = response.status
+                body = response.read(16385)
+            if status == 200:
+                require(0 < len(body) <= 16384, 'Invalid captured admin logout length')
+                event = claims(body.decode('ascii'))
+                require(event.get('iss') == admin['issuer'] and event.get('sub') == subject
+                        and event.get('sid') == expected_sid and isinstance(event.get('jti'), str),
+                        'Captured admin logout identity mismatch')
+                return body.decode('ascii'), event['jti']
+            require(status == 404, 'Unexpected admin receiver status')
+            time.sleep(1)
+        raise RuntimeError('No signed administrator backchannel logout received')
 
     status, payload = request('POST', '/realms/master/protocol/openid-connect/token', fields={
         'grant_type': 'password', 'client_id': 'admin-cli', 'username': 'local-bootstrap',
@@ -113,6 +134,9 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
         status, _, _ = fresh_request(admin['end_session_endpoint'], {
             'client_id': 'platform-admin-native', 'refresh_token': fresh['refresh_token']})
         require(status == 204, 'Fresh administrative provider logout failed')
+        # This event belongs to the already locally revoked fresh-login fixture.
+        # Consume only its own isolated receiver entry before the next test.
+        take_admin(fresh_claims['sid'])
 
     # Separate disposable databases preserve the previous local revocation test
     # and independently prove external logout denial before any local revocation.
@@ -120,12 +144,39 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
                          customer['access_token'], admin_grant=(admin['issuer'], subject)) as config:
         probe(config, 'local-revoke', 'PASS: actual administrator local session issued and resolved; simulated transport outage denied')
     with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
-                         customer['access_token'], admin_grant=(admin['issuer'], subject)) as config:
+                         customer['access_token'], admin_grant=(admin['issuer'], subject), admin_logout=True) as (config, restart, snapshot, exact_evidence):
         probe(config, 'active', 'PASS: actual MFA admin identity accepted')
+        require(snapshot() == '1|0|1|0|0|0|0|0', 'Unexpected initial admin callback state')
         status, _, _ = admin_request(admin['end_session_endpoint'], {
             'client_id': 'platform-admin-native', 'refresh_token': refreshed['refresh_token']})
         require(status == 204, 'Administrative provider logout failed')
-        probe(config, 'logged-out', 'PASS: actual administrator provider logout denied access before local revocation; local revoke remained available')
+        logout_token, event_id = take_admin(original['sid'])
+        probe(config, 'callback-before', 'PASS: actual administrator provider logout denied access at callback-before')
+        require(snapshot() == '1|0|1|0|0|0|0|0', 'Provider denial unexpectedly revoked local record')
+        def callback(mode, marker):
+            env = dict(os.environ, **config, PROBE_AUTHORITY=admin['issuer'],
+                       PROBE_EXPECTED_SUBJECT=subject, PROBE_EXPECTED_SID=original['sid'],
+                       PROBE_LOGOUT_TOKEN=logout_token, PROBE_ACCESS_TOKEN=refreshed['access_token'],
+                       PROBE_ID_TOKEN=high['id_token'], PROBE_CUSTOMER_ACCESS=customer['access_token'])
+            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                '-c', 'Release', '--no-build', '--no-restore', '--', mode],
+                cwd=root, env=env, capture_output=True, text=True, timeout=90)
+            require(result.returncode == 0 and marker in result.stdout, 'Admin signed logout HTTP probe failed: ' + mode)
+            print(marker, flush=True)
+        restart(False)
+        try:
+            callback('administrator-logout-unavailable', 'PASS: actual logout HTTP request returns 503 during database outage; invalid tokens rejected')
+        finally:
+            restart(True)
+        require(snapshot() == '1|0|1|0|0|0|0|0', 'Unavailable callback changed state')
+        callback('administrator-logout', 'PASS: actual logout HTTP callback committed concurrent and repeated deliveries before 200 acknowledgement')
+        require(snapshot() == '1|1|1|1|1|1|0|0', 'Admin callback state mismatch')
+        restart(False)
+        restart(True)
+        callback('administrator-logout', 'PASS: actual logout HTTP callback committed concurrent and repeated deliveries before 200 acknowledgement')
+        require(snapshot() == '1|1|1|1|1|1|0|0', 'Restart/replay changed callback state')
+        require(exact_evidence(event_id, original['sid']) == '1|1|1', 'Exact admin receipt, barrier or revocation missing')
+        probe(config, 'callback-after', 'PASS: actual administrator provider logout denied access at callback-after')
     print('PASS: real administrative password plus OTP, provider minimum assurance, original auth_time preserved on rotating refresh, cross-realm and low-assurance bearer denial', flush=True)
     # The committed realm configuration stays disabled; restore disposable
     # client state too, without introducing any production authorization.

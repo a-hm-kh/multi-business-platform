@@ -39,6 +39,12 @@ if (args is ["backup-encrypt"] or ["backup-decrypt"])
     return;
 }
 
+if (args is ["administrator-logout"] or ["administrator-logout-unavailable"])
+{
+    await Platform.LiveIdentity.Probe.LogoutProbe.RunAsync(args[0] == "administrator-logout-unavailable", administrator: true);
+    return;
+}
+
 if (args is ["logout"] or ["logout-unavailable"])
 {
     await Platform.LiveIdentity.Probe.LogoutProbe.RunAsync(args[0] == "logout-unavailable");

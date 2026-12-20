@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -125,6 +125,59 @@ COMMIT;""")
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_session_runtime;Password={admin_writer_password};SSL Mode=Disable')
                 sql("INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'admin_issuer',:'admin_subject',true);",
                     '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject)
+                if admin_logout:
+                    logout_password = secrets.token_hex(32)
+                    run('exec', '-T', 'postgres', 'sh', '-ec',
+                        'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                        input_text=f"""BEGIN;
+CREATE ROLE platform_admin_logout_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{logout_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_logout_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_logout_runtime;
+GRANT EXECUTE ON FUNCTION control.apply_platform_administrator_logout(text,text,text,text) TO platform_admin_logout_runtime;
+COMMIT;""")
+                    def set_connections(p):
+                        config['PROBE_ADMIN_SESSION_CONNECTION'] = (
+                            f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_admin_session_runtime;Password={admin_writer_password};SSL Mode=Disable')
+                        config['PROBE_LOGOUT_CONNECTION'] = (
+                            f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_admin_logout_runtime;Password={logout_password};SSL Mode=Disable')
+                    set_connections(port)
+                    def restart(available):
+                        if not available:
+                            run('stop', 'postgres')
+                            return
+                        run('up', '-d', '--wait', 'postgres', timeout=300)
+                        host, new_port = run('port', 'postgres', '5432').rsplit(':', 1)
+                        if host != '127.0.0.1' or not new_port.isdecimal():
+                            raise RuntimeError('Unexpected recovered admin database binding')
+                        set_connections(new_port)
+                    def snapshot():
+                        return sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_sessions),
+ (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.platform_administrator_logout_receipts),
+ (SELECT count(*) FROM control.platform_administrator_logout_barriers),
+ (SELECT count(*) FROM control.customer_sessions),
+ (SELECT count(*) FROM control.provider_logout_receipts);""")
+                    def exact_evidence(event, target_sid):
+                        return sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_logout_receipts
+   WHERE issuer=:'admin_issuer' AND subject=:'admin_subject' AND event_id=:'event' AND provider_session_id=:'target_sid'),
+ (SELECT count(*) FROM control.platform_administrator_logout_barriers
+   WHERE issuer=:'admin_issuer' AND subject=:'admin_subject' AND provider_session_id=:'target_sid'),
+ (SELECT count(*) FROM control.platform_administrator_sessions s
+   JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+   JOIN control.platform_administrator_session_audit a ON a.session_id=s.id AND a.event_type='revoked'
+   WHERE g.issuer=:'admin_issuer' AND g.subject=:'admin_subject' AND s.provider_session_id=:'target_sid'
+   AND s.revoked_at=a.occurred_at AND s.expires_at=s.authenticated_at+interval '12 hours');""",
+                            '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject,
+                            '-v', 'event=' + event, '-v', 'target_sid=' + target_sid)
+                    yield config, restart, snapshot, exact_evidence
+                    if snapshot() != '1|1|1|1|1|1|0|0':
+                        raise RuntimeError('Administrative callback final receipt/barrier/audit mismatch')
+                    print('PASS: independent administrative callback durable receipt, barrier and revocation without customer effects', flush=True)
+                    return
                 if admin_reactivated:
                     sql("""BEGIN;
 UPDATE control.platform_administrator_grants SET is_active=false WHERE issuer=:'admin_issuer' AND subject=:'admin_subject';
