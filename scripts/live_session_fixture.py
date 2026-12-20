@@ -122,6 +122,8 @@ COMMIT;
                     raise RuntimeError('Coordinator low-assurance session failed')
                 reservation_password = secrets.token_hex(32)
                 credential_password = secrets.token_hex(32)
+                activation_password = secrets.token_hex(32)
+                management_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
                     input_text=f"""BEGIN;
@@ -154,6 +156,16 @@ GRANT EXECUTE ON FUNCTION control.resolve_independent_handoff_nonce(uuid,uuid,te
  control.observe_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid),
  control.resolve_verified_target_nonce(uuid,uuid,text,text,text,timestamptz),
  control.record_verified_target_login(uuid,uuid,text,text,text,timestamptz,uuid,uuid) TO platform_credential_setup_runtime;
+CREATE ROLE platform_local_activation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{activation_password}';
+CREATE ROLE platform_account_management_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{management_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_local_activation_runtime,platform_account_management_runtime;
+GRANT USAGE ON SCHEMA control TO platform_local_activation_runtime,platform_account_management_runtime;
+GRANT EXECUTE ON FUNCTION control.resolve_verified_local_activation_nonce(uuid,uuid,text,text,text,text,text,timestamptz),
+ control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid) TO platform_local_activation_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz),
+ control.list_own_customer_sessions(uuid,text,text,text),control.revoke_own_customer_session(uuid,text,text,text,uuid),
+ control.list_managed_customer_sessions(uuid,text,text,text,uuid),control.revoke_managed_customer_session(uuid,text,text,text,uuid),
+ control.suspend_ordinary_account(uuid,text,text,text,uuid) TO platform_account_management_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -218,6 +230,10 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_reservation_runtime;Password={reservation_password};SSL Mode=Disable')
                     config['PROBE_CREDENTIAL_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_credential_setup_runtime;Password={credential_password};SSL Mode=Disable')
+                    config['PROBE_LOCAL_ACTIVATION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_local_activation_runtime;Password={activation_password};SSL Mode=Disable')
+                    config['PROBE_ACCOUNT_MANAGEMENT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_account_management_runtime;Password={management_password};SSL Mode=Disable')
                 set_connection(port)
                 def restart():
                     run('stop', 'postgres')
@@ -398,7 +414,25 @@ COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witne
                     if not value:
                         raise RuntimeError('Verified target login evidence missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state
+                def grant_account_management():
+                    sql("INSERT INTO control.account_manager_grants(account_id,organization_id) VALUES(:'witness',:'org');",
+                        '-v', 'witness=' + witness_account)
+                def operations_state():
+                    value = sql("""SELECT json_build_object('account',i.id,'active',i.is_active,'membership_active',m.is_active,
+ 'identity_active',x.is_active,'activated_at',a.activated_at,'activated_by',a.activated_by,
+ 'sessions',coalesce((SELECT json_agg(json_build_object('id',s.id,'auth',extract(epoch FROM s.authenticated_at)::bigint,
+ 'deadline',extract(epoch FROM s.expires_at)::bigint,'revoked',s.revoked_at IS NOT NULL) ORDER BY s.id)
+ FROM control.customer_sessions s WHERE s.account_id=i.id),'[]'::json),
+ 'audit_count',(SELECT count(*) FROM control.account_management_audit h WHERE h.target_account_id=i.id))
+ FROM control.approved_enrollments a JOIN control.identity_accounts i ON i.id=a.account_id
+ JOIN control.organization_memberships m ON m.account_id=i.id AND m.organization_id=a.organization_id
+ JOIN control.external_identities x ON x.account_id=i.id AND x.issuer=a.issuer AND x.subject=a.subject
+ WHERE a.request_id=:'stage_request' AND a.activated_by=:'witness';""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'], '-v', 'witness=' + witness_account)
+                    if not value:
+                        raise RuntimeError('Local activation evidence missing')
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
