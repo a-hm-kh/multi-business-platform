@@ -135,7 +135,9 @@ GRANT CONNECT ON DATABASE platform_control TO platform_credential_setup_runtime;
 GRANT USAGE ON SCHEMA control TO platform_credential_setup_runtime;
 GRANT EXECUTE ON FUNCTION control.resolve_credential_setup_nonce(uuid,uuid,text,text,text),
  control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea),
- control.claim_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea) TO platform_credential_setup_runtime;
+ control.claim_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea),
+ control.begin_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea),
+ control.observe_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea,uuid) TO platform_credential_setup_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -156,13 +158,16 @@ has_table_privilege('platform_reservation_runtime','control.approved_enrollments
 has_function_privilege('platform_credential_setup_runtime','control.resolve_credential_setup_nonce(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.claim_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.begin_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.observe_initial_credential_write(uuid,uuid,text,text,text,uuid,uuid,bytea,uuid)','EXECUTE'),
+has_table_privilege('platform_credential_setup_runtime','control.initial_credential_writes','UPDATE'),
 has_function_privilege('platform_credential_setup_runtime','control.stage_reserved_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','SELECT'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','UPDATE'),
 has_function_privilege('platform_reservation_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE');""")
-                if credential_privileges != 't|t|t|f|f|f|f|f|f':
+                if credential_privileges != 't|t|t|t|t|f|f|f|f|f|f|f':
                     raise RuntimeError('Credential setup privileges not isolated')
                 config['PROBE_RESERVATION_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_DENIED_REQUEST'] = str(uuid.uuid4())
@@ -252,7 +257,19 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                     if not value:
                         raise RuntimeError('Committed credential authorization evidence missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state
+                def initial_write_state():
+                    value = sql("""SELECT json_build_object('request',w.request_id,'started_at',w.started_at,
+ 'started_session_id',w.started_session_id,'observed_at',w.observed_at,'observed_session_id',w.observed_session_id,
+ 'credential_id',w.provider_credential_id)
+ FROM control.initial_credential_writes w JOIN control.credential_setup_authorizations t ON t.request_id=w.request_id
+ WHERE w.request_id=:'stage_request' AND w.started_session_id=:'session' AND w.observed_session_id=:'session'
+ AND w.started_at>=t.claimed_at AND w.observed_at<t.expires_at AND w.provider_credential_id IS NOT NULL
+ AND (SELECT count(*) FROM control.initial_credential_writes)=1;""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
+                    if not value:
+                        raise RuntimeError('Committed initial credential observation missing')
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.

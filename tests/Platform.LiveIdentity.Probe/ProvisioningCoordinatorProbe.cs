@@ -140,7 +140,7 @@ internal static class ProvisioningCoordinatorProbe
         using var wrongTicket = new CredentialSetupTicket(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         static IResult CredentialResult(CredentialSetupOutcome outcome) => outcome switch
         {
-            CredentialSetupOutcome.Issued or CredentialSetupOutcome.Claimed => Results.NoContent(),
+            CredentialSetupOutcome.Issued or CredentialSetupOutcome.Claimed or CredentialSetupOutcome.PasswordObserved => Results.NoContent(),
             CredentialSetupOutcome.Unavailable => Results.StatusCode(503),
             CredentialSetupOutcome.Conflict => Results.StatusCode(409),
             _ => Results.StatusCode(403)
@@ -180,6 +180,16 @@ internal static class ProvisioningCoordinatorProbe
             CredentialResult(await credentialSetup.ClaimAsync(context, stageRequest, organization,
                 ticket ?? throw new InvalidOperationException("Missing fixture ticket."), context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        void PasswordRoute(string route, VerifiedCredentialSetup service, bool wrong = false)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                CredentialResult(await service.WriteInitialPasswordAsync(context, stageRequest, organization,
+                    wrong ? wrongTicket : ticket ?? throw new InvalidOperationException("Missing fixture ticket."),
+                    context.RequestAborted)))).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        PasswordRoute("/password-write", credentialSetup);
+        PasswordRoute("/password-wrong-ticket", credentialSetup, true);
+        PasswordRoute("/password-unavailable", unavailableCredentialSetup);
         await app.StartAsync();
         try
         {
@@ -263,6 +273,7 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/credential-unavailable", actorToken, HttpStatusCode.ServiceUnavailable);
                     await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/credential-issue", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/password-write", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/credential-claim", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
@@ -270,10 +281,17 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/credential-claim", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: verified single-use credential setup authorization issued and claimed without password, delivery or target activation");
+                    await Expect("/password-write", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/password-wrong-ticket", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/password-unavailable", actorToken, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/password-write", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/password-write", actorToken, HttpStatusCode.Conflict);
+                    Console.WriteLine("PASS: actual initial temporary password written once and observed on exact disabled account; no delivery or activation");
                     break;
                 case "credential-retry":
-                    await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
-                    await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-issue", actorToken, HttpStatusCode.Conflict);
+                    await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Conflict);
+                    await Expect("/password-wrong-ticket", actorToken, HttpStatusCode.Conflict);
                     Console.WriteLine("PASS: committed authorization cannot be reissued after process and database restart");
                     break;
                 case "logged-out":
@@ -284,6 +302,7 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/stage-target", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/password-wrong-ticket", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: actual provider logout denies reservation retry and new request");
                     break;
                 default: throw new InvalidOperationException("Unknown coordinator stage.");

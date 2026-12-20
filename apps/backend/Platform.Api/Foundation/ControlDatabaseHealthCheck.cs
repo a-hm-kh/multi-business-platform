@@ -49,7 +49,9 @@ internal sealed class ControlDatabaseHealthCheck : IHealthCheck
             m.Name == "verified_provider_staging", cancellationToken);
         var credentialSetupVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 17 &&
             m.Name == "credential_setup_authorization", cancellationToken);
-        if (!credentialSetupVersion || !providerStagingVersion || !cancellationVersion || !reservationVersion || !activationVersion || !sessionApprovalVersion || !boundEnrollmentVersion || !enrollmentVersion || !version || !identityVersion || !externalVersion || !bindingVersion || !lifecycleVersion || !logoutVersion || !scopeVersion || !continuousVersion || !receiptVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
+        var initialCredentialVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 18 &&
+            m.Name == "initial_credential_write", cancellationToken);
+        if (!initialCredentialVersion || !credentialSetupVersion || !providerStagingVersion || !cancellationVersion || !reservationVersion || !activationVersion || !sessionApprovalVersion || !boundEnrollmentVersion || !enrollmentVersion || !version || !identityVersion || !externalVersion || !bindingVersion || !lifecycleVersion || !logoutVersion || !scopeVersion || !continuousVersion || !receiptVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
         // Verify read permissions and table/column mappings without returning registry data.
         await db.Organizations.Take(1).ToListAsync(cancellationToken);
         await db.TenantDatabases.Take(1).ToListAsync(cancellationToken);
