@@ -19,6 +19,7 @@ import uuid
 from live_identity_login import verify_live_login, verify_live_enrollment
 from provider_renewal_boundary import verify_provider_boundary
 from live_provider_logout import verify_live_logout
+from enrollment_mfa_fixture import configure_mfa_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -124,7 +125,7 @@ def main():
             'serviceAccountsEnabled': False, 'fullScopeAllowed': False,
             'redirectUris': [], 'webOrigins': []
         })
-        fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
+        # Apply the MFA flow after copying the independent renewal realm below.
         # A separate, disposable realm accelerates the real absolute timeout.
         # Neither the business realm nor deployed configuration is modified.
         renewal_subject = str(uuid.uuid4())
@@ -142,6 +143,8 @@ def main():
                                  email=renewal_user + '@example.invalid',
                                  credentials=[{'type': 'password', 'value': renewal_password, 'temporary': False}])]
         (fixture_path.parent / 'renewal-fixture-realm.json').write_text(json.dumps(renewal), encoding='utf-8')
+        otp_secret = configure_mfa_fixture(fixture, fixture['users'][1])
+        fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
         shutil.copy2(ROOT / 'tests/identity-fixtures/logout_receiver.py', work)
         override = work / 'logout.override.yaml'
         override.write_text("""services:
@@ -168,7 +171,7 @@ def main():
                                     capture_output=True, text=True, timeout=timeout)
             if check and result.returncode:
                 error = result.stderr
-                for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret]:
+                for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -245,7 +248,7 @@ def main():
             verify_live_logout(business, base, username, password, subject, ROOT, 'http://' + address, introspection_secret)
             # The enrollment logout emits another backchannel event; run it
             # after the dedicated receiver test so its queue cannot contaminate that test.
-            verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT, introspection_secret)
+            verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT, introspection_secret, otp_secret)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
