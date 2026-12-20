@@ -132,7 +132,7 @@ def verify_live_login(metadata, base, user, password, subject, root, suspend_ins
         part = token.split('.')[1]
         claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
         require(all(type(claims.get(k)) is int for k in ('auth_time','iat','exp')), 'Missing numeric time claims')
-        require(0 < claims['exp'] - claims['iat'] <= 300 and claims['auth_time'] <= claims['iat'],
+        require(0 < claims['exp'] - claims['iat'] <= 300 and claims['auth_time'] <= claims['iat'] < claims['auth_time'] + 43200,
                 'Unexpected provider token lifetime')
         return claims['auth_time']
 
