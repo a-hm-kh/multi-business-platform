@@ -1,0 +1,89 @@
+using System.Net;
+using System.Net.Http.Headers;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Platform.Api.Modules.Authentication;
+using Platform.Api.Modules.Identity;
+using Platform.Api.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+
+namespace Platform.LiveIdentity.Probe;
+
+internal static class EnrollmentProbe
+{
+    internal static async Task RunAsync()
+    {
+        static string Required(string name) => Environment.GetEnvironmentVariable(name)
+            ?? throw new InvalidOperationException("Missing enrollment probe configuration.");
+
+        var target = new ApprovedEnrollmentTarget(Guid.Parse(Required("PROBE_ENROLLMENT_REQUEST")),
+            Guid.Parse(Required("PROBE_EXPECTED_ORGANIZATION")), Required("PROBE_AUTHORITY"),
+            Required("PROBE_EXPECTED_SUBJECT"));
+        var writer = new VerifiedEnrollmentWriter(Required("PROBE_ENROLLMENT_CONNECTION"));
+        var other = target with { OrganizationId = Guid.Parse(Required("PROBE_OTHER_ORGANIZATION")) };
+        var connection = ControlConnection.Validate(Required("PROBE_CONTROL_CONNECTION"));
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            EnvironmentName = "Development", Args = Array.Empty<string>()
+        });
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddCustomerBearerAuthentication(target.Issuer);
+        builder.Services.AddDbContext<ControlDbContext>(options =>
+            options.UseNpgsql(connection).UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking));
+        builder.Services.AddScoped<ExternalAccountResolver>();
+        await using var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        // These fixed targets are trusted test fixtures, not HTTP inputs.
+        app.MapPost("/stage", async (HttpContext context) =>
+        {
+            var id = await writer.StageAsync(context.User, target, context.RequestAborted);
+            return id is Guid account ? Results.Json(account) : Results.StatusCode(403);
+        }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/wrong-org", async (HttpContext context) =>
+        {
+            var id = await writer.StageAsync(context.User, other, context.RequestAborted);
+            return id is null ? Results.StatusCode(403) : Results.StatusCode(500);
+        }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapGet("/eligible", async (HttpContext context, ExternalAccountResolver resolver) =>
+            await resolver.ResolveAsync(context.User, context.RequestAborted) is null
+                ? Results.StatusCode(403) : Results.StatusCode(500))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        await app.StartAsync();
+        try
+        {
+            var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()
+                ?? throw new InvalidOperationException("No listener.");
+            using var client = new HttpClient(new HttpClientHandler { UseProxy = false })
+            {
+                BaseAddress = new Uri(addresses.Addresses.Single()), Timeout = TimeSpan.FromSeconds(30)
+            };
+            async Task<Guid?> Expect(HttpMethod method, string path, string? token, HttpStatusCode expected)
+            {
+                using var request = new HttpRequestMessage(method, path);
+                if (token is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                using var response = await client.SendAsync(request);
+                if (response.StatusCode != expected)
+                    throw new InvalidOperationException($"Unexpected enrollment probe status: {(int)response.StatusCode}.");
+                return expected == HttpStatusCode.OK
+                    ? await response.Content.ReadFromJsonAsync<Guid>() : null;
+            }
+            var access = Required("PROBE_ACCESS_TOKEN");
+            var parts = access.Split('.');
+            parts[2] = (parts[2][0] == 'A' ? "B" : "A") + parts[2][1..];
+            await Expect(HttpMethod.Post, "/stage", null, HttpStatusCode.Unauthorized);
+            await Expect(HttpMethod.Post, "/stage", Required("PROBE_ID_TOKEN"), HttpStatusCode.Unauthorized);
+            await Expect(HttpMethod.Post, "/stage", string.Join('.', parts), HttpStatusCode.Unauthorized);
+            await Expect(HttpMethod.Post, "/stage", Required("PROBE_OTHER_ACCESS_TOKEN"), HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/wrong-org", access, HttpStatusCode.Forbidden);
+            var first = await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.OK);
+            var repeat = await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.OK);
+            if (first is null || first == Guid.Empty || first != repeat)
+                throw new InvalidOperationException("Enrollment exact retry mismatch.");
+            await Expect(HttpMethod.Get, "/eligible", access, HttpStatusCode.Forbidden);
+            Console.WriteLine("PASS: verified live enrollment target, invalid tokens and wrong subject/organization refused; exact retry and inactive denial");
+        }
+        finally { await app.StopAsync(); }
+    }
+}
