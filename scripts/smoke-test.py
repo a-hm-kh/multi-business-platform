@@ -249,6 +249,23 @@ def provider_reservation_checks():
     print('PASS: durable provider reservation and atomic subject binding, exact retry, no deadline extension, conflict and revoked actor denial, scoped privileges')
 
 
+def provider_reservation_cancellation_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=15")
+    assert result.returncode == 0 and result.stdout.strip() == 'provider_reservation_cancellation'
+    fixture = (ROOT / 'database/platform/tests/provider_reservation_cancellation.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Reservation cancellation fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Cancellation fixture rollback failed'
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_cancel_reservation_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0', 'Cancellation fixture role survived rollback'
+    print('PASS: irreversible unbound and bound reservation cancellation, exact audit retry, expired/staged boundaries and scoped privileges')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -281,6 +298,7 @@ def main():
     approved_enrollment_checks()
     controlled_activation_checks()
     provider_reservation_checks()
+    provider_reservation_cancellation_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
