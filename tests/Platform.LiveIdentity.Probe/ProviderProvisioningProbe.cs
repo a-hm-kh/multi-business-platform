@@ -25,7 +25,7 @@ internal static class ProviderProvisioningProbe
         Require(rejected.State == ProviderProvisioningState.Unavailable && rejected.Subject is null, "Invalid service credential accepted.");
         var first = await provider.CreateDisabledAsync(reservation, ct);
         Require(first.State == ProviderProvisioningState.Disabled && first.Subject is not null,
-            "Disabled provider creation failed: " + first.State);
+            "Disabled provider creation failed: " + first.State + " stage=" + (first.DiagnosticStage ?? "none") + " status=" + (first.HttpStatus ?? 0));
         var repeat = await provider.CreateDisabledAsync(reservation, ct);
         Require(repeat == first, "Provider retry changed subject.");
         var refused = await provider.CreateDisabledAsync(conflict, ct);
