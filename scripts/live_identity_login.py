@@ -215,7 +215,7 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
             if result.returncode:
                 # Report only fixed route names and numeric statuses, not raw stderr.
                 import re
-                match = re.search(r'Unexpected enrollment probe status: (/(?:stage|wrong-org|eligible|approve|approve-wrong-org|approve-unavailable|approve-after-logout)) (\d{3}); expected (\d{3})\.', result.stderr)
+                match = re.search(r'Unexpected enrollment probe status: (/(?:stage|wrong-org|eligible|approve|approve-wrong-org|approve-unavailable|approve-after-logout|approve-low-mfa)) (\d{3}); expected (\d{3})\.', result.stderr)
                 detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
                 raise RuntimeError('Live enrollment probe failed at ' + stage + ' (exit ' + str(result.returncode) + ')' + detail)
             return result.stdout
