@@ -39,10 +39,15 @@ def configure_mfa_fixture(realm, actor):
             execution('conditional-level-of-authentication', 10, 'fixture-level-2'),
             execution('auth-otp-form', 20)])]
     realm['browserFlow'] = 'fixture step-up browser'
-    # Random per-run seed, only inside the disposable realm and test harness.
+    return add_fixture_otp(actor)
+
+
+def add_fixture_otp(actor):
+    # Independent random seed and credential ID per disposable actor. Never
+    # reuse a previously consumed TOTP or relax provider replay protection.
     secret = secrets.token_hex(20)
     actor['credentials'].append({
-        'id': 'fixture-otp', 'type': 'otp', 'userLabel': 'Disposable integration OTP',
+        'id': 'fixture-otp-' + actor['id'], 'type': 'otp', 'userLabel': 'Disposable integration OTP',
         'secretData': json.dumps({'value': secret}),
         'credentialData': json.dumps({'digits': 6, 'counter': 0, 'period': 30,
                                       'algorithm': 'HmacSHA1', 'subType': 'totp'})})
