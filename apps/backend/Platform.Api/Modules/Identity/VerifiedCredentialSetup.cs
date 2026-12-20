@@ -151,6 +151,41 @@ internal sealed class VerifiedCredentialSetup
         ExecuteHandoffAsync(context, request, organization, SHA256.HashData(returnedChallenge.Bytes),
             false, cancellationToken);
 
+    // Independent second-person attestation is not a recipient login or
+    // proof of identity. The verifier must independently check the recipient.
+    internal async Task<CredentialSetupOutcome> AttestHandoffAsync(HttpContext context, Guid request,
+        Guid organization, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (request == Guid.Empty || organization == Guid.Empty) return CredentialSetupOutcome.Denied;
+            var (gate, actor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (actor is null) return Map(gate);
+            if (actor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var lookup = await QueryAsync("SELECT control.resolve_independent_handoff_nonce(@request,@org,@issuer,@subject,@sid)",
+                request, organization, actor, null, null, null, cancellationToken);
+            if (lookup is DBNull) return CredentialSetupOutcome.Denied;
+            if (lookup is not Guid nonce || nonce == Guid.Empty)
+                throw new InvalidOperationException("Unexpected independent handoff lookup result.");
+            var observation = await provisioner.InspectInitialPasswordAsync(new(organization, request, nonce), cancellationToken);
+            if (observation.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (observation.State != ProviderProvisioningState.InitialPasswordObserved ||
+                !Guid.TryParseExact(observation.Subject, "D", out var subject) || subject == Guid.Empty ||
+                observation.CredentialId is not Guid credential || credential == Guid.Empty)
+                return CredentialSetupOutcome.Conflict;
+            var (finalGate, finalActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (finalActor is null) return Map(finalGate);
+            if (finalActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var result = await QueryAsync(
+                "SELECT control.attest_independent_handoff(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@credential)",
+                request, organization, finalActor, nonce, subject, null, cancellationToken, credential);
+            if (result is not bool accepted) throw new InvalidOperationException("Unexpected independent handoff result.");
+            return accepted ? CredentialSetupOutcome.Claimed : CredentialSetupOutcome.Denied;
+        }
+        catch (NpgsqlException) { return CredentialSetupOutcome.Unavailable; }
+        catch (TimeoutException) { return CredentialSetupOutcome.Unavailable; }
+    }
+
     private async Task<CredentialSetupOutcome> ExecuteHandoffAsync(HttpContext context, Guid request, Guid organization,
         byte[] digest, bool issue, CancellationToken cancellationToken)
     {
@@ -237,12 +272,12 @@ internal sealed class VerifiedCredentialSetup
         command.Parameters.AddWithValue("issuer", NpgsqlDbType.Text, actor.Issuer);
         command.Parameters.AddWithValue("subject", NpgsqlDbType.Text, actor.Subject);
         command.Parameters.AddWithValue("sid", NpgsqlDbType.Text, actor.ProviderSessionId);
-        if (nonce is Guid n && subject is Guid s && digest is not null)
+        if (nonce is Guid n && subject is Guid s)
         {
             command.Parameters.AddWithValue("nonce", NpgsqlDbType.Uuid, n);
             command.Parameters.AddWithValue("providerSubject", NpgsqlDbType.Uuid, s);
-            command.Parameters.AddWithValue("digest", NpgsqlDbType.Bytea, digest);
         }
+        if (digest is not null) command.Parameters.AddWithValue("digest", NpgsqlDbType.Bytea, digest);
         if (credential is Guid id) command.Parameters.AddWithValue("credential", NpgsqlDbType.Uuid, id);
         var result = await command.ExecuteScalarAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);

@@ -221,6 +221,16 @@ internal static class ProvisioningCoordinatorProbe
         app.MapPost("/handoff-wrong-proof", (Func<HttpContext, Task<IResult>>)(async context =>
             CredentialResult(await credentialSetup.ConfirmHandoffAsync(context, stageRequest, organization, wrongTicket, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        void WitnessRoute(string route, Guid request, Guid org, VerifiedCredentialSetup service)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                CredentialResult(await service.AttestHandoffAsync(context, request, org, context.RequestAborted))))
+                .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        WitnessRoute("/witness", stageRequest, organization, credentialSetup);
+        WitnessRoute("/witness-wrong-org", stageRequest, other, credentialSetup);
+        WitnessRoute("/witness-cancelled", requestId, organization, credentialSetup);
+        WitnessRoute("/witness-unavailable", stageRequest, organization, unavailableCredentialSetup);
         await app.StartAsync();
         try
         {
@@ -339,6 +349,26 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/handoff-issue", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/handoff-wrong-proof", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: committed authorization cannot be reissued after process and database restart");
+                    break;
+                case "witness":
+                    var witnessToken = Required("PROBE_WITNESS_TOKEN");
+                    await Expect("/witness", null, HttpStatusCode.Unauthorized);
+                    await Expect("/witness", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/witness", Required("PROBE_WITNESS_LOW_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/witness-wrong-org", witnessToken, HttpStatusCode.Forbidden);
+                    await Expect("/witness-cancelled", witnessToken, HttpStatusCode.Forbidden);
+                    await Expect("/witness-unavailable", witnessToken, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/witness", witnessToken, HttpStatusCode.NoContent);
+                    await Expect("/witness", witnessToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: distinct scoped MFA witness attests exact handoff once; original actor cannot self-attest");
+                    break;
+                case "witness-retry":
+                    await Expect("/witness", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: independent attestation cannot be replayed after database restart");
+                    break;
+                case "witness-logged-out":
+                    await Expect("/witness", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: actual witness provider logout denies attestation");
                     break;
                 case "logged-out":
                     await Expect("/provision", actorToken, HttpStatusCode.Forbidden);

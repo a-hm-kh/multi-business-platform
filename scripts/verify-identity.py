@@ -155,6 +155,14 @@ def main():
                                  credentials=[{'type': 'password', 'value': coordinator_password, 'temporary': False}])
         coordinator_otp = add_fixture_otp(coordinator_actor)
         fixture['users'].append(coordinator_actor)
+        witness_subject = str(uuid.uuid4())
+        witness_user = 'fixture-' + uuid.uuid4().hex[:12]
+        witness_password = secrets.token_hex(32)
+        witness_actor = dict(fixture['users'][0], id=witness_subject, username=witness_user,
+                             email=witness_user + '@example.invalid',
+                             credentials=[{'type': 'password', 'value': witness_password, 'temporary': False}])
+        witness_otp = add_fixture_otp(witness_actor)
+        fixture['users'].append(witness_actor)
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
         shutil.copy2(ROOT / 'tests/identity-fixtures/logout_receiver.py', work)
         override = work / 'logout.override.yaml'
@@ -183,7 +191,7 @@ def main():
             if check and result.returncode:
                 error = result.stderr
                 for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret,
-                               coordinator_password, coordinator_otp]:
+                               coordinator_password, coordinator_otp, witness_password, witness_otp]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -280,7 +288,8 @@ def main():
             verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT, introspection_secret, otp_secret)
             verify_provider_provisioning(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT, business,
                                          coordinator_user, coordinator_password, coordinator_subject,
-                                         coordinator_otp, introspection_secret)
+                                         coordinator_otp, introspection_secret, witness_user, witness_password,
+                                         witness_subject, witness_otp)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')

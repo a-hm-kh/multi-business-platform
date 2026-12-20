@@ -53,7 +53,9 @@ internal sealed class ControlDatabaseHealthCheck : IHealthCheck
             m.Name == "initial_credential_write", cancellationToken);
         var handoffVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 19 &&
             m.Name == "recipient_handoff_challenge", cancellationToken);
-        if (!handoffVersion || !initialCredentialVersion || !credentialSetupVersion || !providerStagingVersion || !cancellationVersion || !reservationVersion || !activationVersion || !sessionApprovalVersion || !boundEnrollmentVersion || !enrollmentVersion || !version || !identityVersion || !externalVersion || !bindingVersion || !lifecycleVersion || !logoutVersion || !scopeVersion || !continuousVersion || !receiptVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
+        var independentHandoffVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 20 &&
+            m.Name == "independent_handoff_attestation", cancellationToken);
+        if (!independentHandoffVersion || !handoffVersion || !initialCredentialVersion || !credentialSetupVersion || !providerStagingVersion || !cancellationVersion || !reservationVersion || !activationVersion || !sessionApprovalVersion || !boundEnrollmentVersion || !enrollmentVersion || !version || !identityVersion || !externalVersion || !bindingVersion || !lifecycleVersion || !logoutVersion || !scopeVersion || !continuousVersion || !receiptVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
         // Verify read permissions and table/column mappings without returning registry data.
         await db.Organizations.Take(1).ToListAsync(cancellationToken);
         await db.TenantDatabases.Take(1).ToListAsync(cancellationToken);
