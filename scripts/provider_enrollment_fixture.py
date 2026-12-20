@@ -54,7 +54,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
 
     def admin_json(path):
         status, payload = request('GET', realm + path, admin)
-        require(status == 200, 'Fixture administration lookup failed')
+        require(status == 200, 'Fixture administration lookup failed: HTTP ' + str(status))
         return json.loads(payload)
 
     def put(path, fields):
