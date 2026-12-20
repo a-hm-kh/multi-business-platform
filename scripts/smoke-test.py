@@ -188,6 +188,23 @@ def provider_logout_receipt_checks():
     print('PASS: synthetic receipt history removal preserves denial barriers, revoked sessions and audit; replay safe in rollback fixture')
 
 
+def approved_enrollment_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=10")
+    assert result.returncode == 0 and result.stdout.strip() == 'approved_enrollment'
+    result = runtime_sql('SELECT count(*) FROM control.approved_enrollments')
+    assert result.returncode != 0 and '42501' in result.stderr, 'Runtime enrollment audit access unexpectedly permitted'
+    fixture = (ROOT / 'database/platform/tests/approved_enrollment.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Enrollment fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Enrollment fixture rollback failed'
+    print('PASS: approved enrollment staging, exact retry, organization isolation, expiry/cancellation, inactive session denial and scoped privileges')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -217,6 +234,7 @@ def main():
     verify_logout_barrier(ROOT)
     organization_account_policy_checks()
     provider_logout_receipt_checks()
+    approved_enrollment_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
