@@ -22,9 +22,9 @@ BEGIN
  INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(actor,org,true),(other_actor,org,true),(foreign_actor,foreign_org,true);
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'actor',actor,true),(iss,existing_subject::text,other_actor,true),(iss,'foreign-actor',foreign_actor,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,org),(foreign_actor,foreign_org);
- actor_session:=control.issue_customer_session(iss,'actor','device',org);
- IF actor_session IS NULL OR control.issue_customer_session(iss,existing_subject::text,'device',org) IS NULL
- OR control.issue_customer_session(iss,'foreign-actor','device',foreign_org) IS NULL THEN RAISE EXCEPTION 'Reservation actor fixture failed'; END IF;
+ actor_session:=control.issue_customer_session(iss,'actor','device',org, date_trunc('second',transaction_timestamp()));
+ IF actor_session IS NULL OR control.issue_customer_session(iss,existing_subject::text,'device',org, date_trunc('second',transaction_timestamp())) IS NULL
+ OR control.issue_customer_session(iss,'foreign-actor','device',foreign_org, date_trunc('second',transaction_timestamp())) IS NULL THEN RAISE EXCEPTION 'Reservation actor fixture failed'; END IF;
  IF NOT control.approve_customer_enrollment(legacy,org,iss,'actor','device',iss,'legacy-subject') THEN RAISE EXCEPTION 'Existing approval fixture failed'; END IF;
  IF has_function_privilege('platform_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE')
  OR has_function_privilege('platform_enrollment_writer','control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE')
