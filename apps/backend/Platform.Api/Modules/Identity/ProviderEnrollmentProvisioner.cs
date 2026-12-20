@@ -23,6 +23,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
 {
     internal const string ClientId = "platform-enrollment-provisioner";
     private readonly string origin;
+    internal string Authority { get; }
     private readonly AuthenticationHeaderValue authorization;
     private readonly HttpClient client;
 
@@ -35,6 +36,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             secret.Length is < 32 or > 512 ||
             secret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.' or '~')))
             throw new InvalidOperationException("Invalid development provisioning configuration.");
+        Authority = authority;
         origin = uri.GetLeftPart(UriPartial.Authority);
         authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(
             Encoding.ASCII.GetBytes(ClientId + ":" + secret)));
