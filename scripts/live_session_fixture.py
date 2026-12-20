@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -107,6 +107,14 @@ COMMIT;
             }
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
+                actor_part = enrollment_actor_token.split('.')[1]
+                actor_claims = json.loads(base64.urlsafe_b64decode(actor_part + '=' * (-len(actor_part) % 4)))
+                if actor_claims.get('iss') != issuer or actor_claims.get('sub') == subject:
+                    raise RuntimeError('Invalid fixture approver identity')
+                # Decoded values solely seed the fixture; the C# adapter consumes verified claims.
+                actor_subject = str(uuid.UUID(actor_claims['sub']))
+                actor_sid = str(uuid.UUID(actor_claims['sid']))
+                approval_password = secrets.token_hex(32)
                 enrollment_password = secrets.token_hex(32)
                 enrollment_request = str(uuid.uuid4())
                 actor = str(uuid.uuid4())
@@ -117,30 +125,40 @@ CREATE ROLE platform_enrollment_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROL
 GRANT CONNECT ON DATABASE platform_control TO platform_enrollment_runtime;
 GRANT USAGE ON SCHEMA control TO platform_enrollment_runtime;
 GRANT EXECUTE ON FUNCTION control.stage_customer_enrollment(uuid,uuid,text,text) TO platform_enrollment_runtime;
+CREATE ROLE platform_enrollment_approval_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{approval_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_enrollment_approval_runtime;
+GRANT USAGE ON SCHEMA control TO platform_enrollment_approval_runtime;
+GRANT EXECUTE ON FUNCTION control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text) TO platform_enrollment_approval_runtime;
 COMMIT;""")
                 sql("""
 INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
 VALUES (:'org','Enrollment fixture A','restaurant','active','USD','UTC','en'),
        (:'other_org','Enrollment fixture B','restaurant','active','USD','UTC','en');
 """)
-                # The approval is deliberately seeded by trusted fixture setup;
-                # real actor authorization is not part of this test.
+                # Seed only the actor grant and local session, not the approval.
                 sql(f"""
 INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES ('{actor}',:'org',true);
 INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES ('{actor}',:'org',true);
 INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES ('{actor}',:'org');
+INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES (:'issuer','{actor_subject}','{actor}',true);
 """)
-                if sql(f"SELECT control.approve_customer_enrollment('{enrollment_request}', :'org', '{actor}', :'issuer', :'subject');") != 't':
-                    raise RuntimeError('Fixture approval failed')
+                if sql(f"SELECT control.issue_customer_session(:'issuer','{actor_subject}','{actor_sid}',:'org') IS NOT NULL;") != 't':
+                    raise RuntimeError('Fixture approver session failed')
                 privileges = sql("""SELECT
 has_function_privilege('platform_enrollment_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
-has_function_privilege('platform_enrollment_runtime','control.approve_customer_enrollment(uuid,uuid,uuid,text,text)','EXECUTE'),
-has_function_privilege('platform_enrollment_runtime','control.cancel_customer_enrollment(uuid,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_enrollment_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
+has_function_privilege('platform_enrollment_runtime','control.cancel_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
 has_table_privilege('platform_enrollment_runtime','control.approved_enrollments','SELECT'),
-has_table_privilege('platform_enrollment_runtime','control.identity_accounts','UPDATE');""")
-                if privileges != 't|f|f|f|f|f':
+has_table_privilege('platform_enrollment_runtime','control.identity_accounts','UPDATE'),
+has_function_privilege('platform_enrollment_approval_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
+has_function_privilege('platform_enrollment_approval_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
+has_function_privilege('platform_enrollment_approval_runtime','control.cancel_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
+has_table_privilege('platform_enrollment_approval_runtime','control.approved_enrollments','UPDATE');""")
+                if privileges != 't|f|f|f|f|f|t|f|f|f':
                     raise RuntimeError('Enrollment runtime privilege isolation failed')
+                config['PROBE_APPROVAL_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_enrollment_approval_runtime;Password={approval_password};SSL Mode=Disable')
                 config['PROBE_ENROLLMENT_REQUEST'] = enrollment_request
                 config['PROBE_ENROLLMENT_CONNECTION'] = (
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_enrollment_runtime;Password={enrollment_password};SSL Mode=Disable')
@@ -150,11 +168,11 @@ has_table_privilege('platform_enrollment_runtime','control.identity_accounts','U
 (SELECT count(*) FROM control.identity_accounts),
 (SELECT count(*) FROM control.organization_memberships WHERE organization_id=:'org' AND NOT is_active),
 (SELECT count(*) FROM control.external_identities WHERE issuer=:'issuer' AND subject=:'subject' AND NOT is_active),
-(SELECT count(*) FROM control.approved_enrollments WHERE organization_id=:'org' AND staged_at IS NOT NULL),
+(SELECT count(*) FROM control.approved_enrollments r JOIN control.customer_sessions s ON s.id=r.approved_session_id AND s.account_id=r.approved_by WHERE r.organization_id=:'org' AND r.staged_at IS NOT NULL),
 (SELECT count(*) FROM control.customer_sessions);""")
-                if counts != '1|2|1|1|1|0':
+                if counts != '1|2|1|1|1|1':
                     raise RuntimeError('Live enrollment staging state mismatch')
-                print('PASS: live enrollment persisted one inactive account and no session with isolated writer', flush=True)
+                print('PASS: live enrollment persisted one inactive account and no session for it with isolated writers', flush=True)
                 return
             if with_receipt_writer:
                 # The login role exists only inside this uniquely named disposable
