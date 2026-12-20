@@ -1,0 +1,185 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+
+namespace Platform.Api.Modules.Identity;
+
+internal enum ProviderProvisioningState { Disabled, Conflict, Unavailable }
+internal sealed record ProviderProvisioningResult(ProviderProvisioningState State, string? Subject = null,
+    string? DiagnosticStage = null, int? HttpStatus = null);
+// Fixed stage and numeric HTTP status only; never expose tokens or response bodies.
+
+// Server-owned reservation identity. Ownership nonce must be generated once and
+// persisted by a trusted future coordinator before calling the provider.
+internal sealed record ProviderEnrollmentReservation(Guid OrganizationId, Guid RequestId, Guid OwnershipNonce)
+{
+    internal string Username => $"enroll-{OrganizationId:N}-{RequestId:N}";
+}
+
+// Loopback development prerequisite only. No user-supplied identity, password,
+// enable, update or delete API; no production service account is provisioned.
+internal sealed class ProviderEnrollmentProvisioner : IDisposable
+{
+    internal const string ClientId = "platform-enrollment-provisioner";
+    private readonly string origin;
+    private readonly AuthenticationHeaderValue authorization;
+    private readonly HttpClient client;
+
+    internal ProviderEnrollmentProvisioner(string authority, string secret)
+    {
+        if (!Uri.TryCreate(authority, UriKind.Absolute, out var uri) ||
+            uri.Scheme != "http" || uri.Host != "127.0.0.1" ||
+            uri.AbsolutePath != "/realms/business" || uri.UserInfo.Length != 0 ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0 || authority.EndsWith('/') ||
+            secret.Length is < 32 or > 512 ||
+            secret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.' or '~')))
+            throw new InvalidOperationException("Invalid development provisioning configuration.");
+        origin = uri.GetLeftPart(UriPartial.Authority);
+        authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(
+            Encoding.ASCII.GetBytes(ClientId + ":" + secret)));
+        client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+        {
+            Timeout = TimeSpan.FromSeconds(10),
+            MaxResponseContentBufferSize = 65536
+        };
+    }
+
+    internal async Task<ProviderProvisioningResult> CreateDisabledAsync(ProviderEnrollmentReservation reservation,
+        CancellationToken cancellationToken)
+    {
+        if (reservation.OrganizationId == Guid.Empty || reservation.RequestId == Guid.Empty ||
+            reservation.OwnershipNonce == Guid.Empty)
+            return new(ProviderProvisioningState.Conflict);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        var stage = "token";
+        try
+        {
+            using var login = new HttpRequestMessage(HttpMethod.Post, origin + "/realms/business/protocol/openid-connect/token");
+            login.Headers.Authorization = authorization;
+            login.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "client_credentials", ["scope"] = "kc-admin-api"
+            });
+            using var response = await client.SendAsync(login, deadline.Token);
+            if (response.StatusCode != HttpStatusCode.OK) return Unavailable(stage, response.StatusCode);
+            using var tokenDoc = await ReadJsonAsync(response, deadline.Token);
+            if (!ReadString(tokenDoc.RootElement, "access_token", out var token) || token.Length > 16384 ||
+                !ReadString(tokenDoc.RootElement, "token_type", out var type) || type != "Bearer")
+                return Unavailable("token-format");
+
+            stage = "initial-lookup";
+            var existing = await LookupAsync(reservation, token, deadline.Token);
+            if (existing is not null) return existing;
+            stage = "create";
+            using var create = Request(HttpMethod.Post, "/users", token);
+            // Buffer the small, fixed JSON representation so POST has a known content length.
+            create.Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                username = reservation.Username,
+                enabled = false,
+                attributes = new Dictionary<string, string[]>
+                {
+                    ["platformEnrollmentOwner"] = [reservation.OwnershipNonce.ToString("N")],
+                    ["platformEnrollmentOrganization"] = [reservation.OrganizationId.ToString("N")]
+                }
+            }), Encoding.UTF8, "application/json");
+            using var created = await client.SendAsync(create, deadline.Token);
+            if (created.StatusCode is not (HttpStatusCode.Created or HttpStatusCode.Conflict))
+                return Unavailable(stage, created.StatusCode);
+            // Never follow a returned Location or treat a conflict as ownership.
+            // Re-read by exact reserved username and verify the full disabled state.
+            stage = "post-create-lookup";
+            return await LookupAsync(reservation, token, deadline.Token) ?? Unavailable("post-create-missing");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Unavailable(stage + "-timeout");
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or JsonException or InvalidOperationException)
+        {
+            return Unavailable(stage + (error is JsonException ? "-json" : "-transport"));
+        }
+    }
+
+    private static ProviderProvisioningResult Unavailable(string stage, HttpStatusCode? status = null) =>
+        new(ProviderProvisioningState.Unavailable, DiagnosticStage: stage, HttpStatus: status is null ? null : (int)status.Value);
+
+    private async Task<ProviderProvisioningResult?> LookupAsync(ProviderEnrollmentReservation reservation, string token,
+        CancellationToken cancellationToken)
+    {
+        using var search = Request(HttpMethod.Get, "/users?username=" + Uri.EscapeDataString(reservation.Username) +
+            "&exact=true&max=2", token);
+        using var response = await client.SendAsync(search, cancellationToken);
+        if (response.StatusCode != HttpStatusCode.OK) return Unavailable("search", response.StatusCode);
+        using var doc = await ReadJsonAsync(response, cancellationToken);
+        var users = doc.RootElement;
+        if (users.ValueKind != JsonValueKind.Array) return Unavailable("search-format");
+        if (users.GetArrayLength() == 0) return null;
+        if (users.GetArrayLength() != 1 || !ReadString(users[0], "id", out var id) ||
+            !Guid.TryParseExact(id, "D", out var subject) || subject == Guid.Empty)
+            return new(ProviderProvisioningState.Conflict);
+
+        // Fetch by verified safe ID, then check exact identity and metadata.
+        using var get = Request(HttpMethod.Get, "/users/" + id, token);
+        using var found = await client.SendAsync(get, cancellationToken);
+        if (found.StatusCode != HttpStatusCode.OK) return Unavailable("read-user", found.StatusCode);
+        using var details = await ReadJsonAsync(found, cancellationToken);
+        var user = details.RootElement;
+        if (!ReadString(user, "id", out var actualId) || actualId != id ||
+            !ReadString(user, "username", out var username) || username != reservation.Username ||
+            !SingleProperty(user, "enabled", out var enabled) || enabled.ValueKind != JsonValueKind.False ||
+            !SingleProperty(user, "attributes", out var attributes) ||
+            !ExactAttribute(attributes, "platformEnrollmentOwner", reservation.OwnershipNonce.ToString("N")) ||
+            !ExactAttribute(attributes, "platformEnrollmentOrganization", reservation.OrganizationId.ToString("N")))
+            return new(ProviderProvisioningState.Conflict);
+        using var credentials = Request(HttpMethod.Get, "/users/" + id + "/credentials", token);
+        using var credentialResponse = await client.SendAsync(credentials, cancellationToken);
+        if (credentialResponse.StatusCode != HttpStatusCode.OK) return Unavailable("read-credentials", credentialResponse.StatusCode);
+        using var credentialDoc = await ReadJsonAsync(credentialResponse, cancellationToken);
+        if (credentialDoc.RootElement.ValueKind != JsonValueKind.Array || credentialDoc.RootElement.GetArrayLength() != 0)
+            return new(ProviderProvisioningState.Conflict);
+        return new(ProviderProvisioningState.Disabled, id);
+    }
+
+    private HttpRequestMessage Request(HttpMethod method, string path, string token)
+    {
+        var request = new HttpRequestMessage(method, origin + "/admin/realms/business" + path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        return request;
+    }
+
+    private static async Task<JsonDocument> ReadJsonAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.Content.Headers.ContentType?.MediaType != "application/json")
+            throw new JsonException("Unexpected provider response type.");
+        return JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancellationToken));
+    }
+
+    private static bool SingleProperty(JsonElement obj, string name, out JsonElement value)
+    {
+        value = default;
+        if (obj.ValueKind != JsonValueKind.Object) return false;
+        var matches = obj.EnumerateObject().Where(p => p.NameEquals(name)).ToArray();
+        if (matches.Length != 1) return false;
+        value = matches[0].Value;
+        return true;
+    }
+
+    private static bool ReadString(JsonElement obj, string name, out string value)
+    {
+        value = "";
+        if (!SingleProperty(obj, name, out var element) || element.ValueKind != JsonValueKind.String) return false;
+        value = element.GetString() ?? "";
+        return value.Length > 0;
+    }
+
+    private static bool ExactAttribute(JsonElement attributes, string name, string expected) =>
+        SingleProperty(attributes, name, out var values) && values.ValueKind == JsonValueKind.Array &&
+        values.GetArrayLength() == 1 && values[0].ValueKind == JsonValueKind.String &&
+        string.Equals(values[0].GetString(), expected, StringComparison.Ordinal);
+
+    public void Dispose() => client.Dispose();
+}

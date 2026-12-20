@@ -20,6 +20,7 @@ from live_identity_login import verify_live_login, verify_live_enrollment
 from provider_renewal_boundary import verify_provider_boundary
 from live_provider_logout import verify_live_logout
 from enrollment_mfa_fixture import configure_mfa_fixture
+from provider_enrollment_fixture import verify_provider_provisioning
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -249,6 +250,7 @@ def main():
             # The enrollment logout emits another backchannel event; run it
             # after the dedicated receiver test so its queue cannot contaminate that test.
             verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT, introspection_secret, otp_secret)
+            verify_provider_provisioning(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')

@@ -9,6 +9,12 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["provision-enrollment"])
+{
+    await Platform.LiveIdentity.Probe.ProviderProvisioningProbe.RunAsync();
+    return;
+}
+
 if (args is ["enrollment"])
 {
     await Platform.LiveIdentity.Probe.EnrollmentProbe.RunAsync();
