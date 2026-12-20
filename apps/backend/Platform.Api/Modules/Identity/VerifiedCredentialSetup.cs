@@ -287,6 +287,48 @@ internal sealed class VerifiedCredentialSetup
         catch (TimeoutException) { return CredentialSetupOutcome.Unavailable; }
     }
 
+    // The target bearer is independently validated by the normal middleware.
+    // No target MFA requirement is inferred here: this is login evidence only.
+    // Never use historical evidence alone to grant activation or business access.
+    internal async Task<CredentialSetupOutcome> RecordTargetLoginAsync(HttpContext context, Guid request,
+        Guid organization, CancellationToken cancellationToken)
+    {
+        if (request == Guid.Empty || organization == Guid.Empty) return CredentialSetupOutcome.Denied;
+        var actor = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
+        if (actor is null || actor.Issuer != provisioner.Authority ||
+            !System.Net.Http.Headers.AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization.ToString(), out var header) ||
+            !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(header.Parameter))
+            return CredentialSetupOutcome.Denied;
+        var now = DateTimeOffset.UtcNow;
+        if (actor.AuthenticatedAt > now || now - actor.AuthenticatedAt >= TimeSpan.FromMinutes(5))
+            return CredentialSetupOutcome.Denied;
+        try
+        {
+            var state = await actorProvider.CheckAsync(header.Parameter, actor, cancellationToken);
+            if (state != ProviderTokenState.Active)
+                return state == ProviderTokenState.Inactive ? CredentialSetupOutcome.Denied : CredentialSetupOutcome.Unavailable;
+            var lookup = await QueryAsync("SELECT control.resolve_verified_target_nonce(@request,@org,@issuer,@subject,@sid,@auth)",
+                request, organization, actor, null, null, null, cancellationToken, authenticationTime: true);
+            if (lookup is DBNull) return CredentialSetupOutcome.Denied;
+            if (lookup is not Guid nonce || nonce == Guid.Empty)
+                throw new InvalidOperationException("Unexpected target login lookup result.");
+            var observation = await provisioner.InspectEnabledRecipientAsync(new(organization, request, nonce), cancellationToken);
+            if (observation.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (observation.State != ProviderProvisioningState.EnabledRecipientObserved ||
+                observation.Subject != actor.Subject || observation.CredentialId is not Guid credential || credential == Guid.Empty)
+                return CredentialSetupOutcome.Conflict;
+            state = await actorProvider.CheckAsync(header.Parameter, actor, cancellationToken);
+            if (state != ProviderTokenState.Active)
+                return state == ProviderTokenState.Inactive ? CredentialSetupOutcome.Denied : CredentialSetupOutcome.Unavailable;
+            var result = await QueryAsync("SELECT control.record_verified_target_login(@request,@org,@issuer,@subject,@sid,@auth,@nonce,@credential)",
+                request, organization, actor, nonce, null, null, cancellationToken, credential, authenticationTime: true);
+            if (result is not bool recorded) throw new InvalidOperationException("Unexpected target login observation result.");
+            return recorded ? CredentialSetupOutcome.Claimed : CredentialSetupOutcome.Denied;
+        }
+        catch (NpgsqlException) { return CredentialSetupOutcome.Unavailable; }
+        catch (TimeoutException) { return CredentialSetupOutcome.Unavailable; }
+    }
+
     private async Task<CredentialSetupOutcome> ExecuteHandoffAsync(HttpContext context, Guid request, Guid organization,
         byte[] digest, bool issue, CancellationToken cancellationToken)
     {
@@ -361,7 +403,7 @@ internal sealed class VerifiedCredentialSetup
         outcome == EnrollmentApprovalOutcome.ProviderUnavailable ? CredentialSetupOutcome.Unavailable : CredentialSetupOutcome.Denied;
 
     private async Task<object?> QueryAsync(string statement, Guid request, Guid organization,
-        VerifiedExternalIdentity actor, Guid? nonce, Guid? subject, byte[]? digest, CancellationToken cancellationToken, Guid? credential = null)
+        VerifiedExternalIdentity actor, Guid? nonce, Guid? subject, byte[]? digest, CancellationToken cancellationToken, Guid? credential = null, bool authenticationTime = false)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -373,11 +415,9 @@ internal sealed class VerifiedCredentialSetup
         command.Parameters.AddWithValue("issuer", NpgsqlDbType.Text, actor.Issuer);
         command.Parameters.AddWithValue("subject", NpgsqlDbType.Text, actor.Subject);
         command.Parameters.AddWithValue("sid", NpgsqlDbType.Text, actor.ProviderSessionId);
-        if (nonce is Guid n && subject is Guid s)
-        {
-            command.Parameters.AddWithValue("nonce", NpgsqlDbType.Uuid, n);
-            command.Parameters.AddWithValue("providerSubject", NpgsqlDbType.Uuid, s);
-        }
+        if (nonce is Guid n) command.Parameters.AddWithValue("nonce", NpgsqlDbType.Uuid, n);
+        if (subject is Guid s) command.Parameters.AddWithValue("providerSubject", NpgsqlDbType.Uuid, s);
+        if (authenticationTime) command.Parameters.AddWithValue("auth", NpgsqlDbType.TimestampTz, actor.AuthenticatedAt.ToUniversalTime());
         if (digest is not null) command.Parameters.AddWithValue("digest", NpgsqlDbType.Bytea, digest);
         if (credential is Guid id) command.Parameters.AddWithValue("credential", NpgsqlDbType.Uuid, id);
         var result = await command.ExecuteScalarAsync(cancellationToken);
