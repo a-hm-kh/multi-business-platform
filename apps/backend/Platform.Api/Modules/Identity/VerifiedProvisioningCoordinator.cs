@@ -4,7 +4,7 @@ using Platform.Api.Modules.Authentication;
 
 namespace Platform.Api.Modules.Identity;
 
-internal enum EnrollmentProvisioningOutcome { Denied, Unavailable, Conflict, Bound }
+internal enum EnrollmentProvisioningOutcome { Denied, Unavailable, Conflict, Reserved, Bound }
 internal sealed record EnrollmentProvisioningResult(EnrollmentProvisioningOutcome Outcome, Guid? Subject = null);
 
 // Development-only orchestration. The request and organization come from a
@@ -77,7 +77,7 @@ internal sealed class VerifiedProvisioningCoordinator
         if (result is DBNull) return (EnrollmentProvisioningOutcome.Denied, null);
         if (result is not Guid nonce || nonce == Guid.Empty)
             throw new InvalidOperationException("Unexpected enrollment reservation result.");
-        return (EnrollmentProvisioningOutcome.Bound, new(organizationId, requestId, nonce));
+        return (EnrollmentProvisioningOutcome.Reserved, new(organizationId, requestId, nonce));
     }
 
     private static EnrollmentProvisioningOutcome Map(EnrollmentApprovalOutcome outcome) =>
