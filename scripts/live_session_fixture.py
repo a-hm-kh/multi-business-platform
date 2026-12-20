@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -120,6 +120,14 @@ COMMIT;
                        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
                        for value in (actor_subject, actor_sid)):
                     raise RuntimeError('Invalid fixture approver identifiers')
+                low_part = enrollment_low_actor_token.split('.')[1]
+                low_claims = json.loads(base64.urlsafe_b64decode(low_part + '=' * (-len(low_part) % 4)))
+                low_sid = low_claims.get('sid')
+                if (low_claims.get('iss') != issuer or low_claims.get('sub') != actor_subject
+                        or not isinstance(low_sid, str) or not low_sid.strip() or len(low_sid) > 512
+                        or any(ord(ch) < 32 or ord(ch) == 127 for ch in low_sid)
+                        or low_sid == actor_sid):
+                    raise RuntimeError('Invalid password-only approver fixture session')
                 approval_password = secrets.token_hex(32)
                 enrollment_password = secrets.token_hex(32)
                 enrollment_request = str(uuid.uuid4())
@@ -151,6 +159,10 @@ INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VAL
                 if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org') IS NOT NULL;",
                        '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + actor_sid) != 't':
                     raise RuntimeError('Fixture approver session failed')
+                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org') IS NOT NULL;",
+                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + low_sid) != 't':
+                    raise RuntimeError('Fixture password-only approver session failed')
+                config['PROBE_LOW_MFA_REQUEST'] = str(uuid.uuid4())
                 privileges = sql("""SELECT
 has_function_privilege('platform_enrollment_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
@@ -181,7 +193,7 @@ has_table_privilege('platform_enrollment_approval_runtime','control.approved_enr
 (SELECT count(*) FROM control.customer_sessions),
 (SELECT count(*) FROM control.approved_enrollments),
 (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""")
-                if counts != '1|2|1|1|1|1|1|1':
+                if counts != '1|2|1|1|1|2|1|2':
                     raise RuntimeError('Live enrollment staging state mismatch')
                 print('PASS: live enrollment persisted one inactive account and no session for it with isolated writers', flush=True)
                 print('PASS: provider-denied requests left no approval rows while local approver session remained active', flush=True)

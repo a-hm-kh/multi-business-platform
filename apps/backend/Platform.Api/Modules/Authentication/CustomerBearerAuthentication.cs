@@ -13,6 +13,7 @@ public static class CustomerBearerAuthentication
     public const string Audience = "platform-business-api";
     public const string NativeClient = "business-native";
     public const string IdentityOnlyPolicy = "VerifiedExternalIdentityOnly";
+    internal const string EnrollmentMfaAcr = "enrollment-mfa";
 
     public static void AddCustomerBearerAuthentication(this IServiceCollection services, string? authority)
     {
@@ -69,12 +70,17 @@ public static class CustomerBearerAuthentication
                         return Task.CompletedTask;
                     }
 
-                    // Discard provider roles and tenant hints. Only identity reaches other modules.
-                    context.Principal = new ClaimsPrincipal(new ClaimsIdentity(new[]
+                    // Discard roles and tenant hints. Preserve only the exact signed
+                    // assurance value emitted by the configured password+OTP flow.
+                    var normalized = new ClaimsIdentity(new[]
                     {
                         new Claim("iss", issuer), new Claim("sub", subject), new Claim("sid", session),
                         new Claim("auth_time", authenticatedAt.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture), ClaimValueTypes.Integer64)
-                    }, Scheme));
+                    }, Scheme);
+                    if (TryRead(context.Principal, "acr", out var acr) &&
+                        string.Equals(acr, EnrollmentMfaAcr, StringComparison.Ordinal))
+                        normalized.AddClaim(new Claim("acr", EnrollmentMfaAcr));
+                    context.Principal = new ClaimsPrincipal(normalized);
                     return Task.CompletedTask;
                 }
             };
@@ -100,6 +106,18 @@ public static class CustomerBearerAuthentication
             !CustomerAuthenticationWindow.TryReadInstant(principal, "auth_time", out var authenticatedAt))
             return null;
         return new(issuer, subject, session, authenticatedAt);
+    }
+
+    // A signed assurance claim is not an organization grant. This development
+    // gate also bounds the age of the original authentication, not token refresh.
+    internal static bool HasEnrollmentMfa(ClaimsPrincipal principal, DateTimeOffset now)
+    {
+        var identity = GetVerifiedIdentity(principal);
+        return identity is not null &&
+            TryRead(principal, "acr", out var acr) &&
+            string.Equals(acr, EnrollmentMfaAcr, StringComparison.Ordinal) &&
+            identity.AuthenticatedAt <= now &&
+            now - identity.AuthenticatedAt < TimeSpan.FromMinutes(5);
     }
 
     private static bool TryRead(ClaimsPrincipal principal, string name, out string value)
