@@ -1,4 +1,5 @@
 """Configure and exercise disposable Keycloak provisioning service, never production."""
+import base64
 import json
 import os
 import secrets
@@ -92,7 +93,30 @@ def verify_provider_provisioning(base, bootstrap_password, root):
     status, payload = request('POST', '/realms/business/protocol/openid-connect/token', fields={
         'grant_type': 'client_credentials', 'client_id': client_id, 'client_secret': secret}, form=True)
     require(status == 200, 'Fixture service account authentication failed')
+    unscoped_token = json.loads(payload)['access_token']
+    status, _ = request('GET', realm + '/users?username=enroll-&max=2', unscoped_token)
+    require(status == 401, 'Admin API accepted a service token without the dedicated scope')
+
+    # Keycloak 26.8.2+ requires the built-in kc-admin-api scope AND its
+    # mapped Admin REST audience. Assign it only to this fixture client;
+    # never disable the provider's audience check.
+    scopes = [s for s in admin_json('/client-scopes') if s.get('name') == 'kc-admin-api']
+    require(len(scopes) == 1, 'Missing built-in Admin API client scope')
+    status, _ = request('PUT', realm + '/clients/' + provisioner_id + '/optional-client-scopes/' + scopes[0]['id'], admin)
+    require(status == 204, 'Fixture Admin API scope assignment failed')
+    status, payload = request('POST', '/realms/business/protocol/openid-connect/token', fields={
+        'grant_type': 'client_credentials', 'client_id': client_id, 'client_secret': secret,
+        'scope': 'kc-admin-api'}, form=True)
+    require(status == 200, 'Scoped service account authentication failed')
     service_token = json.loads(payload)['access_token']
+    part = service_token.split('.')[1]
+    claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+    audience = claims.get('aud', [])
+    if isinstance(audience, str):
+        audience = [audience]
+    require('kc-admin-api' in claims.get('scope', '').split() and base + realm in audience,
+            'Missing explicit Admin API scope or audience')
+    print('PASS: Admin API requires dedicated scope and matching audience; unscoped service token denied', flush=True)
     status, _ = request('GET', '/admin/realms/platform-admin/users?max=1', service_token)
     require(status in (401, 403), 'Provisioning service crossed admin realm boundary')
     status, _ = request('GET', realm + '/clients?max=1', service_token)
