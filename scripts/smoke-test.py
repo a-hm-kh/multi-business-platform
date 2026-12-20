@@ -409,6 +409,8 @@ def verified_identity_operations_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'scoped_account_management'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=26")
     assert result.returncode == 0 and result.stdout.strip() == 'uniform_session_deadline'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=27")
+    assert result.returncode == 0 and result.stdout.strip() == 'provider_suspension_reconciliation'
     fixture = (ROOT / 'database/platform/tests/verified_identity_operations.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -418,9 +420,10 @@ def verified_identity_operations_checks():
     for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Verified identity operations fixture rollback failed'
-    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_local_activation_fixture','platform_account_management_fixture')")
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_local_activation_fixture','platform_account_management_fixture','platform_suspension_fixture')")
     assert result.returncode == 0 and result.stdout.strip() == '0', 'Verified identity operations fixture role survived rollback'
     print('PASS: atomic provider-backed activation, ordinary session management, isolated scope and actor audit')
+    print('PASS: durable suspension reconciliation intent, exact identity evidence and replay/privilege denial')
 
 
 def main():
