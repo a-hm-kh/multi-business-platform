@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -105,6 +105,74 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if with_reservation_writer:
+                seed()
+                low_part = enrollment_low_actor_token.split('.')[1]
+                low_claims = json.loads(base64.urlsafe_b64decode(low_part + '=' * (-len(low_part) % 4)))
+                low_sid = low_claims.get('sid')
+                if (low_claims.get('iss') != issuer or low_claims.get('sub') != subject
+                        or not isinstance(low_sid, str) or not low_sid.strip() or len(low_sid) > 512 or low_sid == sid):
+                    raise RuntimeError('Invalid coordinator low-assurance session')
+                sql("INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES (:'account',:'org');")
+                if sql("SELECT control.issue_customer_session(:'issuer',:'subject',:'low_sid',:'org') IS NOT NULL;",
+                       '-v', 'low_sid=' + low_sid) != 't':
+                    raise RuntimeError('Coordinator low-assurance session failed')
+                reservation_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_reservation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reservation_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_reservation_runtime;
+GRANT USAGE ON SCHEMA control TO platform_reservation_runtime;
+GRANT EXECUTE ON FUNCTION control.reserve_provider_enrollment(uuid,uuid,text,text,text),
+ control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid) TO platform_reservation_runtime;
+COMMIT;""")
+                privileges = sql("""SELECT
+has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_table_privilege('platform_reservation_runtime','control.provider_enrollment_reservations','SELECT'),
+has_table_privilege('platform_reservation_runtime','control.approved_enrollments','INSERT');""")
+                if privileges != 't|t|f|f|f|f|f|f':
+                    raise RuntimeError('Coordinator privileges not isolated')
+                config['PROBE_RESERVATION_REQUEST'] = str(uuid.uuid4())
+                config['PROBE_DENIED_REQUEST'] = str(uuid.uuid4())
+                def set_connection(p):
+                    config['PROBE_RESERVATION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_reservation_runtime;Password={reservation_password};SSL Mode=Disable')
+                set_connection(port)
+                def restart():
+                    run('stop', 'postgres')
+                    run('up', '-d', '--wait', 'postgres', timeout=300)
+                    new_host, new_port = run('port', 'postgres', '5432').rsplit(':', 1)
+                    if new_host != '127.0.0.1' or not new_port.isdecimal():
+                        raise RuntimeError('Unexpected recovered reservation database binding')
+                    set_connection(new_port)
+                def reservation_state(bound=False):
+                    counts = sql("""SELECT
+(SELECT count(*) FROM control.provider_enrollment_reservations),
+(SELECT count(*) FROM control.approved_enrollments),
+(SELECT count(*) FROM control.identity_accounts),
+(SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL),
+(SELECT count(*) FROM control.provider_enrollment_reservations WHERE request_id=:'request' AND organization_id=:'org'
+ AND reserved_by=:'account' AND reserved_session_id=:'session' AND issuer=:'issuer'),
+(SELECT count(*) FROM control.provider_enrollment_reservations r JOIN control.approved_enrollments a ON a.request_id=r.approval_request_id
+ WHERE r.request_id=:'request' AND r.organization_id=:'org' AND r.bound_session_id=:'session'
+ AND a.approved_session_id=:'session' AND a.target_issuer=r.issuer AND a.target_subject=r.provider_subject::text
+ AND a.expires_at=r.expires_at AND a.staged_at IS NULL AND a.cancelled_at IS NULL);""",
+                        '-v', 'request=' + config['PROBE_RESERVATION_REQUEST'])
+                    if counts != ('1|1|1|2|1|1' if bound else '1|0|1|2|1|0'):
+                        raise RuntimeError('Committed reservation state mismatch')
+                    value = sql("""SELECT json_build_object('nonce',ownership_nonce,'reserved_at',reserved_at,
+ 'expires_at',expires_at,'subject',provider_subject,'bound_at',bound_at)
+ FROM control.provider_enrollment_reservations WHERE request_id=:'request';""",
+                        '-v', 'request=' + config['PROBE_RESERVATION_REQUEST'])
+                    return json.loads(value)
+                yield config, reservation_state, restart
+                return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
                 actor_part = enrollment_actor_token.split('.')[1]
