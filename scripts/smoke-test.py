@@ -230,6 +230,25 @@ def controlled_activation_checks():
     print('PASS: controlled atomic first activation, independent grant, original session audit, exact retry, no revival and scoped privileges')
 
 
+def provider_reservation_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=14")
+    assert result.returncode == 0 and result.stdout.strip() == 'provider_enrollment_reservations'
+    result = runtime_sql('SELECT count(*) FROM control.provider_enrollment_reservations')
+    assert result.returncode != 0 and '42501' in result.stderr, 'Runtime reservation access unexpectedly permitted'
+    fixture = (ROOT / 'database/platform/tests/provider_enrollment_reservations.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Reservation fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Reservation fixture rollback failed'
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_reservation_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0', 'Reservation fixture role survived rollback'
+    print('PASS: durable provider reservation and atomic subject binding, exact retry, no deadline extension, conflict and revoked actor denial, scoped privileges')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -261,6 +280,7 @@ def main():
     provider_logout_receipt_checks()
     approved_enrollment_checks()
     controlled_activation_checks()
+    provider_reservation_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
