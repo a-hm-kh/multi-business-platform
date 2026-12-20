@@ -118,6 +118,7 @@ COMMIT;
                        '-v', 'low_sid=' + low_sid) != 't':
                     raise RuntimeError('Coordinator low-assurance session failed')
                 reservation_password = secrets.token_hex(32)
+                credential_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
                     input_text=f"""BEGIN;
@@ -129,6 +130,12 @@ GRANT EXECUTE ON FUNCTION control.reserve_provider_enrollment(uuid,uuid,text,tex
  control.cancel_provider_enrollment(uuid,uuid,text,text,text),
  control.resolve_provider_staging_nonce(uuid,uuid,text,text,text),
  control.stage_reserved_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid) TO platform_reservation_runtime;
+CREATE ROLE platform_credential_setup_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{credential_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_credential_setup_runtime;
+GRANT USAGE ON SCHEMA control TO platform_credential_setup_runtime;
+GRANT EXECUTE ON FUNCTION control.resolve_credential_setup_nonce(uuid,uuid,text,text,text),
+ control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea),
+ control.claim_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea) TO platform_credential_setup_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -145,6 +152,18 @@ has_table_privilege('platform_reservation_runtime','control.provider_enrollment_
 has_table_privilege('platform_reservation_runtime','control.approved_enrollments','INSERT');""")
                 if privileges != 't|t|t|t|t|f|f|f|f|f|f|f':
                     raise RuntimeError('Coordinator privileges not isolated')
+                credential_privileges = sql("""SELECT
+has_function_privilege('platform_credential_setup_runtime','control.resolve_credential_setup_nonce(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.claim_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.stage_reserved_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','SELECT'),
+has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','UPDATE'),
+has_function_privilege('platform_reservation_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE');""")
+                if credential_privileges != 't|t|t|f|f|f|f|f|f':
+                    raise RuntimeError('Credential setup privileges not isolated')
                 config['PROBE_RESERVATION_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_DENIED_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_CANCEL_MISSING_REQUEST'] = str(uuid.uuid4())
@@ -153,6 +172,8 @@ has_table_privilege('platform_reservation_runtime','control.approved_enrollments
                 def set_connection(p):
                     config['PROBE_RESERVATION_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_reservation_runtime;Password={reservation_password};SSL Mode=Disable')
+                    config['PROBE_CREDENTIAL_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_credential_setup_runtime;Password={credential_password};SSL Mode=Disable')
                 set_connection(port)
                 def restart():
                     run('stop', 'postgres')
@@ -220,7 +241,18 @@ has_table_privilege('platform_reservation_runtime','control.approved_enrollments
                     if not value:
                         raise RuntimeError('Committed provider staging evidence missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state
+                def credential_state():
+                    value = sql("""SELECT json_build_object('request',t.request_id,'issued_at',t.issued_at,'expires_at',t.expires_at,
+ 'issued_session_id',t.issued_session_id,'claimed_at',t.claimed_at,'claimed_session_id',t.claimed_session_id)
+ FROM control.credential_setup_authorizations t JOIN control.provider_enrollment_reservations r ON r.request_id=t.request_id
+ WHERE t.request_id=:'stage_request' AND t.issued_session_id=:'session' AND t.claimed_session_id=:'session'
+ AND t.expires_at<=r.expires_at AND t.claimed_at IS NOT NULL AND octet_length(t.token_digest)=32
+ AND (SELECT count(*) FROM control.credential_setup_authorizations)=1;""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
+                    if not value:
+                        raise RuntimeError('Committed credential authorization evidence missing')
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.

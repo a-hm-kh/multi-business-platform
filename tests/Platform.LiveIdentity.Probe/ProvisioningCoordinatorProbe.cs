@@ -133,6 +133,53 @@ internal static class ProvisioningCoordinatorProbe
             Result(await coordinator.ProvisionAsync(context, stageRequest, organization, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         CancelRoute("/cancel-staged", stageRequest, organization, coordinator);
+        var credentialConnection = Required("PROBE_CREDENTIAL_CONNECTION");
+        var credentialSetup = new VerifiedCredentialSetup(credentialConnection, introspection, provider);
+        var unavailableCredentialSetup = new VerifiedCredentialSetup(credentialConnection, introspection, unavailable);
+        CredentialSetupTicket? ticket = null;
+        using var wrongTicket = new CredentialSetupTicket(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        static IResult CredentialResult(CredentialSetupOutcome outcome) => outcome switch
+        {
+            CredentialSetupOutcome.Issued or CredentialSetupOutcome.Claimed => Results.NoContent(),
+            CredentialSetupOutcome.Unavailable => Results.StatusCode(503),
+            CredentialSetupOutcome.Conflict => Results.StatusCode(409),
+            _ => Results.StatusCode(403)
+        };
+        // Fixture only: keep the secret inside the process; no response body,
+        // request body, URL, environment variable or log contains the ticket.
+        void IssueRoute(string route, Guid request, Guid org, VerifiedCredentialSetup service)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+            {
+                var result = await service.IssueAsync(context, request, org, context.RequestAborted);
+                if (result.Outcome == CredentialSetupOutcome.Issued)
+                {
+                    if (ticket is not null || result.Ticket is null)
+                    {
+                        result.Ticket?.Dispose();
+                        throw new InvalidOperationException("Unexpected repeat ticket.");
+                    }
+                    ticket = result.Ticket;
+                }
+                else if (result.Ticket is not null)
+                {
+                    result.Ticket.Dispose();
+                    throw new InvalidOperationException("Ticket returned on denial.");
+                }
+                return CredentialResult(result.Outcome);
+            })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        IssueRoute("/credential-issue", stageRequest, organization, credentialSetup);
+        IssueRoute("/credential-unavailable", stageRequest, organization, unavailableCredentialSetup);
+        IssueRoute("/credential-wrong-org", stageRequest, other, credentialSetup);
+        IssueRoute("/credential-cancelled", requestId, organization, credentialSetup);
+        app.MapPost("/credential-wrong-claim", (Func<HttpContext, Task<IResult>>)(async context =>
+            CredentialResult(await credentialSetup.ClaimAsync(context, stageRequest, organization, wrongTicket, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/credential-claim", (Func<HttpContext, Task<IResult>>)(async context =>
+            CredentialResult(await credentialSetup.ClaimAsync(context, stageRequest, organization,
+                ticket ?? throw new InvalidOperationException("Missing fixture ticket."), context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
         {
@@ -208,17 +255,40 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/cancel-staged", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: exact verified staging retry cannot recreate or cancel staged account");
                     break;
+                case "credential":
+                    await Expect("/credential-issue", null, HttpStatusCode.Unauthorized);
+                    await Expect("/credential-issue", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/credential-wrong-org", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-cancelled", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-unavailable", actorToken, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-issue", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-claim", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/credential-claim", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/credential-claim", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: verified single-use credential setup authorization issued and claimed without password, delivery or target activation");
+                    break;
+                case "credential-retry":
+                    await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: committed authorization cannot be reissued after process and database restart");
+                    break;
                 case "logged-out":
                     await Expect("/provision", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/new", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/cancel-orphan", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/cancel-unknown", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/stage-target", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: actual provider logout denies reservation retry and new request");
                     break;
                 default: throw new InvalidOperationException("Unknown coordinator stage.");
             }
         }
-        finally { await app.StopAsync(); }
+        finally { ticket?.Dispose(); await app.StopAsync(); }
     }
 }
