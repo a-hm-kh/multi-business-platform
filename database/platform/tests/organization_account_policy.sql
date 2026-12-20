@@ -56,6 +56,21 @@ BEGIN
  OR control.issue_customer_session(iss,'person-B','device1',ob,date_trunc('second',transaction_timestamp())) IS DISTINCT FROM s3 THEN
   RAISE EXCEPTION 'Exact authenticated session retry failed';
  END IF;
+ -- The old signature cannot create or renew any session.
+ IF control.issue_customer_session(iss,'person-A','legacy',oa) IS NOT NULL
+ OR has_function_privilege('platform_session_writer','control.issue_customer_session(text,text,text,uuid)','EXECUTE') THEN
+  RAISE EXCEPTION 'Legacy issuance bypass remains';
+ END IF;
+ BEGIN
+  UPDATE control.customer_sessions SET expires_at=expires_at+interval '1 second' WHERE id=s1;
+  RAISE EXCEPTION 'Deadline extension accepted';
+ EXCEPTION WHEN check_violation THEN NULL;
+ END;
+ BEGIN
+  UPDATE control.customer_sessions SET authenticated_at=authenticated_at+interval '1 second' WHERE id=s1;
+  RAISE EXCEPTION 'Original authentication was modified';
+ EXCEPTION WHEN check_violation THEN NULL;
+ END;
  UPDATE control.identity_accounts SET is_active=false WHERE id=a;
  IF (SELECT count(*) FROM control.customer_sessions WHERE id IN (s1,s2) AND revoked_at IS NOT NULL)<>2
  OR NOT EXISTS (SELECT 1 FROM control.customer_sessions WHERE id=s3 AND revoked_at IS NULL)
