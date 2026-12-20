@@ -433,6 +433,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'platform_administrator_sessions'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=30")
     assert result.returncode == 0 and result.stdout.strip() == 'administrator_grant_reauthentication'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=31")
+    assert result.returncode == 0 and result.stdout.strip() == 'administrator_provider_logout'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -443,6 +445,15 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == '0'
     print('PASS: independent administrative grants, immutable original-auth deadline, revocation, suspension isolation and audit')
     print('PASS: reactivated administrator requires fresh authentication; old unseen session and exact barrier denied')
+    fixture = (ROOT / 'database/platform/tests/platform_administrator_logout.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Administrator logout fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_admin_logout_fixture','platform_admin_issue_fixture')")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: separate administrative logout receipt, pre-issuance barrier, replay denial, scoped revocation and isolation')
 
 
 def main():
