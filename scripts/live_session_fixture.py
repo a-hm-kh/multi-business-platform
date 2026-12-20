@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -105,6 +105,52 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if with_enrollment_writer:
+                # A fixture-only login may stage but never approve, activate or issue sessions.
+                enrollment_password = secrets.token_hex(32)
+                enrollment_request = str(uuid.uuid4())
+                actor = str(uuid.uuid4())
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_enrollment_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{enrollment_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_enrollment_runtime;
+GRANT USAGE ON SCHEMA control TO platform_enrollment_runtime;
+GRANT EXECUTE ON FUNCTION control.stage_customer_enrollment(uuid,uuid,text,text) TO platform_enrollment_runtime;
+COMMIT;""")
+                sql("""
+INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
+VALUES (:'org','Enrollment fixture A','restaurant','active','USD','UTC','en'),
+       (:'other_org','Enrollment fixture B','restaurant','active','USD','UTC','en');
+""")
+                # The approval is deliberately seeded by trusted fixture setup;
+                # real actor authorization is not part of this test.
+                if sql(f"SELECT control.approve_customer_enrollment('{enrollment_request}', :'org', '{actor}');") != 't':
+                    raise RuntimeError('Fixture approval failed')
+                privileges = sql("""SELECT
+has_function_privilege('platform_enrollment_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
+has_function_privilege('platform_enrollment_runtime','control.approve_customer_enrollment(uuid,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_enrollment_runtime','control.cancel_customer_enrollment(uuid,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_enrollment_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_table_privilege('platform_enrollment_runtime','control.approved_enrollments','SELECT'),
+has_table_privilege('platform_enrollment_runtime','control.identity_accounts','UPDATE');""")
+                if privileges != 't|f|f|f|f|f':
+                    raise RuntimeError('Enrollment runtime privilege isolation failed')
+                config['PROBE_ENROLLMENT_REQUEST'] = enrollment_request
+                config['PROBE_ENROLLMENT_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_enrollment_runtime;Password={enrollment_password};SSL Mode=Disable')
+                yield config
+                counts = sql("""SELECT
+(SELECT count(*) FROM control.identity_accounts WHERE organization_id=:'org' AND NOT is_active),
+(SELECT count(*) FROM control.identity_accounts),
+(SELECT count(*) FROM control.organization_memberships WHERE organization_id=:'org' AND NOT is_active),
+(SELECT count(*) FROM control.external_identities WHERE issuer=:'issuer' AND subject=:'subject' AND NOT is_active),
+(SELECT count(*) FROM control.approved_enrollments WHERE organization_id=:'org' AND staged_at IS NOT NULL),
+(SELECT count(*) FROM control.customer_sessions);""")
+                if counts != '1|1|1|1|1|0':
+                    raise RuntimeError('Live enrollment staging state mismatch')
+                print('PASS: live enrollment persisted one inactive account and no session with isolated writer', flush=True)
+                return
             if with_receipt_writer:
                 # The login role exists only inside this uniquely named disposable
                 # test database. It cannot issue sessions or change tables directly.
