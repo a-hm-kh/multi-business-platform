@@ -60,11 +60,18 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
             time.sleep(1)
         raise RuntimeError('No signed administrator backchannel logout received')
 
-    status, payload = request('POST', '/realms/master/protocol/openid-connect/token', fields={
-        'grant_type': 'password', 'client_id': 'admin-cli', 'username': 'local-bootstrap',
-        'password': bootstrap_password}, form=True)
-    require(status == 200, 'Admin fixture bootstrap failed')
-    token = json.loads(payload)['access_token']
+    def bootstrap_token():
+        # Bootstrap access is confined to this disposable provider. Acquire
+        # fresh credentials for each maintenance phase, never extend lifetimes.
+        status, payload = request('POST', '/realms/master/protocol/openid-connect/token', fields={
+            'grant_type': 'password', 'client_id': 'admin-cli', 'username': 'local-bootstrap',
+            'password': bootstrap_password}, form=True)
+        require(status == 200, 'Admin fixture bootstrap failed (HTTP ' + str(status) + ')')
+        access = json.loads(payload).get('access_token')
+        require(isinstance(access, str) and len(access) > 0, 'Admin fixture bootstrap token missing')
+        return access
+
+    token = bootstrap_token()
     status, payload = request('GET', '/admin/realms/platform-admin/clients?clientId=platform-admin-native', token)
     require(status == 200, 'Admin fixture client lookup failed')
     clients = json.loads(payload)
@@ -180,5 +187,19 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
     print('PASS: real administrative password plus OTP, provider minimum assurance, original auth_time preserved on rotating refresh, cross-realm and low-assurance bearer denial', flush=True)
     # The committed realm configuration stays disabled; restore disposable
     # client state too, without introducing any production authorization.
-    client['enabled'] = False
-    require(request('PUT', path, token, client)[0] == 204, 'Disposable admin client disable failed')
+    # The long-running logout/outage/restart checks may outlive the original
+    # master-realm access token. Do not reuse it for the cleanup mutation.
+    cleanup_token = bootstrap_token()
+    status, payload = request('GET', path, cleanup_token)
+    require(status == 200, 'Disposable admin client cleanup lookup failed (HTTP ' + str(status) + ')')
+    cleanup_client = json.loads(payload)
+    require(cleanup_client.get('id') == client['id']
+            and cleanup_client.get('clientId') == 'platform-admin-native'
+            and cleanup_client.get('enabled') is True, 'Unexpected disposable admin client cleanup state')
+    cleanup_client['enabled'] = False
+    status, _ = request('PUT', path, cleanup_token, cleanup_client)
+    require(status == 204, 'Disposable admin client disable failed (HTTP ' + str(status) + ')')
+    status, payload = request('GET', path, cleanup_token)
+    require(status == 200 and json.loads(payload).get('enabled') is False,
+            'Disposable admin client disable readback failed (HTTP ' + str(status) + ')')
+    print('PASS: disposable admin native client disabled and independently read back using fresh fixture bootstrap token', flush=True)
