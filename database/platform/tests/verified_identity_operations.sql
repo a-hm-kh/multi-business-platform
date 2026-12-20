@@ -5,7 +5,7 @@ CREATE ROLE platform_account_management_fixture NOLOGIN NOSUPERUSER NOCREATEDB N
 GRANT USAGE ON SCHEMA control TO platform_local_activation_fixture,platform_account_management_fixture;
 GRANT EXECUTE ON FUNCTION control.resolve_verified_local_activation_nonce(uuid,uuid,text,text,text,text,text,timestamptz),
  control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid) TO platform_local_activation_fixture;
-GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text,text),
+GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz),
  control.list_own_customer_sessions(uuid,text,text,text),control.revoke_own_customer_session(uuid,text,text,text,uuid),
  control.list_managed_customer_sessions(uuid,text,text,text,uuid),control.revoke_managed_customer_session(uuid,text,text,text,uuid),
  control.suspend_ordinary_account(uuid,text,text,text,uuid) TO platform_account_management_fixture;
@@ -25,8 +25,8 @@ BEGIN
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'actor',actor,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,org);
  INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES(actor,org);
- v_session:=control.issue_customer_session(iss,'actor','device',org);
- IF v_session IS NULL OR control.issue_customer_session(iss,'actor','other-device',org) IS NULL
+ v_session:=control.issue_customer_session(iss,'actor','device',org, date_trunc('second',transaction_timestamp()));
+ IF v_session IS NULL OR control.issue_customer_session(iss,'actor','other-device',org, date_trunc('second',transaction_timestamp())) IS NULL
  THEN RAISE EXCEPTION 'Missing actor sessions'; END IF;
  nonce:=control.reserve_provider_enrollment(req,org,iss,'actor','device');
  nonce2:=control.reserve_provider_enrollment(stranded,org,iss,'actor','device');
@@ -52,10 +52,10 @@ BEGIN
  INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(verifier,org,true);
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'verifier',verifier,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(verifier,org);
- verifier_session:=control.issue_customer_session(iss,'verifier','device',org);
+ verifier_session:=control.issue_customer_session(iss,'verifier','device',org, date_trunc('second',transaction_timestamp()));
  IF verifier_session IS NULL THEN RAISE EXCEPTION 'Missing verifier session'; END IF;
  INSERT INTO control.enrollment_handoff_verifier_grants(account_id,organization_id) VALUES(verifier,org),(actor,org);
- IF control.issue_customer_session(iss,'verifier','second-device',org) IS NULL THEN RAISE EXCEPTION 'Missing second verifier session'; END IF;
+ IF control.issue_customer_session(iss,'verifier','second-device',org, date_trunc('second',transaction_timestamp())) IS NULL THEN RAISE EXCEPTION 'Missing second verifier session'; END IF;
  IF control.resolve_recipient_password_nonce(req,org,iss,'verifier','device') IS NOT NULL
  OR control.begin_recipient_password_setup(req,org,iss,'verifier','device',nonce,v_subject,v_credential)
  THEN RAISE EXCEPTION 'Unattested recipient setup accepted'; END IF;
@@ -89,14 +89,14 @@ BEGIN
  THEN RAISE EXCEPTION 'Target proof setup failed'; END IF;
  IF has_function_privilege('platform_runtime','control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid)','EXECUTE')
  OR has_function_privilege('platform_session_writer','control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid)','EXECUTE')
- OR has_function_privilege('platform_local_activation_fixture','control.issue_ordinary_customer_session(uuid,text,text,text)','EXECUTE')
+ OR has_function_privilege('platform_local_activation_fixture','control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz)','EXECUTE')
  OR has_function_privilege('platform_account_management_fixture','control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid)','EXECUTE')
  OR has_table_privilege('platform_account_management_fixture','control.identity_accounts','UPDATE')
  OR has_table_privilege('platform_account_management_fixture','control.account_manager_grants','INSERT')
  OR has_table_privilege('platform_account_management_fixture','control.account_management_audit','UPDATE')
  THEN RAISE EXCEPTION 'Activation/management privilege boundary failed'; END IF;
  SET LOCAL ROLE platform_account_management_fixture;
- IF control.issue_ordinary_customer_session(org,iss,v_subject::text,'target-device') IS NOT NULL
+ IF control.issue_ordinary_customer_session(org,iss,v_subject::text,'target-device', date_trunc('second',transaction_timestamp())) IS NOT NULL
  THEN RAISE EXCEPTION 'Premature session accepted'; END IF;
  RESET ROLE;
  SET LOCAL ROLE platform_local_activation_fixture;
@@ -130,19 +130,19 @@ BEGIN
  INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(other_account,other_org,true);
  INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(other_account,other_org,true);
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'other-account',other_account,true);
- other_session:=control.issue_customer_session(iss,'other-account','other-org-device',other_org);
+ other_session:=control.issue_customer_session(iss,'other-account','other-org-device',other_org, date_trunc('second',transaction_timestamp()));
  IF other_session IS NULL THEN RAISE EXCEPTION 'Missing unrelated session'; END IF;
  SET LOCAL ROLE platform_account_management_fixture;
- IF control.issue_ordinary_customer_session(other_org,iss,v_subject::text,'target-device') IS NOT NULL
- OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'logged-out-device') IS NOT NULL
- OR control.issue_ordinary_customer_session(org,iss,'verifier','device') IS NOT NULL
+ IF control.issue_ordinary_customer_session(other_org,iss,v_subject::text,'target-device', date_trunc('second',transaction_timestamp())) IS NOT NULL
+ OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'logged-out-device', date_trunc('second',transaction_timestamp())) IS NOT NULL
+ OR control.issue_ordinary_customer_session(org,iss,'verifier','device', date_trunc('second',transaction_timestamp())) IS NOT NULL
  THEN RAISE EXCEPTION 'Invalid ordinary session issuance accepted'; END IF;
- v_session:=control.issue_ordinary_customer_session(org,iss,v_subject::text,'target-device');
- second_session:=control.issue_ordinary_customer_session(org,iss,v_subject::text,'second-target-device');
- third_session:=control.issue_ordinary_customer_session(org,iss,v_subject::text,'third-target-device');
+ v_session:=control.issue_ordinary_customer_session(org,iss,v_subject::text,'target-device', date_trunc('second',transaction_timestamp()));
+ second_session:=control.issue_ordinary_customer_session(org,iss,v_subject::text,'second-target-device', date_trunc('second',transaction_timestamp()));
+ third_session:=control.issue_ordinary_customer_session(org,iss,v_subject::text,'third-target-device', date_trunc('second',transaction_timestamp()));
  IF v_session IS NULL OR second_session IS NULL OR third_session IS NULL
  OR v_session=second_session OR v_session=third_session OR second_session=third_session
- OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'target-device') IS DISTINCT FROM v_session
+ OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'target-device', date_trunc('second',transaction_timestamp())) IS DISTINCT FROM v_session
  THEN RAISE EXCEPTION 'Ordinary session issue failed'; END IF;
  own_list:=control.list_own_customer_sessions(org,iss,v_subject::text,'target-device');
  IF jsonb_array_length(own_list) IS DISTINCT FROM 3
@@ -155,7 +155,7 @@ BEGIN
  THEN RAISE EXCEPTION 'Invalid management accepted or own list mismatch'; END IF;
  IF NOT control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',second_session)
  OR NOT control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',second_session)
- OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'second-target-device') IS NOT NULL
+ OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'second-target-device', date_trunc('second',transaction_timestamp())) IS NOT NULL
  OR control.list_own_customer_sessions(org,iss,v_subject::text,'second-target-device') IS NOT NULL
  THEN RAISE EXCEPTION 'Own session revocation failed'; END IF;
  RESET ROLE;
@@ -172,7 +172,7 @@ BEGIN
  OR NOT control.revoke_managed_customer_session(org,iss,'verifier','device',third_session)
  OR NOT control.suspend_ordinary_account(org,iss,'verifier','device',v_account)
  OR control.suspend_ordinary_account(org,iss,'verifier','device',v_account)
- OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'new-target-device') IS NOT NULL
+ OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'new-target-device', date_trunc('second',transaction_timestamp())) IS NOT NULL
  OR control.list_own_customer_sessions(org,iss,v_subject::text,'target-device') IS NOT NULL
  THEN RAISE EXCEPTION 'Managed session revoke/suspension failed'; END IF;
  RESET ROLE;
