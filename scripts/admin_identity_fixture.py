@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import subprocess
+import time
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -73,12 +74,12 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
             and current['acr'] == original['acr'] and current['exp'] - current['iat'] <= 300
             and refreshed['refresh_token'] != high['refresh_token'], 'Administrative refresh changed assurance or original authentication')
     _, _, customer = browser_login(business, base, customer_user, customer_password)
-    def probe(config, stage, marker):
+    def probe(config, stage, marker, access=None):
         result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
             '-c', 'Release', '--no-build', '--no-restore', '--', 'administrator-identity'],
             cwd=root, env=dict(os.environ, **config, PROBE_BUSINESS_AUTHORITY=business['issuer'],
                 PROBE_ADMIN_AUTHORITY=admin['issuer'], PROBE_ADMIN_SUBJECT=subject,
-                PROBE_ADMIN_ACCESS=refreshed['access_token'], PROBE_ADMIN_ID=high['id_token'],
+                PROBE_ADMIN_ACCESS=access if access is not None else refreshed['access_token'], PROBE_ADMIN_ID=high['id_token'],
                 PROBE_ADMIN_LOW=low['access_token'], PROBE_CUSTOMER_ACCESS=customer['access_token'],
                 PROBE_ADMIN_INTROSPECTION_SECRET=introspection_secret, PROBE_ADMIN_STAGE=stage),
             capture_output=True, text=True, timeout=90)
@@ -91,9 +92,27 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
         print(marker, flush=True)
 
     # The still-live MFA token has never issued a local session in this database.
+    # A new browser login must use a later OTP counter and original auth_time;
+    # neither refresh nor changing the local session ID may satisfy the barrier.
     with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
-                         customer['access_token'], admin_grant=(admin['issuer'], subject), admin_reactivated=True) as config:
+                         customer['access_token'], admin_grant=(admin['issuer'], subject), admin_reactivated=True) as (config, assert_old_denied):
         probe(config, 'reactivated-old', 'PASS: actual pre-reactivation MFA token is live but cannot issue an unseen local session')
+        assert_old_denied()
+        # Ensure a new TOTP period even if the previous code was consumed just
+        # before the boundary. This wait is inside the disposable CI fixture only.
+        time.sleep(31)
+        fresh_request, _, fresh = browser_login(admin, base, user, password, otp,
+            client_id='platform-admin-native', requested_acr='1')
+        fresh_claims = claims(fresh['access_token'])
+        require(fresh_claims['sub'] == subject and fresh_claims['sid'] != original['sid']
+                and fresh_claims['auth_time'] > original['auth_time']
+                and fresh_claims['acr'] == 'enrollment-mfa', 'Fresh administrative MFA login did not establish new identity session')
+        probe(config, 'reactivated-fresh', 'PASS: actual new interactive MFA login after reactivation issued and revoked one local session',
+              access=fresh['access_token'])
+        probe(config, 'reactivated-old', 'PASS: actual pre-reactivation MFA token is live but cannot issue an unseen local session')
+        status, _, _ = fresh_request(admin['end_session_endpoint'], {
+            'client_id': 'platform-admin-native', 'refresh_token': fresh['refresh_token']})
+        require(status == 204, 'Fresh administrative provider logout failed')
 
     # Separate disposable databases preserve the previous local revocation test
     # and independently prove external logout denial before any local revocation.

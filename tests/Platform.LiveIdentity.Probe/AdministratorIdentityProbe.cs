@@ -96,6 +96,20 @@ internal static class AdministratorIdentityProbe
                 Console.WriteLine("PASS: actual pre-reactivation MFA token is live but cannot issue an unseen local session");
                 return;
             }
+            if (Required("PROBE_ADMIN_STAGE") == "reactivated-fresh")
+            {
+                await Expect("/admin-identity", admin, HttpStatusCode.NoContent);
+                await Expect("/admin-provider-state", admin, HttpStatusCode.NoContent);
+                await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-session-issue", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+                await Expect("/admin-session-issue", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+                await Expect("/admin-session", admin, HttpStatusCode.NoContent);
+                await Expect("/admin-session-revoke", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+                await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-session-issue", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+                Console.WriteLine("PASS: actual new interactive MFA login after reactivation issued and revoked one local session");
+                return;
+            }
             if (Required("PROBE_ADMIN_STAGE") == "logged-out")
             {
                 await Expect("/admin-identity", admin, HttpStatusCode.NoContent);

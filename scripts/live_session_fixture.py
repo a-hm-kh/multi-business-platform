@@ -130,15 +130,27 @@ COMMIT;""")
 UPDATE control.platform_administrator_grants SET is_active=false WHERE issuer=:'admin_issuer' AND subject=:'admin_subject';
 UPDATE control.platform_administrator_grants SET is_active=true WHERE issuer=:'admin_issuer' AND subject=:'admin_subject';
 COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject)
-                    yield config
-                    counts = sql("""SELECT
+                    def assert_old_denied():
+                        counts = sql("""SELECT
  (SELECT count(*) FROM control.platform_administrator_grants WHERE is_active AND reauthenticate_after IS NOT NULL),
  (SELECT count(*) FROM control.platform_administrator_sessions),
  (SELECT count(*) FROM control.platform_administrator_session_audit),
  (SELECT count(*) FROM control.customer_sessions);""")
-                    if counts != '1|0|0|0':
-                        raise RuntimeError('Previously unseen administrative session was not blocked')
-                    print('PASS: actual pre-reactivation provider identity left no local session or audit', flush=True)
+                        if counts != '1|0|0|0':
+                            raise RuntimeError('Previously unseen administrative session was not blocked')
+                        print('PASS: actual pre-reactivation provider identity left no local session or audit', flush=True)
+                    yield config, assert_old_denied
+                    counts = sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_grants WHERE is_active AND reauthenticate_after IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions s JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+  WHERE s.authenticated_at>g.reauthenticate_after AND s.expires_at=s.authenticated_at+interval '12 hours' AND s.revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.customer_sessions);""")
+                    if counts != '1|1|1|1|1|0':
+                        raise RuntimeError('Fresh administrative login after reactivation evidence mismatch')
+                    print('PASS: actual post-reactivation session alone persisted with original 12-hour deadline and exact audit', flush=True)
                     return
                 yield config
                 counts = sql("""SELECT
