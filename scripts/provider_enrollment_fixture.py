@@ -52,6 +52,21 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     admin = json.loads(payload)['access_token']
     realm = '/admin/realms/business'
 
+    # DEC-028: verify the actual imported realm policy, not only the JSON file.
+    # An idle window equal to the absolute maximum cannot shorten the session.
+    for realm_name in ('business', 'platform-admin'):
+        policy_status, policy_payload = request('GET', '/admin/realms/' + realm_name, admin)
+        require(policy_status == 200, 'Fixture realm policy lookup failed: HTTP ' + str(policy_status))
+        policy = json.loads(policy_payload)
+        require(all(policy.get(k) == 43200 for k in (
+            'ssoSessionIdleTimeout', 'ssoSessionMaxLifespan',
+            'clientSessionIdleTimeout', 'clientSessionMaxLifespan'))
+            and policy.get('accessTokenLifespan') == 300
+            and policy.get('revokeRefreshToken') is True
+            and policy.get('refreshTokenMaxReuse') == 0,
+            'Imported realm does not match uniform session policy')
+    print('PASS: both actual imported realms enforce identical 12-hour maximum and no shorter idle window, five-minute access tokens and rotation', flush=True)
+
     def admin_json(path, read_token=None):
         status, payload = request('GET', realm + path, admin if read_token is None else read_token)
         require(status == 200, 'Fixture administration lookup failed: HTTP ' + str(status))
