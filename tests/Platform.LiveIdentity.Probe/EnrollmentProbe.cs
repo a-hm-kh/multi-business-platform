@@ -21,6 +21,7 @@ internal static class EnrollmentProbe
             Guid.Parse(Required("PROBE_EXPECTED_ORGANIZATION")), Required("PROBE_AUTHORITY"),
             Required("PROBE_EXPECTED_SUBJECT"));
         var writer = new VerifiedEnrollmentWriter(Required("PROBE_ENROLLMENT_CONNECTION"));
+        var approver = new VerifiedEnrollmentApprover(Required("PROBE_APPROVAL_CONNECTION"));
         var other = target with { OrganizationId = Guid.Parse(Required("PROBE_OTHER_ORGANIZATION")) };
         var connection = ControlConnection.Validate(Required("PROBE_CONTROL_CONNECTION"));
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -37,6 +38,14 @@ internal static class EnrollmentProbe
         app.UseAuthentication();
         app.UseAuthorization();
         // These fixed targets are trusted test fixtures, not HTTP inputs.
+        app.MapPost("/approve", async (HttpContext context) =>
+            await approver.ApproveAsync(context.User, target, context.RequestAborted)
+                ? Results.NoContent() : Results.StatusCode(403))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/approve-wrong-org", async (HttpContext context) =>
+            await approver.ApproveAsync(context.User, other, context.RequestAborted)
+                ? Results.StatusCode(500) : Results.StatusCode(403))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/stage", async (HttpContext context) =>
         {
             var id = await writer.StageAsync(context.User, target, context.RequestAborted);
@@ -78,6 +87,14 @@ internal static class EnrollmentProbe
             await Expect(HttpMethod.Post, "/stage", string.Join('.', parts), HttpStatusCode.Unauthorized);
             await Expect(HttpMethod.Post, "/stage", Required("PROBE_OTHER_ACCESS_TOKEN"), HttpStatusCode.Forbidden);
             await Expect(HttpMethod.Post, "/wrong-org", access, HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.Forbidden);
+            var actorToken = Required("PROBE_OTHER_ACCESS_TOKEN");
+            await Expect(HttpMethod.Post, "/approve", null, HttpStatusCode.Unauthorized);
+            await Expect(HttpMethod.Post, "/approve", access, HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/approve-wrong-org", actorToken, HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/approve", actorToken, HttpStatusCode.NoContent);
+            await Expect(HttpMethod.Post, "/approve", actorToken, HttpStatusCode.NoContent);
+            Console.WriteLine("PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused");
             var first = await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.OK);
             var repeat = await Expect(HttpMethod.Post, "/stage", access, HttpStatusCode.OK);
             if (first is null || first == Guid.Empty || first != repeat)

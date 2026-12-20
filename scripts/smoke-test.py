@@ -193,6 +193,8 @@ def approved_enrollment_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'approved_enrollment'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=11")
     assert result.returncode == 0 and result.stdout.strip() == 'bound_enrollment_approval'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=12")
+    assert result.returncode == 0 and result.stdout.strip() == 'session_bound_enrollment_approval'
     result = runtime_sql('SELECT count(*) FROM control.approved_enrollments')
     assert result.returncode != 0 and '42501' in result.stderr, 'Runtime enrollment audit access unexpectedly permitted'
     fixture = (ROOT / 'database/platform/tests/approved_enrollment.sql').read_text(encoding='utf-8')
@@ -206,6 +208,7 @@ def approved_enrollment_checks():
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Enrollment fixture rollback failed'
     print('PASS: approved enrollment staging, exact retry, organization isolation, expiry/cancellation, inactive session denial and scoped privileges')
     print('PASS: durable enrollment target binding, unbound legacy approval denial and active scoped approver grant enforcement')
+    print('PASS: current approver session binding, revoked session refusal, original approval/cancellation session audit and legacy denial')
 
 
 def main():

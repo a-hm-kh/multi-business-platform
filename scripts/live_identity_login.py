@@ -171,7 +171,7 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
     _, _, tokens = browser_login(metadata, base, user, password)
     _, _, other_tokens = browser_login(metadata, base, other_user, other_password)
     with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
-                         with_enrollment_writer=True) as config:
+                         with_enrollment_writer=True, enrollment_actor_token=other_tokens['access_token']) as config:
         env = dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
                    PROBE_ACCESS_TOKEN=tokens['access_token'],
                    PROBE_ID_TOKEN=tokens['id_token'],
@@ -183,6 +183,9 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
             cwd=root, env=env, capture_output=True, text=True, timeout=90)
         if result.returncode:
             raise RuntimeError('Live enrollment probe failed (exit ' + str(result.returncode) + ')')
+        require('PASS: live verified approver session' in result.stdout,
+                'Approval probe did not report success')
+        print('PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused', flush=True)
         require('PASS: verified live enrollment target' in result.stdout,
                 'Enrollment probe did not report success')
         print('PASS: verified live enrollment target, invalid tokens and wrong subject/organization refused; exact retry and inactive denial', flush=True)
