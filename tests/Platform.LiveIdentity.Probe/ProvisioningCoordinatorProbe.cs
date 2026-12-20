@@ -282,6 +282,44 @@ internal static class ProvisioningCoordinatorProbe
         TargetProofRoute("/target-proof-wrong-org", stageRequest, other, credentialSetup);
         TargetProofRoute("/target-proof-unavailable", stageRequest, organization, unavailableCredentialSetup);
         TargetProofRoute("/target-proof-cancelled", requestId, organization, credentialSetup);
+        var localActivation = new VerifiedLocalActivation(Required("PROBE_LOCAL_ACTIVATION_CONNECTION"), introspection, provider);
+        var management = new VerifiedAccountManagement(Required("PROBE_ACCOUNT_MANAGEMENT_CONNECTION"), introspection);
+        ActivationActorEvidence? actorEvidence = null;
+        Guid issuedSession = Guid.Empty;
+        app.MapPost("/capture-actor", (HttpContext context) =>
+        {
+            actorEvidence = ActivationActorEvidence.Capture(context);
+            return actorEvidence is null ? Results.StatusCode(403) : Results.NoContent();
+        }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        void LocalActivationRoute(string route, Guid org)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                CredentialResult(await localActivation.ActivateAsync(context, actorEvidence, stageRequest, org, context.RequestAborted))))
+                .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        LocalActivationRoute("/activate-local", organization);
+        LocalActivationRoute("/activate-local-wrong-org", other);
+        app.MapPost("/issue-ordinary", (Func<HttpContext, Task<IResult>>)(async context =>
+        {
+            var result = await management.IssueAsync(context, organization, context.RequestAborted);
+            if (result.SessionId is Guid id) issuedSession = id;
+            return CredentialResult(new(result.Outcome));
+        })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/list-own", (Func<HttpContext, Task<IResult>>)(async context =>
+        {
+            var result = await management.ListAsync(context, organization, context.RequestAborted);
+            if (result.Sessions is { } sessions && (sessions.GetArrayLength() != 1 ||
+                sessions[0].GetProperty("session_id").GetGuid() != issuedSession ||
+                !sessions[0].GetProperty("is_current").GetBoolean()))
+                throw new InvalidOperationException("Unexpected own-session listing.");
+            return CredentialResult(new(result.Outcome));
+        })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/revoke-own", (Func<HttpContext, Task<IResult>>)(async context =>
+            CredentialResult(new((await management.RevokeAsync(context, organization, issuedSession, context.RequestAborted)).Outcome))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/suspend-ordinary", (Func<HttpContext, Task<IResult>>)(async context =>
+            CredentialResult(new((await management.SuspendAsync(context, organization, Guid.Parse(Required("PROBE_TARGET_ACCOUNT")), context.RequestAborted)).Outcome))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
         {
@@ -466,6 +504,30 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/target-proof", targetToken, HttpStatusCode.NoContent);
                     await Expect("/target-proof", targetToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: exact live target login evidence committed once without local activation");
+                    break;
+                case "local-operations":
+                    var liveTarget = Required("PROBE_TARGET_TOKEN");
+                    var liveWitness = Required("PROBE_WITNESS_TOKEN");
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/issue-ordinary", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/capture-actor", Required("PROBE_WITNESS_LOW_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/capture-actor", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/capture-actor", liveWitness, HttpStatusCode.NoContent);
+                    await Expect("/activate-local-wrong-org", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/issue-ordinary", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/issue-ordinary", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/list-own", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/revoke-own", liveWitness, HttpStatusCode.Forbidden);
+                    await Expect("/revoke-own", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/issue-ordinary", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/list-own", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/suspend-ordinary", Required("PROBE_WITNESS_LOW_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/suspend-ordinary", liveWitness, HttpStatusCode.NoContent);
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: live atomic local activation, original-auth session issuance, self revocation and scoped MFA suspension");
                     break;
                 case "target-proof-retry":
                     await Expect("/target-proof", Required("PROBE_TARGET_TOKEN"), HttpStatusCode.Forbidden);
