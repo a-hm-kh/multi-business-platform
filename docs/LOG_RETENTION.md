@@ -112,3 +112,10 @@ PR #37 merged as 8779cfb7be7eda5bbe04462aadb23ebfa14cf063 after run 50492690198 
 
 ## Concurrent generation activation prerequisite
 Serialize cooperative POSIX writers using a stable lock inode and expected-predecessor ciphertext digest compare-and-swap before atomic replacement. Verify pre-commit and post-commit worker exits, exact retry, stale predecessor refusal and two competing subprocesses with one successful writer and one conflict. The trusted parent constructs and authenticates candidate records and pins the accepted generation; the worker enforces ciphertext CAS, not authorization or monotonic generation semantics by itself. The race uses a separate disposable directory; actual recovery uses the already verified generation. This is a local cooperative-writer fixture, not distributed locking, hostile-writer protection, durable KMS authorization, power-loss proof or off-host durability. No production changes, purge or paid dependency. CI pending.
+
+
+## Concurrent generation activation verified — 19 December 2026
+PR #38 merged as ea514f2b27ae3858c45ce49995be1077e271d225 after run 50493239234 passed both jobs: 187 unit cases, no failures or skips, zero build warnings/errors, all 17 Foundation/EF markers and actual Keycloak and PostgreSQL recovery. Live logs confirm one CAS winner and stale predecessor refusal. Remaining production authorization, monotonic activation, independent failure-domain recovery, key custody, complete denial reconciliation, legal/privacy review and safe purge acceptance are not established.
+
+## Priority revision
+The founder-approved ROADMAP.md now sequences operational identity and tenant provisioning before additional non-blocking standalone recovery fixture refinements. DEC-027 and all safety prerequisites above remain unchanged; no production restore cutover, archival/purge enablement or deletion on the basis of fixture results. The actual production mechanism and failure-domain requirements remain to be designed and approved before affected deployment.
