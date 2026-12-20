@@ -334,6 +334,23 @@ def recipient_handoff_challenge_checks():
     print('PASS: single-use recipient handoff challenge, exact credential/session binding, replay refusal and scoped privileges')
 
 
+def independent_handoff_attestation_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=20")
+    assert result.returncode == 0 and result.stdout.strip() == 'independent_handoff_attestation'
+    fixture = (ROOT / 'database/platform/tests/independent_handoff_attestation.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Independent handoff fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Independent handoff fixture rollback failed'
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_independent_handoff_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0', 'Independent handoff fixture role survived rollback'
+    print('PASS: distinct scoped handoff verifier, exact credential, current original session, immutable attestation and isolated privileges')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -371,6 +388,7 @@ def main():
     credential_setup_authorization_checks()
     initial_credential_write_checks()
     recipient_handoff_challenge_checks()
+    independent_handoff_attestation_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
