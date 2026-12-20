@@ -378,6 +378,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         require('PASS: provider-aware session gate (local-denied)' in result.stdout,
                 'Missing inactive local target denial evidence')
         print('PASS: real recipient password and verified provider token still cannot authorize internal account/session/business access', flush=True)
+        probe('enable-retry', 'PASS: external enablement cannot be repeated after process and database restart')
         # Recheck all inactive-state and cancellation evidence before activation.
         require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged,
                 'Pre-activation evidence changed')
