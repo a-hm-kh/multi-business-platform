@@ -35,9 +35,9 @@ CREATE TRIGGER session_deadline_immutable BEFORE UPDATE OF authenticated_at,issu
 
 -- The previous signatures lack signed original authentication time. Leave
 -- fail-closed stubs to make outdated callers fail without creating sessions.
-CREATE OR REPLACE FUNCTION control.issue_customer_session(text,text,text,uuid)
+CREATE OR REPLACE FUNCTION control.issue_customer_session(p_issuer text,p_subject text,p_sid text,p_org uuid)
 RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$ SELECT NULL::uuid $fn$;
-CREATE OR REPLACE FUNCTION control.issue_customer_session_core(text,text,text,uuid)
+CREATE OR REPLACE FUNCTION control.issue_customer_session_core(p_issuer text,p_subject text,p_sid text,p_org uuid)
 RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$ SELECT NULL::uuid $fn$;
 REVOKE ALL ON FUNCTION control.issue_customer_session(text,text,text,uuid),
  control.issue_customer_session_core(text,text,text,uuid)
