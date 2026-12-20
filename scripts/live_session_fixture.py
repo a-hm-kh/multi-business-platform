@@ -125,11 +125,16 @@ VALUES (:'org','Enrollment fixture A','restaurant','active','USD','UTC','en'),
 """)
                 # The approval is deliberately seeded by trusted fixture setup;
                 # real actor authorization is not part of this test.
-                if sql(f"SELECT control.approve_customer_enrollment('{enrollment_request}', :'org', '{actor}');") != 't':
+                sql(f"""
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES ('{actor}',:'org',true);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES ('{actor}',:'org',true);
+INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES ('{actor}',:'org');
+""")
+                if sql(f"SELECT control.approve_customer_enrollment('{enrollment_request}', :'org', '{actor}', :'issuer', :'subject');") != 't':
                     raise RuntimeError('Fixture approval failed')
                 privileges = sql("""SELECT
 has_function_privilege('platform_enrollment_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
-has_function_privilege('platform_enrollment_runtime','control.approve_customer_enrollment(uuid,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_enrollment_runtime','control.approve_customer_enrollment(uuid,uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_runtime','control.cancel_customer_enrollment(uuid,uuid,uuid)','EXECUTE'),
 has_function_privilege('platform_enrollment_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
 has_table_privilege('platform_enrollment_runtime','control.approved_enrollments','SELECT'),
@@ -147,7 +152,7 @@ has_table_privilege('platform_enrollment_runtime','control.identity_accounts','U
 (SELECT count(*) FROM control.external_identities WHERE issuer=:'issuer' AND subject=:'subject' AND NOT is_active),
 (SELECT count(*) FROM control.approved_enrollments WHERE organization_id=:'org' AND staged_at IS NOT NULL),
 (SELECT count(*) FROM control.customer_sessions);""")
-                if counts != '1|1|1|1|1|0':
+                if counts != '1|2|1|1|1|0':
                     raise RuntimeError('Live enrollment staging state mismatch')
                 print('PASS: live enrollment persisted one inactive account and no session with isolated writer', flush=True)
                 return
