@@ -25,6 +25,8 @@ internal static class EnrollmentProbe
         using var unavailableProvider = new ProviderTokenIntrospection(target.Issuer, new string('0', 64));
         var approver = new VerifiedEnrollmentApprover(Required("PROBE_APPROVAL_CONNECTION"), provider);
         var unavailableApprover = new VerifiedEnrollmentApprover(Required("PROBE_APPROVAL_CONNECTION"), unavailableProvider);
+        var activator = new VerifiedEnrollmentActivator(Required("PROBE_ACTIVATION_CONNECTION"), provider);
+        var unavailableActivator = new VerifiedEnrollmentActivator(Required("PROBE_ACTIVATION_CONNECTION"), unavailableProvider);
         var afterLogout = target with { RequestId = Guid.Parse(Required("PROBE_AFTER_LOGOUT_REQUEST")) };
         var unavailable = target with { RequestId = Guid.Parse(Required("PROBE_UNAVAILABLE_REQUEST")) };
         var lowMfa = target with { RequestId = Guid.Parse(Required("PROBE_LOW_MFA_REQUEST")) };
@@ -48,6 +50,8 @@ internal static class EnrollmentProbe
         builder.Services.AddDbContext<ControlDbContext>(options =>
             options.UseNpgsql(connection).UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking));
         builder.Services.AddScoped<ExternalAccountResolver>();
+        builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddScoped<CustomerSessionResolver>();
         await using var app = builder.Build();
         app.UseAuthentication();
         app.UseAuthorization();
@@ -90,6 +94,30 @@ internal static class EnrollmentProbe
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/cancel-staged", (Func<HttpContext, Task<IResult>>)(async context =>
             ApprovalResult(await approver.CancelAsync(context, target.RequestId, target.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/activate", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await activator.ActivateAsync(context, target.RequestId, target.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/activate-wrong-org", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await activator.ActivateAsync(context, target.RequestId, other.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/activate-cancelled", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await activator.ActivateAsync(context, cancelTarget.RequestId, target.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/activate-pending", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await activator.ActivateAsync(context, pendingTarget.RequestId, target.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/activate-unavailable", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await unavailableActivator.ActivateAsync(context, target.RequestId, target.OrganizationId, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapGet("/activated-account", async (HttpContext context, ExternalAccountResolver resolver) =>
+        {
+            var id = await resolver.ResolveAsync(context.User, context.RequestAborted);
+            return id is Guid account ? Results.Json(account) : Results.StatusCode(403);
+        }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapGet("/session-eligible", async (HttpContext context, CustomerSessionResolver resolver) =>
+            await resolver.ResolveAsync(context.User, target.OrganizationId, context.RequestAborted) is null
+                ? Results.StatusCode(403) : Results.StatusCode(500))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/stage-cancelled", (Func<HttpContext, Task<IResult>>)(async context =>
         {
@@ -136,8 +164,31 @@ internal static class EnrollmentProbe
                 await Expect(HttpMethod.Post, "/approve", oldActorToken, HttpStatusCode.Forbidden);
                 await Expect(HttpMethod.Post, "/cancel-pending", oldActorToken, HttpStatusCode.Forbidden);
                 await Expect(HttpMethod.Post, "/cancel", oldActorToken, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/activate", oldActorToken, HttpStatusCode.Forbidden);
+                Console.WriteLine("PASS: live provider logout denies activation retry before local revocation");
                 Console.WriteLine("PASS: live provider logout denies cancellation and cancellation retry before local revocation");
                 Console.WriteLine("PASS: live provider logout denies new approval and retry before local revocation");
+                return;
+            }
+            if (Environment.GetEnvironmentVariable("PROBE_APPROVAL_STAGE") == "activate")
+            {
+                var admin = Required("PROBE_OTHER_ACCESS_TOKEN");
+                var customer = Required("PROBE_ACCESS_TOKEN");
+                await Expect(HttpMethod.Post, "/activate", null, HttpStatusCode.Unauthorized);
+                await Expect(HttpMethod.Post, "/activate", customer, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/activate", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/activate-wrong-org", admin, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/activate-cancelled", admin, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/activate-pending", admin, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/activate-unavailable", admin, HttpStatusCode.ServiceUnavailable);
+                await Expect(HttpMethod.Get, "/activated-account", customer, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/activate", admin, HttpStatusCode.NoContent);
+                await Expect(HttpMethod.Post, "/activate", admin, HttpStatusCode.NoContent);
+                var account = await Expect(HttpMethod.Get, "/activated-account", customer, HttpStatusCode.OK);
+                if (account is null || account == Guid.Empty)
+                    throw new InvalidOperationException("Activated account identity missing.");
+                await Expect(HttpMethod.Get, "/session-eligible", customer, HttpStatusCode.Forbidden);
+                Console.WriteLine("PASS: verified MFA activation, scope and outage denial, exact retry, active account without customer session");
                 return;
             }
             var access = Required("PROBE_ACCESS_TOKEN");
