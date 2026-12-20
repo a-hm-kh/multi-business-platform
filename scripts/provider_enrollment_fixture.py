@@ -19,7 +19,8 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def verify_provider_provisioning(base, bootstrap_password, root):
+def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor_user, actor_password,
+                                 actor_subject, otp_secret, introspection_secret):
     require(base.startswith('http://127.0.0.1:'), 'Provisioning fixture requires loopback')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
@@ -154,3 +155,69 @@ def verify_provider_provisioning(base, bootstrap_password, root):
                 'Provisioned user is not disabled')
         require(not admin_json('/users/' + user['id'] + '/credentials'), 'Unexpected provisioned credentials')
     print('PASS: three distinct reserved disabled provider accounts, no credentials or duplicate from retry', flush=True)
+
+    # A fresh real MFA actor and password-only session of the same account.
+    from live_identity_login import browser_login
+    from live_session_fixture import control_fixture
+    _, _, low = browser_login(metadata, base, actor_user, actor_password)
+    logout, _, high = browser_login(metadata, base, actor_user, actor_password, otp_secret=otp_secret)
+    def token_claims(token):
+        payload = token.split('.')[1]
+        return json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+    low_claims, high_claims = token_claims(low['access_token']), token_claims(high['access_token'])
+    require(low_claims.get('sub') == high_claims.get('sub') == actor_subject
+            and low_claims.get('sid') != high_claims.get('sid')
+            and low_claims.get('acr') != 'enrollment-mfa' and high_claims.get('acr') == 'enrollment-mfa',
+            'Coordinator fixture did not establish independent assurance levels')
+    print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
+    with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
+                         enrollment_low_actor_token=low['access_token'],
+                         with_reservation_writer=True) as (config, state, restart):
+        def probe(stage, marker):
+            result = subprocess.run(
+                ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                 '-c', 'Release', '--no-build', '--no-restore', '--', 'provision-coordinator'],
+                cwd=root, env=dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
+                                   PROBE_PROVISIONING_SECRET=secret, PROBE_INTROSPECTION_SECRET=introspection_secret,
+                                   PROBE_ACCESS_TOKEN=high['access_token'], PROBE_LOW_ACTOR_TOKEN=low['access_token'],
+                                   PROBE_COORDINATOR_STAGE=stage, **config),
+                capture_output=True, text=True, timeout=120)
+            if result.returncode:
+                import re
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt)) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
+                raise RuntimeError('Coordinator probe failed at ' + stage + detail)
+            require(marker in result.stdout, 'Missing coordinator evidence')
+            print(marker, flush=True)
+
+        def provider_account(reservation):
+            username = 'enroll-' + config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '') + '-' + config['PROBE_RESERVATION_REQUEST'].replace('-', '')
+            matches = admin_json('/users?' + urllib.parse.urlencode({'username': username, 'exact': 'true', 'max': 2}))
+            require(len(matches) == 1, 'Expected exactly one reserved provider account')
+            user = admin_json('/users/' + matches[0]['id'])
+            require(user['username'] == username and user.get('enabled') is False
+                    and user.get('attributes', {}).get('platformEnrollmentOwner') == [reservation['nonce'].replace('-', '')]
+                    and user.get('attributes', {}).get('platformEnrollmentOrganization') == [config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '')]
+                    and not admin_json('/users/' + user['id'] + '/credentials'),
+                    'Reserved provider readback did not match committed ownership')
+            return user['id']
+
+        probe('interrupt', 'PASS: verified reservation committed before disabled provider creation; interrupted before binding')
+        before = state()
+        require(before['subject'] is None and before['bound_at'] is None, 'Binding committed before simulated interruption')
+        provider_subject = provider_account(before)
+        restart()
+        require(state() == before, 'Reservation changed after database restart')
+        print('PASS: committed reservation survived actual database restart with original nonce and deadline', flush=True)
+        probe('resume', 'PASS: resumed verified provisioning and exact binding retry')
+        after = state(bound=True)
+        require(all(after[k] == before[k] for k in ('nonce', 'reserved_at', 'expires_at'))
+                and after['subject'] == provider_subject and after['bound_at'] is not None
+                and provider_account(after) == provider_subject, 'Binding did not preserve original reservation or provider subject')
+        status, _, _ = logout(metadata['end_session_endpoint'], {
+            'client_id': 'business-native', 'refresh_token': high['refresh_token']})
+        require(status == 204, 'Coordinator actor provider logout failed')
+        probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
+        require(state(bound=True) == after and len(reserved_users()) == 4,
+                'Coordinator retry or denied request changed durable state or created extra provider account')
+        print('PASS: exact disabled provider subject and atomic approval recovered after interruption, no extra accounts or sessions', flush=True)
