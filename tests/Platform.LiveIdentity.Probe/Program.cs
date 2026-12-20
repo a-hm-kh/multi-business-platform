@@ -9,6 +9,12 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["administrator-identity"])
+{
+    await Platform.LiveIdentity.Probe.AdministratorIdentityProbe.RunAsync();
+    return;
+}
+
 if (args is ["provision-coordinator"])
 {
     await Platform.LiveIdentity.Probe.ProvisioningCoordinatorProbe.RunAsync();
