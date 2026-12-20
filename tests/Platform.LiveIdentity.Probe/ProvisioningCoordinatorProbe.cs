@@ -19,6 +19,7 @@ internal static class ProvisioningCoordinatorProbe
         var requestId = Guid.Parse(Required("PROBE_RESERVATION_REQUEST"));
         var missingRequest = Guid.Parse(Required("PROBE_CANCEL_MISSING_REQUEST"));
         var orphanRequest = Guid.Parse(Required("PROBE_CANCEL_ORPHAN_REQUEST"));
+        var stageRequest = Guid.Parse(Required("PROBE_STAGE_REQUEST"));
         var connection = Required("PROBE_RESERVATION_CONNECTION");
         var actorToken = Required("PROBE_ACCESS_TOKEN");
         using var provider = new ProviderEnrollmentProvisioner(authority, Required("PROBE_PROVISIONING_SECRET"));
@@ -111,6 +112,27 @@ internal static class ProvisioningCoordinatorProbe
         app.MapPost("/retry-orphan", (Func<HttpContext, Task<IResult>>)(async context =>
             Result(await coordinator.ProvisionAsync(context, orphanRequest, organization, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        static IResult StagingResult(EnrollmentStagingResult result) => result.Outcome switch
+        {
+            EnrollmentStagingOutcome.Staged when result.AccountId.HasValue => Results.NoContent(),
+            EnrollmentStagingOutcome.Unavailable => Results.StatusCode(503),
+            EnrollmentStagingOutcome.Conflict => Results.StatusCode(409),
+            _ => Results.StatusCode(403)
+        };
+        void StageRoute(string route, Guid request, Guid org, VerifiedProvisioningCoordinator service)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                StagingResult(await service.StageAsync(context, request, org, context.RequestAborted))))
+                .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        StageRoute("/stage-target", stageRequest, organization, coordinator);
+        StageRoute("/stage-unavailable", stageRequest, organization, unavailableCoordinator);
+        StageRoute("/stage-wrong-org", stageRequest, other, coordinator);
+        StageRoute("/stage-cancelled", requestId, organization, coordinator);
+        app.MapPost("/provision-stage", (Func<HttpContext, Task<IResult>>)(async context =>
+            Result(await coordinator.ProvisionAsync(context, stageRequest, organization, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        CancelRoute("/cancel-staged", stageRequest, organization, coordinator);
         await app.StartAsync();
         try
         {
@@ -168,11 +190,30 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/provision", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: read-only cancellation retry observes missing and retained disabled accounts without recreation");
                     break;
+                case "stage":
+                    await Expect("/stage-target", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/stage-cancelled", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/provision-stage", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/stage-target", null, HttpStatusCode.Unauthorized);
+                    await Expect("/stage-target", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/stage-wrong-org", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/stage-unavailable", actorToken, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/stage-target", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/cancel-staged", actorToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: verified actor stages exact disabled provider account without target login or credential delivery");
+                    break;
+                case "stage-retry":
+                    await Expect("/stage-target", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/provision-stage", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/cancel-staged", actorToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: exact verified staging retry cannot recreate or cancel staged account");
+                    break;
                 case "logged-out":
                     await Expect("/provision", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/new", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/cancel-orphan", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/cancel-unknown", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/stage-target", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: actual provider logout denies reservation retry and new request");
                     break;
                 default: throw new InvalidOperationException("Unknown coordinator stage.");
