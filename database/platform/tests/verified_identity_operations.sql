@@ -9,6 +9,10 @@ GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text
  control.list_own_customer_sessions(uuid,text,text,text),control.revoke_own_customer_session(uuid,text,text,text,uuid),
  control.list_managed_customer_sessions(uuid,text,text,text,uuid),control.revoke_managed_customer_session(uuid,text,text,text,uuid),
  control.suspend_ordinary_account(uuid,text,text,text,uuid) TO platform_account_management_fixture;
+CREATE ROLE platform_suspension_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA control TO platform_suspension_fixture;
+GRANT EXECUTE ON FUNCTION control.resolve_pending_provider_suspension(uuid),
+ control.observe_provider_suspension(uuid,uuid,uuid,uuid,uuid) TO platform_suspension_fixture;
 DO $test$
 DECLARE
  org uuid:=gen_random_uuid(); actor uuid:=gen_random_uuid(); req uuid:=gen_random_uuid(); stranded uuid:=gen_random_uuid();
@@ -16,7 +20,7 @@ DECLARE
  v_credential uuid:=gen_random_uuid(); v_credential2 uuid:=gen_random_uuid(); v_session uuid; v_account uuid;
  digest bytea:=sha256(convert_to(gen_random_uuid()::text,'UTF8'));
  digest2 bytea:=sha256(convert_to(gen_random_uuid()::text,'UTF8'));
- verifier uuid:=gen_random_uuid(); verifier_session uuid; evidence_time timestamptz; started_time timestamptz; target_auth timestamptz; activation_at timestamptz; second_session uuid; third_session uuid; other_org uuid:=gen_random_uuid(); other_account uuid:=gen_random_uuid(); other_session uuid; own_list jsonb; iss text:='https://initial-write.invalid';
+ verifier uuid:=gen_random_uuid(); verifier_session uuid; evidence_time timestamptz; started_time timestamptz; target_auth timestamptz; activation_at timestamptz; second_session uuid; third_session uuid; other_org uuid:=gen_random_uuid(); other_account uuid:=gen_random_uuid(); other_session uuid; own_list jsonb; suspension_observed timestamptz; iss text:='https://initial-write.invalid';
 BEGIN
  INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
  VALUES(org,'Initial credential fixture','restaurant','active','USD','UTC','en');
@@ -124,6 +128,8 @@ BEGIN
  IF control.activate_verified_provider_enrollment(req,org,iss,'verifier','device',v_subject::text,'target-device',target_auth,nonce,v_credential)
  THEN RAISE EXCEPTION 'Activation replay accepted'; END IF;
  RESET ROLE;
+ IF EXISTS(SELECT 1 FROM control.provider_suspension_reconciliation WHERE request_id=req)
+ THEN RAISE EXCEPTION 'Unsuspended account queued'; END IF;
  -- Independent organization and active session must survive all operations.
  INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
  VALUES(other_org,'Other management scope','restaurant','active','USD','UTC','en');
@@ -192,6 +198,34 @@ BEGIN
  IF control.activate_verified_provider_enrollment(req,org,iss,'verifier','device',v_subject::text,'target-device',target_auth,nonce,v_credential)
  THEN RAISE EXCEPTION 'Suspended account reactivated by replay'; END IF;
  RESET ROLE;
+ IF NOT EXISTS(SELECT 1 FROM control.provider_suspension_reconciliation q
+ JOIN control.account_management_audit h ON h.id=q.audit_id WHERE q.request_id=req
+ AND h.target_account_id=v_account AND h.action='account_suspended' AND q.observed_at IS NULL)
+ OR (SELECT count(*) FROM control.provider_suspension_reconciliation)<>1
+ OR has_table_privilege('platform_suspension_fixture','control.provider_suspension_reconciliation','UPDATE')
+ OR has_function_privilege('platform_account_management_fixture','control.observe_provider_suspension(uuid,uuid,uuid,uuid,uuid)','EXECUTE')
+ OR has_function_privilege('platform_suspension_fixture','control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid)','EXECUTE')
+ THEN RAISE EXCEPTION 'Suspension queue or isolation failed'; END IF;
+ SET LOCAL ROLE platform_suspension_fixture;
+ IF NOT EXISTS(SELECT 1 FROM control.resolve_pending_provider_suspension(req) q
+ WHERE q.organization_id=org AND q.ownership_nonce=nonce AND q.provider_subject=v_subject AND q.credential_id=v_credential)
+ OR EXISTS(SELECT 1 FROM control.resolve_pending_provider_suspension(stranded))
+ OR control.observe_provider_suspension(req,other_org,nonce,v_subject,v_credential)
+ OR control.observe_provider_suspension(req,org,nonce2,v_subject,v_credential)
+ OR control.observe_provider_suspension(req,org,nonce,v_subject2,v_credential)
+ OR control.observe_provider_suspension(req,org,nonce,v_subject,v_credential2)
+ OR NOT control.observe_provider_suspension(req,org,nonce,v_subject,v_credential)
+ THEN RAISE EXCEPTION 'Suspension observation boundary failed'; END IF;
+ RESET ROLE;
+ SELECT observed_at INTO suspension_observed FROM control.provider_suspension_reconciliation WHERE request_id=req;
+ SET LOCAL ROLE platform_suspension_fixture;
+ IF EXISTS(SELECT 1 FROM control.resolve_pending_provider_suspension(req))
+ OR control.observe_provider_suspension(req,org,nonce,v_subject,v_credential)
+ THEN RAISE EXCEPTION 'Suspension observation replay accepted'; END IF;
+ RESET ROLE;
+ IF suspension_observed IS NULL OR NOT EXISTS(SELECT 1 FROM control.provider_suspension_reconciliation
+ WHERE request_id=req AND observed_at=suspension_observed)
+ THEN RAISE EXCEPTION 'Suspension audit missing'; END IF;
 END
 $test$;
 ROLLBACK;
