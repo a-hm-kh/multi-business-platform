@@ -92,6 +92,7 @@ internal sealed class ControlDbContext : DbContext
         sessions.Property(x => x.AccountId).HasColumnName("account_id");
         sessions.Property(x => x.OrganizationId).HasColumnName("organization_id");
         sessions.Property(x => x.IssuedAt).HasColumnName("issued_at");
+        sessions.Property(x => x.AuthenticatedAt).HasColumnName("authenticated_at");
         sessions.Property(x => x.ExpiresAt).HasColumnName("expires_at");
         sessions.Property(x => x.RevokedAt).HasColumnName("revoked_at");
         sessions.HasOne<OrganizationMembershipRecord>().WithMany()
