@@ -151,7 +151,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     users = reserved_users()
     require(len(users) == 3 and len({u['id'] for u in users}) == 3, 'Unexpected reserved account count')
     for user in users:
-        require(user.get('enabled') is enabled and user['username'].startswith('enroll-'),
+        require(user.get('enabled') is False and user['username'].startswith('enroll-'),
                 'Provisioned user is not disabled')
         require(not admin_json('/users/' + user['id'] + '/credentials'), 'Unexpected provisioned credentials')
     print('PASS: three distinct reserved disabled provider accounts, no credentials or duplicate from retry', flush=True)
@@ -206,7 +206,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
             matches = admin_json('/users?' + urllib.parse.urlencode({'username': username, 'exact': 'true', 'max': 2}))
             require(len(matches) == 1, 'Expected exactly one reserved provider account')
             user = admin_json('/users/' + matches[0]['id'])
-            require(user['username'] == username and user.get('enabled') is False
+            require(user['username'] == username and user.get('enabled') is enabled
                     and user.get('attributes', {}).get('platformEnrollmentOwner') == [reservation['nonce'].replace('-', '')]
                     and user.get('attributes', {}).get('platformEnrollmentOrganization') == [config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '')],
                     'Reserved provider readback did not match committed ownership')
@@ -305,7 +305,10 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         grant_enablement()
         # Fixture-only synthetic profile completion, not a production profile
         # or recipient identity verification process. Preserve ownership attributes.
+        target_profile = admin_json('/users/' + staged['subject'])
         put('/users/' + staged['subject'], {
+            'username': target_profile['username'], 'enabled': False,
+            'attributes': target_profile['attributes'], 'requiredActions': target_profile.get('requiredActions', []),
             'firstName': 'Disposable', 'lastName': 'Recipient',
             'email': reservation_username(config['PROBE_STAGE_REQUEST']) + '@example.invalid'})
         require(provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False) == staged['subject'],
