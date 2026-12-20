@@ -303,7 +303,7 @@ internal static class ProvisioningCoordinatorProbe
         {
             var result = await management.IssueAsync(context, organization, context.RequestAborted);
             if (result.SessionId is Guid id) issuedSession = id;
-            return CredentialResult(new(result.Outcome));
+            return CredentialResult(result.Outcome);
         })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/list-own", (Func<HttpContext, Task<IResult>>)(async context =>
         {
@@ -312,13 +312,13 @@ internal static class ProvisioningCoordinatorProbe
                 sessions[0].GetProperty("session_id").GetGuid() != issuedSession ||
                 !sessions[0].GetProperty("is_current").GetBoolean()))
                 throw new InvalidOperationException("Unexpected own-session listing.");
-            return CredentialResult(new(result.Outcome));
+            return CredentialResult(result.Outcome);
         })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/revoke-own", (Func<HttpContext, Task<IResult>>)(async context =>
-            CredentialResult(new((await management.RevokeAsync(context, organization, issuedSession, context.RequestAborted)).Outcome))))
+            CredentialResult((await management.RevokeAsync(context, organization, issuedSession, context.RequestAborted)).Outcome)))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/suspend-ordinary", (Func<HttpContext, Task<IResult>>)(async context =>
-            CredentialResult(new((await management.SuspendAsync(context, organization, Guid.Parse(Required("PROBE_TARGET_ACCOUNT")), context.RequestAborted)).Outcome))))
+            CredentialResult((await management.SuspendAsync(context, organization, Guid.Parse(Required("PROBE_TARGET_ACCOUNT")), context.RequestAborted)).Outcome)))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
