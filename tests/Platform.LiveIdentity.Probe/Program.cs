@@ -9,6 +9,12 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["enrollment"])
+{
+    await Platform.LiveIdentity.Probe.EnrollmentProbe.RunAsync();
+    return;
+}
+
 if (args is ["backup-encrypt"] or ["backup-decrypt"])
 {
     await Platform.LiveIdentity.Probe.BackupEnvelopeProbe.RunAsync(args[0] == "backup-encrypt");
