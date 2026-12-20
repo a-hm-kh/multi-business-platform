@@ -1,6 +1,8 @@
 """Test-only browser protocol harness; never used for application sign-in."""
 import base64
 import hashlib
+import hmac
+import time
 from html.parser import HTMLParser
 import http.cookiejar
 import json
@@ -15,8 +17,9 @@ from live_session_fixture import control_fixture
 
 
 class LoginForm(HTMLParser):
-    def __init__(self):
+    def __init__(self, form_id='kc-form-login'):
         super().__init__()
+        self.form_id = form_id
         self.action = None
         self.in_login = False
         self.hidden = {}
@@ -24,7 +27,7 @@ class LoginForm(HTMLParser):
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         if tag == 'form':
-            self.in_login = values.get('id') == 'kc-form-login'
+            self.in_login = values.get('id') == self.form_id
             if self.in_login:
                 self.action = values.get('action')
         if tag == 'input' and self.in_login and values.get('type') == 'hidden' and values.get('name'):
@@ -45,7 +48,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def browser_login(metadata, base, user, password):
+def browser_login(metadata, base, user, password, otp_secret=None):
     # Browsers treat HTTP loopback as a trustworthy origin. Python's default
     # CookieJar does not send Secure cookies there. This exception is strictly
     # limited to the disposable test harness, never application authentication.
@@ -76,6 +79,8 @@ def browser_login(metadata, base, user, password):
     fields = {'client_id': 'business-native', 'response_type': 'code', 'scope': 'openid',
               'redirect_uri': redirect, 'state': state, 'nonce': nonce,
               'code_challenge': challenge, 'code_challenge_method': 'S256'}
+    if otp_secret is not None:
+        fields['acr_values'] = 'enrollment-mfa'
     status, body, _ = request(metadata['authorization_endpoint'] + '?' + urllib.parse.urlencode(fields))
     require(status == 200, 'Login page unavailable')
     form = LoginForm()
@@ -83,6 +88,18 @@ def browser_login(metadata, base, user, password):
     require(form.action is not None, 'Login form unavailable')
     action = urllib.parse.urljoin(base, form.action)
     status, login_body, headers = request(action, dict(form.hidden, username=user, password=password, credentialId=''))
+    if otp_secret is not None:
+        require(status == 200, 'MFA login did not require a second factor')
+        otp_form = LoginForm('kc-otp-login-form')
+        otp_form.feed(login_body.decode('utf-8'))
+        require(otp_form.action is not None, 'OTP form unavailable')
+        # RFC 6238, using only the randomly generated disposable fixture seed.
+        counter = int(time.time()) // 30
+        digest = hmac.new(otp_secret.encode('ascii'), counter.to_bytes(8, 'big'), hashlib.sha1).digest()
+        offset = digest[-1] & 15
+        value = (int.from_bytes(digest[offset:offset+4], 'big') & 0x7fffffff) % 1000000
+        status, login_body, headers = request(urllib.parse.urljoin(base, otp_form.action),
+                                              dict(otp_form.hidden, otp=f'{value:06d}'))
     if status not in (302, 303):
         # Only allowlisted markers and cookie names; never log HTML, URLs, credentials or tokens.
         markers = [label for label, marker in (
@@ -167,15 +184,26 @@ def verify_live_login(metadata, base, user, password, subject, root, suspend_ins
         print('PASS: refresh rotation, old refresh token and authorization code replay rejected', flush=True)
 
 
-def verify_live_enrollment(metadata, base, user, password, subject, other_user, other_password, root, introspection_secret):
+def verify_live_enrollment(metadata, base, user, password, subject, other_user, other_password, root, introspection_secret, otp_secret):
     _, _, tokens = browser_login(metadata, base, user, password)
-    actor_request, _, other_tokens = browser_login(metadata, base, other_user, other_password)
+    _, _, low_tokens = browser_login(metadata, base, other_user, other_password)
+    actor_request, _, other_tokens = browser_login(metadata, base, other_user, other_password, otp_secret=otp_secret)
+    def claims(token):
+        payload = token.split('.')[1]
+        return json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+    low, high = claims(low_tokens['access_token']), claims(other_tokens['access_token'])
+    require(low.get('acr') != 'enrollment-mfa' and high.get('acr') == 'enrollment-mfa'
+            and low.get('sub') == high.get('sub') and low.get('sid') != high.get('sid'),
+            'Provider did not distinguish password-only and MFA sessions')
+    print('PASS: actual Keycloak password plus OTP challenge emitted distinct enrollment MFA assurance', flush=True)
     with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
-                         with_enrollment_writer=True, enrollment_actor_token=other_tokens['access_token']) as config:
+                         with_enrollment_writer=True, enrollment_actor_token=other_tokens['access_token'],
+                         enrollment_low_actor_token=low_tokens['access_token']) as config:
         env = dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
                    PROBE_ACCESS_TOKEN=tokens['access_token'],
                    PROBE_ID_TOKEN=tokens['id_token'],
                    PROBE_OTHER_ACCESS_TOKEN=other_tokens['access_token'],
+                   PROBE_LOW_ACTOR_TOKEN=low_tokens['access_token'],
                    PROBE_EXPECTED_SUBJECT=subject, PROBE_INTROSPECTION_SECRET=introspection_secret, **config)
 
         def probe(stage):
@@ -196,7 +224,8 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
         for marker in (
             'PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused',
             'PASS: verified live enrollment target, invalid tokens and wrong subject/organization refused; exact retry and inactive denial',
-            'PASS: unavailable provider refuses approval before database write'):
+            'PASS: unavailable provider refuses approval before database write',
+            'PASS: granted password-only session denied while MFA approver session accepted'):
             require(marker in evidence, 'Missing live enrollment evidence')
             print(marker, flush=True)
 
