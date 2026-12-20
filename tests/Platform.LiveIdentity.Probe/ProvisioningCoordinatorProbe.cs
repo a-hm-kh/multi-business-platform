@@ -233,7 +233,20 @@ internal static class ProvisioningCoordinatorProbe
         WitnessRoute("/witness-unavailable", stageRequest, organization, unavailableCredentialSetup);
         // Simulated recipient chooses a fresh secret in its own buffer.
         // Never place it in an HTTP body, URL, log or environment variable.
-        using var recipientPassword = new CredentialSetupTicket(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        // For the one disposable setup stage, take the simulated recipient's
+        // random secret through a private stdin pipe, never command arguments.
+        var setupStage = Required("PROBE_COORDINATOR_STAGE");
+        byte[] ReadRecipientSecret()
+        {
+            if (setupStage != "recipient-password")
+                return System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            var buffer = new byte[32];
+            using var input = Console.OpenStandardInput();
+            input.ReadExactly(buffer);
+            if (input.ReadByte() != -1) throw new InvalidOperationException("Unexpected fixture input length.");
+            return buffer;
+        }
+        using var recipientPassword = new CredentialSetupTicket(ReadRecipientSecret());
         void RecipientPasswordRoute(string route, Guid request, Guid org, VerifiedCredentialSetup service)
         {
             app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
@@ -243,6 +256,22 @@ internal static class ProvisioningCoordinatorProbe
         RecipientPasswordRoute("/recipient-password", stageRequest, organization, credentialSetup);
         RecipientPasswordRoute("/recipient-password-wrong-org", stageRequest, other, credentialSetup);
         RecipientPasswordRoute("/recipient-password-unavailable", stageRequest, organization, unavailableCredentialSetup);
+        void EnableRoute(string route, Guid request, Guid org, VerifiedCredentialSetup service)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                CredentialResult(await service.EnableRecipientAsync(context, request, org, context.RequestAborted))))
+                .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        EnableRoute("/enable-recipient", stageRequest, organization, credentialSetup);
+        EnableRoute("/enable-wrong-org", stageRequest, other, credentialSetup);
+        EnableRoute("/enable-unavailable", stageRequest, organization, unavailableCredentialSetup);
+        app.MapPost("/target-identity", (HttpContext context) =>
+        {
+            var identity = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
+            return identity is not null && identity.Issuer == authority &&
+                identity.Subject == Required("PROBE_TARGET_SUBJECT")
+                ? Results.NoContent() : Results.StatusCode(403);
+        }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
         {
@@ -394,9 +423,34 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/recipient-password", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Conflict);
                     Console.WriteLine("PASS: recipient password replacement denied after process and database restart");
                     break;
+                case "enable-no-grant":
+                    await Expect("/enable-recipient", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: missing activation grant prevents provider enablement");
+                    break;
+                case "enable":
+                    var enabler = Required("PROBE_WITNESS_TOKEN");
+                    await Expect("/enable-recipient", null, HttpStatusCode.Unauthorized);
+                    await Expect("/enable-recipient", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/enable-recipient", Required("PROBE_WITNESS_LOW_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/enable-wrong-org", enabler, HttpStatusCode.Forbidden);
+                    await Expect("/enable-unavailable", enabler, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/enable-recipient", enabler, HttpStatusCode.NoContent);
+                    await Expect("/enable-recipient", enabler, HttpStatusCode.Conflict);
+                    Console.WriteLine("PASS: exact provider account enabled once after verified credential setup and explicit activation grant");
+                    break;
+                case "enable-retry":
+                    await Expect("/enable-recipient", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Conflict);
+                    Console.WriteLine("PASS: external enablement cannot be repeated after process and database restart");
+                    break;
+                case "target-login":
+                    await Expect("/target-identity", Required("PROBE_TARGET_TOKEN"), HttpStatusCode.NoContent);
+                    await Expect("/target-identity", actorToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: actual target authorization-code token verified by production bearer middleware");
+                    break;
                 case "witness-logged-out":
                     await Expect("/witness", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
                     await Expect("/recipient-password", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/enable-recipient", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: actual witness provider logout denies attestation");
                     break;
                 case "logged-out":

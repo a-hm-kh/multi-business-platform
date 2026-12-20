@@ -368,6 +368,23 @@ def recipient_password_setup_checks():
     print('PASS: one-shot recipient password replacement, exact attested session and immutable observation, isolated privileges')
 
 
+def provider_enablement_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=22")
+    assert result.returncode == 0 and result.stdout.strip() == 'provider_enablement'
+    fixture = (ROOT / 'database/platform/tests/provider_enablement.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Provider enablement fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Provider enablement fixture rollback failed'
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_enablement_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0', 'Provider enablement fixture role survived rollback'
+    print('PASS: one-shot provider enablement, explicit activation grant, exact credential and local activation denial')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -407,6 +424,7 @@ def main():
     recipient_handoff_challenge_checks()
     independent_handoff_attestation_checks()
     recipient_password_setup_checks()
+    provider_enablement_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')

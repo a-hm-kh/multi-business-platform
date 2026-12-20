@@ -59,7 +59,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
 
     def put(path, fields):
         status, _ = request('PUT', realm + path, admin, fields)
-        require(status == 200 or status == 204, 'Fixture administration update failed')
+        require(status in (200, 204), 'Fixture administration update failed: HTTP ' + str(status))
 
     profile = admin_json('/users/profile')
     for name in ('platformEnrollmentOwner', 'platformEnrollmentOrganization'):
@@ -172,8 +172,8 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state):
-        def probe(stage, marker, additional_marker=None, handoff_marker=None):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state):
+        def probe(stage, marker, additional_marker=None, handoff_marker=None, recipient_input=None):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
                  '-c', 'Release', '--no-build', '--no-restore', '--', 'provision-coordinator'],
@@ -181,30 +181,32 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                                    PROBE_PROVISIONING_SECRET=secret, PROBE_INTROSPECTION_SECRET=introspection_secret,
                                    PROBE_ACCESS_TOKEN=high['access_token'], PROBE_LOW_ACTOR_TOKEN=low['access_token'],
                                    PROBE_COORDINATOR_STAGE=stage, **config),
-                capture_output=True, text=True, timeout=120)
+                input=recipient_input if recipient_input is not None else b'', capture_output=True, timeout=120)
+            stdout = result.stdout.decode('utf-8', errors='replace')
+            stderr = result.stderr.decode('utf-8', errors='replace')
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable)) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable|enable-recipient|enable-wrong-org|enable-unavailable|target-identity)) HTTP (\d{3}) expected (\d{3})', stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
-            require(marker in result.stdout, 'Missing coordinator evidence')
+            require(marker in stdout, 'Missing coordinator evidence')
             print(marker, flush=True)
             if additional_marker is not None:
-                require(additional_marker in result.stdout, 'Missing additional coordinator evidence')
+                require(additional_marker in stdout, 'Missing additional coordinator evidence')
                 print(additional_marker, flush=True)
             if handoff_marker is not None:
-                require(handoff_marker in result.stdout, 'Missing handoff evidence')
+                require(handoff_marker in stdout, 'Missing handoff evidence')
                 print(handoff_marker, flush=True)
 
         def reservation_username(request_id):
             return 'enroll-' + config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '') + '-' + request_id.replace('-', '')
 
-        def provider_account(reservation, request_id=None, credential_id=None, temporary=True):
+        def provider_account(reservation, request_id=None, credential_id=None, temporary=True, enabled=False):
             username = reservation_username(request_id or config['PROBE_RESERVATION_REQUEST'])
             matches = admin_json('/users?' + urllib.parse.urlencode({'username': username, 'exact': 'true', 'max': 2}))
             require(len(matches) == 1, 'Expected exactly one reserved provider account')
             user = admin_json('/users/' + matches[0]['id'])
-            require(user['username'] == username and user.get('enabled') is False
+            require(user['username'] == username and user.get('enabled') is enabled
                     and user.get('attributes', {}).get('platformEnrollmentOwner') == [reservation['nonce'].replace('-', '')]
                     and user.get('attributes', {}).get('platformEnrollmentOrganization') == [config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '')],
                     'Reserved provider readback did not match committed ownership')
@@ -289,7 +291,9 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         restart()
         probe('witness-retry', 'PASS: independent attestation cannot be replayed after database restart')
         require(witness_state() == witnessed, 'Independent attestation audit changed after restart')
-        probe('recipient-password', 'PASS: actual recipient-simulated password replaces discarded temporary credential once while account remains disabled')
+        recipient_secret = secrets.token_bytes(32)
+        probe('recipient-password', 'PASS: actual recipient-simulated password replaces discarded temporary credential once while account remains disabled',
+              recipient_input=recipient_secret)
         recipient_setup = recipient_password_state()
         require(provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False) == staged['subject']
                 and staging_state() == staged and witness_state() == witnessed and initial_write_state() == initial_write,
@@ -297,6 +301,63 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         restart()
         probe('recipient-password-retry', 'PASS: recipient password replacement denied after process and database restart')
         require(recipient_password_state() == recipient_setup, 'Recipient password audit changed after restart')
+        probe('enable-no-grant', 'PASS: missing activation grant prevents provider enablement')
+        grant_enablement()
+        # Fixture-only synthetic profile completion, not a production profile
+        # or recipient identity verification process. Preserve ownership attributes.
+        # The reserved username has 72 characters; using it as an email local
+        # part exceeds the 64-octet limit. Use a short synthetic address.
+        target_profile = admin_json('/users/' + staged['subject'])
+        put('/users/' + staged['subject'], {
+            'username': target_profile['username'], 'enabled': False,
+            'attributes': target_profile['attributes'], 'requiredActions': target_profile.get('requiredActions', []),
+            'firstName': 'Disposable', 'lastName': 'Recipient',
+            'email': 'recipient-' + staged['subject'].replace('-', '') + '@example.invalid'})
+        require(provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False) == staged['subject'],
+                'Fixture profile setup changed provider ownership or credential')
+        probe('enable', 'PASS: exact provider account enabled once after verified credential setup and explicit activation grant')
+        enabled_evidence = enablement_state()
+        require(provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False, enabled=True) == staged['subject']
+                and staging_state() == staged, 'Provider enablement changed inactive local account')
+        # Real browser authorization-code/PKCE exchange with the exact secret
+        # written by the previous disposable process. No password in argv/env.
+        target_logout, _, target_tokens = browser_login(metadata, base,
+            reservation_username(config['PROBE_STAGE_REQUEST']), recipient_secret.hex().upper())
+        del recipient_secret
+        require(token_claims(target_tokens['access_token']).get('sub') == staged['subject'],
+                'Target login returned a different identity')
+        config['PROBE_TARGET_TOKEN'] = target_tokens['access_token']
+        config['PROBE_TARGET_SUBJECT'] = staged['subject']
+        probe('target-login', 'PASS: actual target authorization-code token verified by production bearer middleware')
+        result = subprocess.run(
+            ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+             '-c', 'Release', '--no-build', '--no-restore'],
+            cwd=root, env=dict(os.environ, **config, PROBE_AUTHORITY=metadata['issuer'],
+                PROBE_ACCESS_TOKEN=target_tokens['access_token'], PROBE_ID_TOKEN=target_tokens['id_token'],
+                PROBE_EXPECTED_SUBJECT=staged['subject'], PROBE_SESSION_STAGE='suspended',
+                PROBE_INTROSPECTION_SECRET=introspection_secret, PROBE_INTROSPECTION_EXPECTED='local-denied'),
+            capture_output=True, text=True, timeout=90)
+        if result.returncode:
+            # Only numeric status evidence and fixed exception categories;
+            # never forward arbitrary subprocess output, tokens or secrets.
+            import re
+            match = re.search(r'Unexpected probe status: (\d{3}); expected (\d{3})\.', result.stderr)
+            detail = ('; HTTP ' + match[1] + ' expected ' + match[2]) if match else ''
+            if 'NpgsqlException' in result.stderr or 'SocketException' in result.stderr:
+                detail += '; database/transport exception'
+            raise RuntimeError('Inactive local target probe failed (exit ' + str(result.returncode) + ')' + detail)
+        require('PASS: provider-aware session gate (local-denied)' in result.stdout,
+                'Missing inactive local target denial evidence')
+        print('PASS: real recipient password and verified provider token still cannot authorize internal account/session/business access', flush=True)
+        status, _, _ = target_logout(metadata['end_session_endpoint'], {
+            'client_id': 'business-native', 'refresh_token': target_tokens['refresh_token']})
+        require(status == 204, 'Target provider logout failed')
+        del config['PROBE_TARGET_TOKEN']
+        del config['PROBE_TARGET_SUBJECT']
+        restart()
+        probe('enable-retry', 'PASS: external enablement cannot be repeated after process and database restart')
+        require(enablement_state() == enabled_evidence and staging_state() == staged,
+                'Provider enablement evidence or inactive local state changed after restart')
         status, _, _ = witness_logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': witness_high['refresh_token']})
         require(status == 204, 'Independent witness provider logout failed')
@@ -306,14 +367,15 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         require(status == 204, 'Coordinator actor provider logout failed')
         probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
         require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged and len(reserved_users()) == 6
-                and witness_state() == witnessed and recipient_password_state() == recipient_setup
+                and witness_state() == witnessed and recipient_password_state() == recipient_setup and enablement_state() == enabled_evidence
                 and credential_state() == authorization and initial_write_state() == initial_write and handoff_state() == handoff
-                and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False) == staged['subject'],
+                and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False, enabled=True) == staged['subject'],
                 'Coordinator retry or denied request changed committed cancellation/staging evidence')
         print('PASS: committed cancellation audit preserved, exact disabled orphan retained, missing account not created, no extra internal accounts or sessions', flush=True)
-        print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit and no target session', flush=True)
+        print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit and no target local session', flush=True)
         print('PASS: single committed digest-only authorization and claim audit survive restart and logout; no target session', flush=True)
-        print('PASS: initial temporary password observation audit survives subsequent replacement, restart and denied retries; target remains disabled and inactive', flush=True)
-        print('PASS: simulated handoff confirmation audit survives actual database restart and actor logout; no recipient login or activation', flush=True)
-        print('PASS: independent witness attestation audit survives database restart and both actor logouts; target remains disabled', flush=True)
-        print('PASS: one recipient-simulated replacement credential and immutable audit survive restart and logout; no recipient session', flush=True)
+        print('PASS: initial temporary password observation audit survives subsequent replacement, restart and denied retries; target remains locally inactive', flush=True)
+        print('PASS: simulated handoff confirmation audit survives actual database restart and actor logout; no local activation', flush=True)
+        print('PASS: independent witness attestation audit survives database restart and both actor logouts; target remains locally inactive', flush=True)
+        print('PASS: one recipient-simulated replacement credential and immutable audit survive restart and logout; no local recipient session', flush=True)
+        print('PASS: exact provider enablement audit survives restart and logout; real target login verified, internal business access remains denied', flush=True)

@@ -239,6 +239,54 @@ internal sealed class VerifiedCredentialSetup
         finally { if (secret is not null) CryptographicOperations.ZeroMemory(secret); }
     }
 
+    // Development-only external enablement. Local business access is still
+    // denied; uncertain dispatch requires explicit later compensation.
+    internal async Task<CredentialSetupOutcome> EnableRecipientAsync(HttpContext context, Guid request,
+        Guid organization, CancellationToken cancellationToken)
+    {
+        if (request == Guid.Empty || organization == Guid.Empty) return CredentialSetupOutcome.Denied;
+        try
+        {
+            var (gate, actor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (actor is null) return Map(gate);
+            if (actor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var lookup = await QueryAsync("SELECT control.resolve_provider_enablement_nonce(@request,@org,@issuer,@subject,@sid)",
+                request, organization, actor, null, null, null, cancellationToken);
+            if (lookup is DBNull) return CredentialSetupOutcome.Denied;
+            if (lookup is not Guid nonce || nonce == Guid.Empty)
+                throw new InvalidOperationException("Unexpected provider enablement lookup result.");
+            var reservation = new ProviderEnrollmentReservation(organization, request, nonce);
+            var before = await provisioner.InspectRecipientPasswordAsync(reservation, cancellationToken);
+            if (before.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (before.State != ProviderProvisioningState.RecipientPasswordObserved ||
+                !Guid.TryParseExact(before.Subject, "D", out var subject) || subject == Guid.Empty ||
+                before.CredentialId is not Guid credential || credential == Guid.Empty)
+                return CredentialSetupOutcome.Conflict;
+            var (writeGate, writeActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (writeActor is null) return Map(writeGate);
+            if (writeActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var started = await QueryAsync(
+                "SELECT control.begin_provider_enablement(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@credential)",
+                request, organization, writeActor, nonce, subject, null, cancellationToken, credential);
+            if (started is not bool accepted) throw new InvalidOperationException("Unexpected enablement dispatch result.");
+            if (!accepted) return CredentialSetupOutcome.Denied;
+            var observed = await provisioner.EnableRecipientAsync(reservation, subject, credential, cancellationToken);
+            if (observed.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (observed.State != ProviderProvisioningState.EnabledRecipientObserved || observed.CredentialId != credential)
+                return CredentialSetupOutcome.Conflict;
+            var (finalGate, finalActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (finalActor is null) return Map(finalGate);
+            if (finalActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var result = await QueryAsync(
+                "SELECT control.observe_provider_enablement(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@credential)",
+                request, organization, finalActor, nonce, subject, null, cancellationToken, credential);
+            if (result is not bool recorded) throw new InvalidOperationException("Unexpected enablement observation result.");
+            return recorded ? CredentialSetupOutcome.Claimed : CredentialSetupOutcome.Denied;
+        }
+        catch (NpgsqlException) { return CredentialSetupOutcome.Unavailable; }
+        catch (TimeoutException) { return CredentialSetupOutcome.Unavailable; }
+    }
+
     private async Task<CredentialSetupOutcome> ExecuteHandoffAsync(HttpContext context, Guid request, Guid organization,
         byte[] digest, bool issue, CancellationToken cancellationToken)
     {
