@@ -61,7 +61,11 @@ internal sealed class ControlDatabaseHealthCheck : IHealthCheck
             m.Name == "provider_enablement", cancellationToken);
         var verifiedTargetLoginVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 23 &&
             m.Name == "verified_target_login", cancellationToken);
-        if (!verifiedTargetLoginVersion || !providerEnablementVersion || !recipientPasswordVersion || !independentHandoffVersion || !handoffVersion || !initialCredentialVersion || !credentialSetupVersion || !providerStagingVersion || !cancellationVersion || !reservationVersion || !activationVersion || !sessionApprovalVersion || !boundEnrollmentVersion || !enrollmentVersion || !version || !identityVersion || !externalVersion || !bindingVersion || !lifecycleVersion || !logoutVersion || !scopeVersion || !continuousVersion || !receiptVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
+        var localActivationVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 24 &&
+            m.Name == "verified_local_activation", cancellationToken);
+        var scopedAccountManagementVersion = await db.SchemaMigrations.AnyAsync(m => m.Version == 25 &&
+            m.Name == "scoped_account_management", cancellationToken);
+        if (!scopedAccountManagementVersion || !localActivationVersion || !verifiedTargetLoginVersion || !providerEnablementVersion || !recipientPasswordVersion || !independentHandoffVersion || !handoffVersion || !initialCredentialVersion || !credentialSetupVersion || !providerStagingVersion || !cancellationVersion || !reservationVersion || !activationVersion || !sessionApprovalVersion || !boundEnrollmentVersion || !enrollmentVersion || !version || !identityVersion || !externalVersion || !bindingVersion || !lifecycleVersion || !logoutVersion || !scopeVersion || !continuousVersion || !receiptVersion) return HealthCheckResult.Unhealthy("Required schema migration missing.");
         // Verify read permissions and table/column mappings without returning registry data.
         await db.Organizations.Take(1).ToListAsync(cancellationToken);
         await db.TenantDatabases.Take(1).ToListAsync(cancellationToken);
