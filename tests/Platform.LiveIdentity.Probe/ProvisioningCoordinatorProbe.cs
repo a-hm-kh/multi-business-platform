@@ -272,6 +272,16 @@ internal static class ProvisioningCoordinatorProbe
                 identity.Subject == Required("PROBE_TARGET_SUBJECT")
                 ? Results.NoContent() : Results.StatusCode(403);
         }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        void TargetProofRoute(string route, Guid request, Guid org, VerifiedCredentialSetup service)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                CredentialResult(await service.RecordTargetLoginAsync(context, request, org, context.RequestAborted))))
+                .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        TargetProofRoute("/target-proof", stageRequest, organization, credentialSetup);
+        TargetProofRoute("/target-proof-wrong-org", stageRequest, other, credentialSetup);
+        TargetProofRoute("/target-proof-unavailable", stageRequest, organization, unavailableCredentialSetup);
+        TargetProofRoute("/target-proof-cancelled", requestId, organization, credentialSetup);
         await app.StartAsync();
         try
         {
@@ -446,6 +456,24 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/target-identity", Required("PROBE_TARGET_TOKEN"), HttpStatusCode.NoContent);
                     await Expect("/target-identity", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: actual target authorization-code token verified by production bearer middleware");
+                    var targetToken = Required("PROBE_TARGET_TOKEN");
+                    await Expect("/target-proof", null, HttpStatusCode.Unauthorized);
+                    await Expect("/target-proof", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/target-proof", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/target-proof-wrong-org", targetToken, HttpStatusCode.Forbidden);
+                    await Expect("/target-proof-cancelled", targetToken, HttpStatusCode.Forbidden);
+                    await Expect("/target-proof-unavailable", targetToken, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/target-proof", targetToken, HttpStatusCode.NoContent);
+                    await Expect("/target-proof", targetToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: exact live target login evidence committed once without local activation");
+                    break;
+                case "target-proof-retry":
+                    await Expect("/target-proof", Required("PROBE_TARGET_TOKEN"), HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: target login evidence cannot be replayed after database restart");
+                    break;
+                case "target-proof-logged-out":
+                    await Expect("/target-proof", Required("PROBE_TARGET_TOKEN"), HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: logged-out target token denied by live provider check");
                     break;
                 case "witness-logged-out":
                     await Expect("/witness", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);

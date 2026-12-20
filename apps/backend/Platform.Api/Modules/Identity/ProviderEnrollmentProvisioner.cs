@@ -61,8 +61,11 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
     internal Task<ProviderProvisioningResult> InspectRecipientPasswordAsync(ProviderEnrollmentReservation reservation,
         CancellationToken cancellationToken) => ExecuteAsync(reservation, false, cancellationToken, expectInitialPassword: true, expectRecipientPassword: true);
 
+    internal Task<ProviderProvisioningResult> InspectEnabledRecipientAsync(ProviderEnrollmentReservation reservation,
+        CancellationToken cancellationToken) => ExecuteAsync(reservation, false, cancellationToken, true, true, true);
+
     private async Task<ProviderProvisioningResult> ExecuteAsync(ProviderEnrollmentReservation reservation,
-        bool allowCreate, CancellationToken cancellationToken, bool expectInitialPassword = false, bool expectRecipientPassword = false)
+        bool allowCreate, CancellationToken cancellationToken, bool expectInitialPassword = false, bool expectRecipientPassword = false, bool expectEnabled = false)
     {
         if (reservation.OrganizationId == Guid.Empty || reservation.RequestId == Guid.Empty ||
             reservation.OwnershipNonce == Guid.Empty)
@@ -86,7 +89,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
                 return Unavailable("token-format");
 
             stage = "initial-lookup";
-            var existing = await LookupAsync(reservation, token, deadline.Token, expectInitialPassword, expectRecipientPassword);
+            var existing = await LookupAsync(reservation, token, deadline.Token, expectInitialPassword, expectRecipientPassword, expectEnabled);
             if (existing is not null) return existing;
             if (!allowCreate) return new(ProviderProvisioningState.Missing);
             stage = "create";

@@ -52,9 +52,9 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     admin = json.loads(payload)['access_token']
     realm = '/admin/realms/business'
 
-    def admin_json(path):
-        status, payload = request('GET', realm + path, admin)
-        require(status == 200, 'Fixture administration lookup failed')
+    def admin_json(path, read_token=None):
+        status, payload = request('GET', realm + path, admin if read_token is None else read_token)
+        require(status == 200, 'Fixture administration lookup failed: HTTP ' + str(status))
         return json.loads(payload)
 
     def put(path, fields):
@@ -105,18 +105,22 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     require(len(scopes) == 1, 'Missing built-in Admin API client scope')
     status, _ = request('PUT', realm + '/clients/' + provisioner_id + '/optional-client-scopes/' + scopes[0]['id'], admin)
     require(status == 204, 'Fixture Admin API scope assignment failed')
-    status, payload = request('POST', '/realms/business/protocol/openid-connect/token', fields={
-        'grant_type': 'client_credentials', 'client_id': client_id, 'client_secret': secret,
-        'scope': 'kc-admin-api'}, form=True)
-    require(status == 200, 'Scoped service account authentication failed')
-    service_token = json.loads(payload)['access_token']
-    part = service_token.split('.')[1]
-    claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
-    audience = claims.get('aud', [])
-    if isinstance(audience, str):
-        audience = [audience]
-    require('kc-admin-api' in claims.get('scope', '').split() and base + realm in audience,
-            'Missing explicit Admin API scope or audience')
+    def scoped_fixture_token():
+        status, payload = request('POST', '/realms/business/protocol/openid-connect/token', fields={
+            'grant_type': 'client_credentials', 'client_id': client_id, 'client_secret': secret,
+            'scope': 'kc-admin-api'}, form=True)
+        require(status == 200, 'Scoped service account authentication failed')
+        service_token = json.loads(payload)['access_token']
+        part = service_token.split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+        audience = claims.get('aud', [])
+        if isinstance(audience, str):
+            audience = [audience]
+        require('kc-admin-api' in claims.get('scope', '').split() and base + realm in audience,
+                'Missing explicit Admin API scope or audience')
+        return service_token
+
+    service_token = scoped_fixture_token()
     print('PASS: Admin API requires dedicated scope and matching audience; unscoped service token denied', flush=True)
     status, _ = request('GET', '/admin/realms/platform-admin/users?max=1', service_token)
     require(status in (401, 403), 'Provisioning service crossed admin realm boundary')
@@ -126,8 +130,8 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     require(status == 200 and json.loads(payload) == [], 'Fixture service user lookup failed: HTTP ' + str(status))
     print('PASS: disposable provisioning service can query users but cannot read central admin users or client registry', flush=True)
 
-    def reserved_users():
-        return admin_json('/users?username=enroll-&max=100')
+    def reserved_users(read_token=None):
+        return admin_json('/users?username=enroll-&max=100', read_token)
 
     before = reserved_users()
     require(not before, 'Unexpected pre-existing reserved users')
@@ -172,7 +176,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None, recipient_input=None):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
@@ -186,7 +190,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
             stderr = result.stderr.decode('utf-8', errors='replace')
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable|enable-recipient|enable-wrong-org|enable-unavailable|target-identity)) HTTP (\d{3}) expected (\d{3})', stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable|enable-recipient|enable-wrong-org|enable-unavailable|target-identity|target-proof|target-proof-wrong-org|target-proof-cancelled|target-proof-unavailable)) HTTP (\d{3}) expected (\d{3})', stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
             require(marker in stdout, 'Missing coordinator evidence')
@@ -201,16 +205,16 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         def reservation_username(request_id):
             return 'enroll-' + config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '') + '-' + request_id.replace('-', '')
 
-        def provider_account(reservation, request_id=None, credential_id=None, temporary=True, enabled=False):
+        def provider_account(reservation, request_id=None, credential_id=None, temporary=True, enabled=False, read_token=None):
             username = reservation_username(request_id or config['PROBE_RESERVATION_REQUEST'])
-            matches = admin_json('/users?' + urllib.parse.urlencode({'username': username, 'exact': 'true', 'max': 2}))
+            matches = admin_json('/users?' + urllib.parse.urlencode({'username': username, 'exact': 'true', 'max': 2}), read_token)
             require(len(matches) == 1, 'Expected exactly one reserved provider account')
-            user = admin_json('/users/' + matches[0]['id'])
+            user = admin_json('/users/' + matches[0]['id'], read_token)
             require(user['username'] == username and user.get('enabled') is enabled
                     and user.get('attributes', {}).get('platformEnrollmentOwner') == [reservation['nonce'].replace('-', '')]
                     and user.get('attributes', {}).get('platformEnrollmentOrganization') == [config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '')],
                     'Reserved provider readback did not match committed ownership')
-            credentials = admin_json('/users/' + user['id'] + '/credentials')
+            credentials = admin_json('/users/' + user['id'] + '/credentials', read_token)
             if credential_id is None:
                 require(not credentials, 'Unexpected provider credential')
             else:
@@ -328,7 +332,17 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 'Target login returned a different identity')
         config['PROBE_TARGET_TOKEN'] = target_tokens['access_token']
         config['PROBE_TARGET_SUBJECT'] = staged['subject']
-        probe('target-login', 'PASS: actual target authorization-code token verified by production bearer middleware')
+        probe('target-login', 'PASS: actual target authorization-code token verified by production bearer middleware',
+              'PASS: exact live target login evidence committed once without local activation')
+        target_login = target_login_state()
+        target_claims = token_claims(target_tokens['access_token'])
+        require(target_login['sid'] == target_claims['sid'] and target_login['authenticated_at'] == target_claims['auth_time']
+                and target_login['credential_id'] == recipient_setup['credential_id']
+                and staging_state() == staged, 'Committed target proof does not match exact live token or changed local account')
+        restart()
+        probe('target-proof-retry', 'PASS: target login evidence cannot be replayed after database restart')
+        require(target_login_state() == target_login and staging_state() == staged,
+                'Target login evidence changed after restart')
         result = subprocess.run(
             ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
              '-c', 'Release', '--no-build', '--no-restore'],
@@ -352,6 +366,8 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         status, _, _ = target_logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': target_tokens['refresh_token']})
         require(status == 204, 'Target provider logout failed')
+        probe('target-proof-logged-out', 'PASS: logged-out target token denied by live provider check')
+        require(target_login_state() == target_login, 'Target logout changed original evidence')
         del config['PROBE_TARGET_TOKEN']
         del config['PROBE_TARGET_SUBJECT']
         restart()
@@ -366,10 +382,15 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
             'client_id': 'business-native', 'refresh_token': high['refresh_token']})
         require(status == 204, 'Coordinator actor provider logout failed')
         probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
-        require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged and len(reserved_users()) == 6
+        # Final independent HTTP readback uses the existing realm-scoped
+        # fixture service identity, not a long-lived bootstrap administrator.
+        # All customer and witness logout assertions remain unchanged.
+        final_read_token = scoped_fixture_token()
+        require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged and len(reserved_users(final_read_token)) == 6
                 and witness_state() == witnessed and recipient_password_state() == recipient_setup and enablement_state() == enabled_evidence
+                and target_login_state() == target_login
                 and credential_state() == authorization and initial_write_state() == initial_write and handoff_state() == handoff
-                and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False, enabled=True) == staged['subject'],
+                and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False, enabled=True, read_token=final_read_token) == staged['subject'],
                 'Coordinator retry or denied request changed committed cancellation/staging evidence')
         print('PASS: committed cancellation audit preserved, exact disabled orphan retained, missing account not created, no extra internal accounts or sessions', flush=True)
         print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit and no target local session', flush=True)
@@ -379,3 +400,4 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         print('PASS: independent witness attestation audit survives database restart and both actor logouts; target remains locally inactive', flush=True)
         print('PASS: one recipient-simulated replacement credential and immutable audit survive restart and logout; no local recipient session', flush=True)
         print('PASS: exact provider enablement audit survives restart and logout; real target login verified, internal business access remains denied', flush=True)
+        print('PASS: exact live target login receipt survives restart and logout; no local activation or target session', flush=True)
