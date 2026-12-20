@@ -120,7 +120,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
     // Only called after a committed one-shot dispatch intent. Never retries
     // the password write or changes enabled status. The caller retains the
     // random secret in process; no recipient delivery is implemented here.
-    internal async Task<ProviderProvisioningResult> SetInitialPasswordAsync(ProviderEnrollmentReservation reservation,
+    internal Task<ProviderProvisioningResult> SetInitialPasswordAsync(ProviderEnrollmentReservation reservation,
         Guid expectedSubject, byte[] randomSecret, CancellationToken cancellationToken) =>
         WritePasswordAsync(reservation, expectedSubject, randomSecret, null, cancellationToken);
 
