@@ -172,8 +172,8 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state):
-        def probe(stage, marker):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state):
+        def probe(stage, marker, additional_marker=None):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
                  '-c', 'Release', '--no-build', '--no-restore', '--', 'provision-coordinator'],
@@ -184,25 +184,35 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 capture_output=True, text=True, timeout=120)
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim)) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable)) HTTP (\d{3}) expected (\d{3})', result.stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
             require(marker in result.stdout, 'Missing coordinator evidence')
             print(marker, flush=True)
+            if additional_marker is not None:
+                require(additional_marker in result.stdout, 'Missing additional coordinator evidence')
+                print(additional_marker, flush=True)
 
         def reservation_username(request_id):
             return 'enroll-' + config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '') + '-' + request_id.replace('-', '')
 
-        def provider_account(reservation, request_id=None):
+        def provider_account(reservation, request_id=None, credential_id=None):
             username = reservation_username(request_id or config['PROBE_RESERVATION_REQUEST'])
             matches = admin_json('/users?' + urllib.parse.urlencode({'username': username, 'exact': 'true', 'max': 2}))
             require(len(matches) == 1, 'Expected exactly one reserved provider account')
             user = admin_json('/users/' + matches[0]['id'])
             require(user['username'] == username and user.get('enabled') is False
                     and user.get('attributes', {}).get('platformEnrollmentOwner') == [reservation['nonce'].replace('-', '')]
-                    and user.get('attributes', {}).get('platformEnrollmentOrganization') == [config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '')]
-                    and not admin_json('/users/' + user['id'] + '/credentials'),
+                    and user.get('attributes', {}).get('platformEnrollmentOrganization') == [config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '')],
                     'Reserved provider readback did not match committed ownership')
+            credentials = admin_json('/users/' + user['id'] + '/credentials')
+            if credential_id is None:
+                require(not credentials, 'Unexpected provider credential')
+            else:
+                require(len(credentials) == 1 and credentials[0].get('id') == credential_id
+                        and credentials[0].get('type') == 'password'
+                        and 'UPDATE_PASSWORD' in user.get('requiredActions', []),
+                        'Exact temporary password metadata not observed')
             return user['id']
 
         probe('interrupt', 'PASS: verified reservation committed before disabled provider creation; interrupted before binding')
@@ -244,22 +254,30 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         probe('stage-retry', 'PASS: exact verified staging retry cannot recreate or cancel staged account')
         require(staging_state() == staged and len(reserved_users()) == 6,
                 'Staging retry changed durable account or audit evidence')
-        probe('credential', 'PASS: verified single-use credential setup authorization issued and claimed without password, delivery or target activation')
+        probe('credential', 'PASS: verified single-use credential setup authorization issued and claimed without password, delivery or target activation',
+              'PASS: actual initial temporary password written once and observed on exact disabled account; no delivery or activation')
         authorization = credential_state()
-        require(staging_state() == staged and provider_account(staged, config['PROBE_STAGE_REQUEST']) == staged['subject'],
-                'Credential authorization unexpectedly changed account state')
+        initial_write = initial_write_state()
+        require(staging_state() == staged
+                and provider_account(staged, config['PROBE_STAGE_REQUEST'], initial_write['credential_id']) == staged['subject']
+                and provider_account(after) == provider_subject and provider_account(rows[orphan_request], orphan_request) == orphan_subject
+                and len(reserved_users()) == 6, 'Initial write changed unrelated provider account or local state')
         restart()
-        require(credential_state() == authorization, 'Credential authorization lost or changed after restart')
+        require(credential_state() == authorization and initial_write_state() == initial_write,
+                'Credential authorization or write audit lost or changed after restart')
         probe('credential-retry', 'PASS: committed authorization cannot be reissued after process and database restart')
-        require(credential_state() == authorization and staging_state() == staged,
-                'Credential replay or reissue changed durable evidence')
+        require(credential_state() == authorization and staging_state() == staged and initial_write_state() == initial_write
+                and provider_account(staged, config['PROBE_STAGE_REQUEST'], initial_write['credential_id']) == staged['subject'],
+                'Credential replay or reissue changed durable evidence or provider credential')
         status, _, _ = logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': high['refresh_token']})
         require(status == 204, 'Coordinator actor provider logout failed')
         probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
         require(cancellation_state(staged=True) == cancelled and staging_state() == staged and len(reserved_users()) == 6
-                and credential_state() == authorization and provider_account(staged, config['PROBE_STAGE_REQUEST']) == staged['subject'],
+                and credential_state() == authorization and initial_write_state() == initial_write
+                and provider_account(staged, config['PROBE_STAGE_REQUEST'], initial_write['credential_id']) == staged['subject'],
                 'Coordinator retry or denied request changed committed cancellation/staging evidence')
         print('PASS: committed cancellation audit preserved, exact disabled orphan retained, missing account not created, no extra internal accounts or sessions', flush=True)
         print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit and no target session', flush=True)
-        print('PASS: single committed digest-only authorization and claim audit survive restart and logout; no provider credentials or target session', flush=True)
+        print('PASS: single committed digest-only authorization and claim audit survive restart and logout; no target session', flush=True)
+        print('PASS: one exact temporary password credential and committed observation audit survive restart and denied retries; target remains disabled and inactive', flush=True)
