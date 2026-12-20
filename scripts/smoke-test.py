@@ -169,7 +169,7 @@ def organization_account_policy_checks():
     for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions','customer_session_bindings'):
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Account policy fixture rollback failed'
-    print('PASS: independent immutable account scope, open-ended 72-hour simulated lifecycle, multi-device suspension, other account unaffected and audit')
+    print('PASS: independent immutable account scope, uniform original-authentication deadline, multi-device suspension, other account unaffected and audit')
 
 
 def provider_logout_receipt_checks():
@@ -407,6 +407,8 @@ def verified_identity_operations_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'verified_local_activation'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=25")
     assert result.returncode == 0 and result.stdout.strip() == 'scoped_account_management'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=26")
+    assert result.returncode == 0 and result.stdout.strip() == 'uniform_session_deadline'
     fixture = (ROOT / 'database/platform/tests/verified_identity_operations.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
