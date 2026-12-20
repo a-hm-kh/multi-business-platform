@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from live_identity_login import verify_live_login, verify_live_enrollment
+from live_identity_login import verify_live_login, verify_live_enrollment, browser_login
 from provider_renewal_boundary import verify_provider_boundary
 from live_provider_logout import verify_live_logout
 from enrollment_mfa_fixture import configure_mfa_fixture, add_fixture_otp
@@ -164,6 +164,27 @@ def main():
         witness_otp = add_fixture_otp(witness_actor)
         fixture['users'].append(witness_actor)
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
+        # Actual admin realm, disposable import only. Keep the native client
+        # disabled until the existing disabled-client assertion has passed.
+        admin_path = fixture_path.parent / 'platform-admin-realm.json'
+        admin_fixture = json.loads(admin_path.read_text(encoding='utf-8'))
+        admin_subject = str(uuid.uuid4())
+        admin_user = 'admin-fixture-' + uuid.uuid4().hex[:12]
+        admin_password = secrets.token_hex(32)
+        admin_actor = dict(fixture['users'][0], id=admin_subject, username=admin_user,
+                           email=admin_user + '@example.invalid',
+                           credentials=[{'type': 'password', 'value': admin_password, 'temporary': False}])
+        admin_otp = configure_mfa_fixture(admin_fixture, admin_actor)
+        admin_fixture['users'] = [admin_actor]
+        admin_native = admin_fixture['clients'][0]
+        require(admin_native['enabled'] is False, 'Checked-in admin client must remain disabled')
+        admin_native['protocolMappers'] = [{
+            'name': 'admin-api-audience', 'protocol': 'openid-connect',
+            'protocolMapper': 'oidc-audience-mapper', 'consentRequired': False,
+            'config': {'included.custom.audience': 'platform-admin-api',
+                       'id.token.claim': 'false', 'access.token.claim': 'true'}
+        }]
+        admin_path.write_text(json.dumps(admin_fixture), encoding='utf-8')
         shutil.copy2(ROOT / 'tests/identity-fixtures/logout_receiver.py', work)
         override = work / 'logout.override.yaml'
         override.write_text("""services:
@@ -191,7 +212,7 @@ def main():
             if check and result.returncode:
                 error = result.stderr
                 for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret,
-                               coordinator_password, coordinator_otp, witness_password, witness_otp]:
+                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -290,6 +311,11 @@ def main():
                                          coordinator_user, coordinator_password, coordinator_subject,
                                          coordinator_otp, introspection_secret, witness_user, witness_password,
                                          witness_subject, witness_otp)
+            # Only the disposable realm is changed. Issue a real low-assurance
+            # token to prove the API rejects it, then enforce provider minimum MFA.
+            from admin_identity_fixture import verify_admin_identity
+            verify_admin_identity(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT, admin, business,
+                                  admin_user, admin_password, admin_subject, admin_otp, username, password)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
