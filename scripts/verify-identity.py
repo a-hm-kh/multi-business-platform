@@ -200,7 +200,24 @@ def main():
             run('config', '--quiet')
             started = True
             run('up', '-d', timeout=600)
-            ready = wait_json(health + '/health/ready')
+            try:
+                ready = wait_json(health + '/health/ready')
+            except RuntimeError:
+                # Report only fixed diagnostic categories, never raw provider
+                # logs, import JSON, credential values, or connection strings.
+                result = run('logs', '--no-color', '--tail', '200', 'keycloak', 'identity-db', check=False)
+                output = (result.stdout + result.stderr).lower()
+                markers = [label for label, pattern in (
+                    ('credential_id_length', 'value too long for type character varying(36)'),
+                    ('constraint_violation', 'constraintviolationexception'),
+                    ('realm_import_failure', 'failed to import'),
+                    ('startup_failure', 'failed to start'),
+                    ('database_connection_failure', 'connection refused'),
+                    ('out_of_memory', 'outofmemoryerror'),
+                    ('port_conflict', 'address already in use')
+                ) if pattern in output]
+                print('Identity startup diagnostic categories: ' + (', '.join(markers) or 'none matched'), flush=True)
+                raise
             require(ready.get('status') == 'UP', 'Keycloak readiness failed')
             business = wait_json(base + '/realms/business/.well-known/openid-configuration')
             admin = wait_json(base + '/realms/platform-admin/.well-known/openid-configuration')
