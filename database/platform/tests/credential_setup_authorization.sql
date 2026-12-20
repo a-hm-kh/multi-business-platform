@@ -42,7 +42,7 @@ BEGIN
  THEN RAISE EXCEPTION 'Credential fixture staging failed'; END IF;
  -- Synthetic expired authorization; does not change the original reservation deadline.
  INSERT INTO control.credential_setup_authorizations(request_id,token_digest,issued_at,expires_at,issued_session_id)
- VALUES(expired_req,expired_digest,clock_timestamp()-interval '16 minutes',clock_timestamp()-interval '1 minute',v_session);
+ VALUES(expired_req,expired_digest,clock_timestamp()-interval '16 minutes',clock_timestamp()-interval '2 minutes',v_session);
  IF has_function_privilege('platform_runtime','control.resolve_credential_setup_nonce(uuid,uuid,text,text,text)','EXECUTE')
  OR has_function_privilege('platform_enrollment_writer','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE')
  OR has_function_privilege('platform_session_writer','control.claim_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE')
