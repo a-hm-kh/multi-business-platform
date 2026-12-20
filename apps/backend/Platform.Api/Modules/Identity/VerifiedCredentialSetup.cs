@@ -5,7 +5,7 @@ using Platform.Api.Modules.Authentication;
 
 namespace Platform.Api.Modules.Identity;
 
-internal enum CredentialSetupOutcome { Denied, Unavailable, Conflict, Issued, Claimed }
+internal enum CredentialSetupOutcome { Denied, Unavailable, Conflict, Issued, Claimed, PasswordObserved }
 
 // Secret is owned by the trusted caller and cleared on Dispose. Never serialize
 // or log this object, or return it through an HTTP response in this increment.
@@ -21,7 +21,8 @@ internal sealed class CredentialSetupTicket : IDisposable
 internal sealed record CredentialSetupResult(CredentialSetupOutcome Outcome, CredentialSetupTicket? Ticket = null);
 
 // Development-only authorization to a future credential setup operation.
-// No password, delivery, provider mutation, target login or activation.
+// Initial password write is disposable development-only. No recipient delivery,
+// target login or activation.
 internal sealed class VerifiedCredentialSetup
 {
     private readonly string connectionString;
@@ -67,6 +68,64 @@ internal sealed class VerifiedCredentialSetup
         CredentialSetupTicket ticket, CancellationToken cancellationToken) =>
         ExecuteAsync(context, request, organization, SHA256.HashData(ticket.Bytes), false, cancellationToken);
 
+    // A prior successful claim is necessary but insufficient: recheck the
+    // exact current session, MFA, inactive local target and provider account.
+    // Once dispatch intent commits, never retry the external password write.
+    // The test password is deliberately discarded; it is not delivered.
+    internal async Task<CredentialSetupOutcome> WriteInitialPasswordAsync(HttpContext context, Guid request,
+        Guid organization, CredentialSetupTicket ticket, CancellationToken cancellationToken)
+    {
+        if (request == Guid.Empty || organization == Guid.Empty) return CredentialSetupOutcome.Denied;
+        var digest = SHA256.HashData(ticket.Bytes);
+        byte[]? secret = null;
+        try
+        {
+            var (gate, actor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (actor is null) return Map(gate);
+            if (actor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var lookup = await QueryAsync("SELECT control.resolve_credential_setup_nonce(@request,@org,@issuer,@subject,@sid)",
+                request, organization, actor, null, null, null, cancellationToken);
+            if (lookup is DBNull) return CredentialSetupOutcome.Denied;
+            if (lookup is not Guid nonce || nonce == Guid.Empty)
+                throw new InvalidOperationException("Unexpected credential write lookup result.");
+            var reservation = new ProviderEnrollmentReservation(organization, request, nonce);
+            var before = await provisioner.InspectDisabledAsync(reservation, cancellationToken);
+            if (before.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (before.State != ProviderProvisioningState.Disabled ||
+                !Guid.TryParseExact(before.Subject, "D", out var subject) || subject == Guid.Empty)
+                return CredentialSetupOutcome.Conflict;
+            var (writeGate, writeActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (writeActor is null) return Map(writeGate);
+            if (writeActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var started = await QueryAsync(
+                "SELECT control.begin_initial_credential_write(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@digest)",
+                request, organization, writeActor, nonce, subject, digest, cancellationToken);
+            if (started is not bool accepted) throw new InvalidOperationException("Unexpected credential dispatch result.");
+            if (!accepted) return CredentialSetupOutcome.Denied;
+            secret = RandomNumberGenerator.GetBytes(32);
+            var observed = await provisioner.SetInitialPasswordAsync(reservation, subject, secret, cancellationToken);
+            if (observed.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (observed.State != ProviderProvisioningState.InitialPasswordObserved ||
+                observed.CredentialId is not Guid credential || credential == Guid.Empty)
+                return CredentialSetupOutcome.Conflict;
+            var (finalGate, finalActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (finalActor is null) return Map(finalGate);
+            if (finalActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var completed = await QueryAsync(
+                "SELECT control.observe_initial_credential_write(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@digest,@credential)",
+                request, organization, finalActor, nonce, subject, digest, cancellationToken, credential);
+            if (completed is not bool recorded) throw new InvalidOperationException("Unexpected credential observation result.");
+            return recorded ? CredentialSetupOutcome.PasswordObserved : CredentialSetupOutcome.Denied;
+        }
+        catch (NpgsqlException) { return CredentialSetupOutcome.Unavailable; }
+        catch (TimeoutException) { return CredentialSetupOutcome.Unavailable; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(digest);
+            if (secret is not null) CryptographicOperations.ZeroMemory(secret);
+        }
+    }
+
     private async Task<CredentialSetupOutcome> ExecuteAsync(HttpContext context, Guid request, Guid organization,
         byte[] digest, bool issue, CancellationToken cancellationToken)
     {
@@ -105,7 +164,7 @@ internal sealed class VerifiedCredentialSetup
         outcome == EnrollmentApprovalOutcome.ProviderUnavailable ? CredentialSetupOutcome.Unavailable : CredentialSetupOutcome.Denied;
 
     private async Task<object?> QueryAsync(string statement, Guid request, Guid organization,
-        VerifiedExternalIdentity actor, Guid? nonce, Guid? subject, byte[]? digest, CancellationToken cancellationToken)
+        VerifiedExternalIdentity actor, Guid? nonce, Guid? subject, byte[]? digest, CancellationToken cancellationToken, Guid? credential = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -123,6 +182,7 @@ internal sealed class VerifiedCredentialSetup
             command.Parameters.AddWithValue("providerSubject", NpgsqlDbType.Uuid, s);
             command.Parameters.AddWithValue("digest", NpgsqlDbType.Bytea, digest);
         }
+        if (credential is Guid id) command.Parameters.AddWithValue("credential", NpgsqlDbType.Uuid, id);
         var result = await command.ExecuteScalarAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return result;
