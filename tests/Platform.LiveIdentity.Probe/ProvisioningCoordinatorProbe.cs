@@ -505,6 +505,20 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/target-proof", targetToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: exact live target login evidence committed once without local activation");
                     break;
+                case "suspension-unavailable":
+                    var unavailableReconciler = new ProviderSuspensionReconciler(Required("PROBE_SUSPENSION_CONNECTION"), unavailable);
+                    if (await unavailableReconciler.ReconcileAsync(stageRequest, default) != CredentialSetupOutcome.Unavailable)
+                        throw new InvalidOperationException("Unavailable provider unexpectedly acknowledged suspension.");
+                    Console.WriteLine("PASS: unavailable provider leaves committed local suspension pending");
+                    break;
+                case "suspension-reconcile":
+                    var reconciler = new ProviderSuspensionReconciler(Required("PROBE_SUSPENSION_CONNECTION"), provider);
+                    if (await reconciler.ReconcileAsync(requestId, default) != CredentialSetupOutcome.Denied ||
+                        await reconciler.ReconcileAsync(stageRequest, default) != CredentialSetupOutcome.Claimed ||
+                        await reconciler.ReconcileAsync(stageRequest, default) != CredentialSetupOutcome.Denied)
+                        throw new InvalidOperationException("Unexpected suspension reconciliation outcome.");
+                    Console.WriteLine("PASS: exact suspended provider account disabled and observed once; unrelated request and replay denied");
+                    break;
                 case "local-operations":
                     var liveTarget = Required("PROBE_TARGET_TOKEN");
                     var liveWitness = Required("PROBE_WITNESS_TOKEN");
