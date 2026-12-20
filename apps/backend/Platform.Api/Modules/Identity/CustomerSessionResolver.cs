@@ -45,6 +45,8 @@ internal sealed class CustomerSessionResolver(ControlDbContext db, TimeProvider 
                              select new { account, session, membership, organization })
                             .SingleOrDefaultAsync(cancellationToken);
         if (context is null) return null;
+        if (context.session.AuthenticatedAt != external.AuthenticatedAt ||
+            !CustomerAuthenticationWindow.AllowsSession(external.AuthenticatedAt, clock.GetUtcNow())) return null;
         var a = context.account;
         var s = context.session;
         var m = context.membership;
