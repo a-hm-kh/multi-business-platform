@@ -9,7 +9,7 @@ DO $test$
 DECLARE
  org uuid:=gen_random_uuid(); actor uuid:=gen_random_uuid(); req uuid:=gen_random_uuid(); stranded uuid:=gen_random_uuid();
  nonce uuid; nonce2 uuid; v_subject uuid:=gen_random_uuid(); v_subject2 uuid:=gen_random_uuid();
- v_credential uuid:=gen_random_uuid(); v_session uuid; v_account uuid;
+ v_credential uuid:=gen_random_uuid(); v_credential2 uuid:=gen_random_uuid(); v_session uuid; v_account uuid;
  digest bytea:=sha256(convert_to(gen_random_uuid()::text,'UTF8'));
  digest2 bytea:=sha256(convert_to(gen_random_uuid()::text,'UTF8'));
  issued timestamptz; confirmed timestamptz; iss text:='https://initial-write.invalid';
@@ -66,7 +66,16 @@ BEGIN
  THEN RAISE EXCEPTION 'Handoff confirmation binding failed'; END IF;
  RESET ROLE;
  SELECT confirmed_at INTO confirmed FROM control.recipient_handoff_challenges WHERE request_id=req;
+ -- Synthetic expiration: the previously stranded request now has a distinct
+ -- positive observation, but its challenge is no longer within its lifetime.
+ IF NOT control.observe_initial_credential_write(stranded,org,iss,'actor','device',nonce2,v_subject2,digest2,v_credential2)
+ THEN RAISE EXCEPTION 'Expired handoff fixture setup failed'; END IF;
+ INSERT INTO control.recipient_handoff_challenges(request_id,challenge_digest,issued_at,expires_at,issued_session_id)
+ VALUES(stranded,digest2,clock_timestamp()-interval '16 minutes',clock_timestamp()-interval '2 minutes',v_session);
  SET LOCAL ROLE platform_handoff_fixture;
+ IF control.confirm_recipient_handoff(stranded,org,iss,'actor','device',nonce2,v_subject2,
+    v_credential2,digest2)
+ THEN RAISE EXCEPTION 'Expired handoff accepted'; END IF;
  IF control.confirm_recipient_handoff(req,org,iss,'actor','device',nonce,v_subject,v_credential,digest)
  OR control.issue_recipient_handoff(req,org,iss,'actor','device',nonce,v_subject,v_credential,digest)
  THEN RAISE EXCEPTION 'Handoff replay accepted'; END IF;
