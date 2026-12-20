@@ -64,12 +64,12 @@ def control_fixture(root, issuer, subject, token, with_receipt_writer=False, wit
                 raise RuntimeError('Disposable control fixture command failed: ' + args[0])
             return result.stdout.strip()
 
-        def sql(statement):
+        def sql(statement, *values):
             return run('exec', '-T', 'postgres', 'sh', '-ec',
                 'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1 -Atq "$@"',
                 'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
                 '-v', 'account=' + account, '-v', 'org=' + org, '-v', 'session=' + session,
-                '-v', 'other_org=' + other_org, input_text=statement)
+                '-v', 'other_org=' + other_org, *values, input_text=statement)
 
         def seed():
             sql("""
@@ -112,8 +112,14 @@ COMMIT;
                 if actor_claims.get('iss') != issuer or actor_claims.get('sub') == subject:
                     raise RuntimeError('Invalid fixture approver identity')
                 # Decoded values solely seed the fixture; the C# adapter consumes verified claims.
-                actor_subject = str(uuid.UUID(actor_claims['sub']))
-                actor_sid = str(uuid.UUID(actor_claims['sid']))
+                actor_subject = actor_claims.get('sub')
+                actor_sid = actor_claims.get('sid')
+                # OIDC subject/session identifiers are opaque, not necessarily UUIDs.
+                # Preserve their exact value and pass them through quoted psql variables.
+                if any(not isinstance(value, str) or not value.strip() or len(value) > 512
+                       or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+                       for value in (actor_subject, actor_sid)):
+                    raise RuntimeError('Invalid fixture approver identifiers')
                 approval_password = secrets.token_hex(32)
                 enrollment_password = secrets.token_hex(32)
                 enrollment_request = str(uuid.uuid4())
@@ -140,9 +146,10 @@ VALUES (:'org','Enrollment fixture A','restaurant','active','USD','UTC','en'),
 INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES ('{actor}',:'org',true);
 INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES ('{actor}',:'org',true);
 INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES ('{actor}',:'org');
-INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES (:'issuer','{actor_subject}','{actor}',true);
-""")
-                if sql(f"SELECT control.issue_customer_session(:'issuer','{actor_subject}','{actor_sid}',:'org') IS NOT NULL;") != 't':
+INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES (:'issuer',:'actor_subject','{actor}',true);
+""", '-v', 'actor_subject=' + actor_subject)
+                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org') IS NOT NULL;",
+                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + actor_sid) != 't':
                     raise RuntimeError('Fixture approver session failed')
                 privileges = sql("""SELECT
 has_function_privilege('platform_enrollment_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
