@@ -126,24 +126,30 @@ GRANT CONNECT ON DATABASE platform_control TO platform_reservation_runtime;
 GRANT USAGE ON SCHEMA control TO platform_reservation_runtime;
 GRANT EXECUTE ON FUNCTION control.reserve_provider_enrollment(uuid,uuid,text,text,text),
  control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid),
- control.cancel_provider_enrollment(uuid,uuid,text,text,text) TO platform_reservation_runtime;
+ control.cancel_provider_enrollment(uuid,uuid,text,text,text),
+ control.resolve_provider_staging_nonce(uuid,uuid,text,text,text),
+ control.stage_reserved_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid) TO platform_reservation_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.cancel_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.resolve_provider_staging_nonce(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.stage_reserved_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.stage_enrollment_inactive_core(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
 has_table_privilege('platform_reservation_runtime','control.provider_enrollment_reservations','SELECT'),
 has_table_privilege('platform_reservation_runtime','control.approved_enrollments','INSERT');""")
-                if privileges != 't|t|t|f|f|f|f|f|f':
+                if privileges != 't|t|t|t|t|f|f|f|f|f|f|f':
                     raise RuntimeError('Coordinator privileges not isolated')
                 config['PROBE_RESERVATION_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_DENIED_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_CANCEL_MISSING_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_CANCEL_ORPHAN_REQUEST'] = str(uuid.uuid4())
+                config['PROBE_STAGE_REQUEST'] = str(uuid.uuid4())
                 def set_connection(p):
                     config['PROBE_RESERVATION_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_reservation_runtime;Password={reservation_password};SSL Mode=Disable')
@@ -175,7 +181,7 @@ has_table_privilege('platform_reservation_runtime','control.approved_enrollments
  FROM control.provider_enrollment_reservations WHERE request_id=:'request';""",
                         '-v', 'request=' + config['PROBE_RESERVATION_REQUEST'])
                     return json.loads(value)
-                def cancellation_state():
+                def cancellation_state(staged=False):
                     counts = sql("""SELECT
 (SELECT count(*) FROM control.provider_enrollment_reservations),
 (SELECT count(*) FROM control.approved_enrollments),
@@ -190,13 +196,31 @@ has_table_privilege('platform_reservation_runtime','control.approved_enrollments
                         '-v', 'request=' + config['PROBE_RESERVATION_REQUEST'],
                         '-v', 'missing=' + config['PROBE_CANCEL_MISSING_REQUEST'],
                         '-v', 'orphan=' + config['PROBE_CANCEL_ORPHAN_REQUEST'])
-                    if counts != '3|1|1|2|3|2|1':
+                    if counts != ('4|2|2|2|3|2|1' if staged else '3|1|1|2|3|2|1'):
                         raise RuntimeError('Committed cancellation state mismatch')
                     value = sql("""SELECT json_agg(json_build_object('request',request_id,'nonce',ownership_nonce,
  'subject',provider_subject,'cancelled_at',cancelled_at,'cancelled_by',cancelled_by,'cancelled_session_id',cancelled_session_id)
- ORDER BY request_id) FROM control.provider_enrollment_reservations;""")
+ ORDER BY request_id) FROM control.provider_enrollment_reservations WHERE cancelled_at IS NOT NULL;""")
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state
+                def staging_state():
+                    value = sql("""SELECT json_build_object('request',r.request_id,'nonce',r.ownership_nonce,
+ 'subject',r.provider_subject,'staged_at',r.staged_at,'staged_by',r.staged_by,
+ 'staged_session_id',r.staged_session_id,'account',a.account_id)
+ FROM control.provider_enrollment_reservations r
+ JOIN control.approved_enrollments a ON a.request_id=r.approval_request_id
+ JOIN control.identity_accounts i ON i.id=a.account_id
+ JOIN control.organization_memberships m ON m.account_id=i.id AND m.organization_id=r.organization_id
+ JOIN control.external_identities e ON e.account_id=i.id AND e.issuer=r.issuer AND e.subject=r.provider_subject::text
+ WHERE r.request_id=:'stage_request' AND r.organization_id=:'org' AND r.staged_at=a.staged_at
+ AND r.staged_by=:'account' AND r.staged_session_id=:'session' AND r.cancelled_at IS NULL
+ AND a.activated_at IS NULL AND a.cancelled_at IS NULL AND NOT i.is_active AND NOT m.is_active AND NOT e.is_active
+ AND NOT EXISTS(SELECT 1 FROM control.customer_sessions s WHERE s.account_id=i.id)
+ AND NOT EXISTS(SELECT 1 FROM control.account_state_audit h WHERE h.account_id=i.id);""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
+                    if not value:
+                        raise RuntimeError('Committed provider staging evidence missing')
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state, staging_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
