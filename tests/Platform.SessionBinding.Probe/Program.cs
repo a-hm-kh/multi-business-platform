@@ -21,7 +21,8 @@ static Guid Account(int i) => Id("00000000", i);
 static Guid Org(int i) => Id("10000000", i);
 static Guid Session(int i) => Id("20000000", i);
 
-var fixtureAuth = await db.CustomerSessions.Where(s => s.Id == Session(1)).Select(s => s.AuthenticatedAt).SingleAsync()
+var fixtureSessionId = Session(1);
+var fixtureAuth = await db.CustomerSessions.Where(s => s.Id == fixtureSessionId).Select(s => s.AuthenticatedAt).SingleAsync()
     ?? throw new InvalidOperationException("Missing fixture original authentication");
 
 ClaimsPrincipal Principal(string iss, string sub, string sid, string? scheme = CustomerBearerAuthentication.Scheme)
