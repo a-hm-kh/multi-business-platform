@@ -107,7 +107,6 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
 
     [Theory]
     [InlineData("valid")]
-    [InlineData("old-auth-time")]
     public async Task ValidTokenExposesOnlyNormalizedIdentity(string variation)
     {
         await using var server = await CreateServer();
@@ -118,6 +117,7 @@ public sealed class CustomerBearerAuthenticationTests : IDisposable
     }
 
     [Theory]
+    [InlineData("old-auth-time")]
     [InlineData("no-auth-time")]
     [InlineData("bad-auth-time")]
     [InlineData("duplicate-auth-time")]
