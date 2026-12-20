@@ -145,7 +145,10 @@ GRANT EXECUTE ON FUNCTION control.resolve_independent_handoff_nonce(uuid,uuid,te
  control.attest_independent_handoff(uuid,uuid,text,text,text,uuid,uuid,uuid),
  control.resolve_recipient_password_nonce(uuid,uuid,text,text,text),
  control.begin_recipient_password_setup(uuid,uuid,text,text,text,uuid,uuid,uuid),
- control.observe_recipient_password_setup(uuid,uuid,text,text,text,uuid,uuid,uuid) TO platform_credential_setup_runtime;
+ control.observe_recipient_password_setup(uuid,uuid,text,text,text,uuid,uuid,uuid),
+ control.resolve_provider_enablement_nonce(uuid,uuid,text,text,text),
+ control.begin_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid),
+ control.observe_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid) TO platform_credential_setup_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -176,6 +179,10 @@ has_function_privilege('platform_credential_setup_runtime','control.attest_indep
 has_function_privilege('platform_credential_setup_runtime','control.resolve_recipient_password_nonce(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.begin_recipient_password_setup(uuid,uuid,text,text,text,uuid,uuid,uuid)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.observe_recipient_password_setup(uuid,uuid,text,text,text,uuid,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.resolve_provider_enablement_nonce(uuid,uuid,text,text,text)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.begin_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.observe_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid)','EXECUTE'),
+has_table_privilege('platform_credential_setup_runtime','control.provider_enablements','UPDATE'),
 has_table_privilege('platform_credential_setup_runtime','control.recipient_password_setups','UPDATE'),
 has_table_privilege('platform_credential_setup_runtime','control.enrollment_handoff_verifier_grants','INSERT'),
 has_table_privilege('platform_credential_setup_runtime','control.independent_handoff_attestations','UPDATE'),
@@ -188,7 +195,7 @@ has_function_privilege('platform_credential_setup_runtime','control.issue_custom
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','SELECT'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','UPDATE'),
 has_function_privilege('platform_reservation_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE');""")
-                if credential_privileges != 't|t|t|t|t|t|t|t|t|t|t|t|t|f|f|f|f|f|f|f|f|f|f|f|f':
+                if credential_privileges != 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|f|f|f|f|f|f|f|f|f|f|f|f|f':
                     raise RuntimeError('Credential setup privileges not isolated')
                 config['PROBE_RESERVATION_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_DENIED_REQUEST'] = str(uuid.uuid4())
@@ -352,7 +359,22 @@ COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witne
                     if not value:
                         raise RuntimeError('Recipient password observation missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state
+                def grant_enablement():
+                    sql("INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES(:'witness',:'org');",
+                        '-v', 'witness=' + witness_account)
+                def enablement_state():
+                    value = sql("""SELECT json_build_object('request',e.request_id,'started_at',e.started_at,
+ 'started_session_id',e.started_session_id,'observed_at',e.observed_at)
+ FROM control.provider_enablements e JOIN control.recipient_password_setups p ON p.request_id=e.request_id
+ JOIN control.recipient_handoff_challenges h ON h.request_id=e.request_id
+ WHERE e.request_id=:'stage_request' AND e.started_session_id=p.started_session_id
+ AND e.started_at>=p.observed_at AND e.observed_at<h.expires_at
+ AND (SELECT count(*) FROM control.provider_enablements)=1;""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
+                    if not value:
+                        raise RuntimeError('Provider enablement observation missing')
+                    return json.loads(value)
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
