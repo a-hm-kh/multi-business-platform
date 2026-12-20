@@ -167,6 +167,8 @@ has_table_privilege('platform_enrollment_approval_runtime','control.approved_enr
                 config['PROBE_APPROVAL_CONNECTION'] = (
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_enrollment_approval_runtime;Password={approval_password};SSL Mode=Disable')
                 config['PROBE_ENROLLMENT_REQUEST'] = enrollment_request
+                config['PROBE_AFTER_LOGOUT_REQUEST'] = str(uuid.uuid4())
+                config['PROBE_UNAVAILABLE_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_ENROLLMENT_CONNECTION'] = (
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_enrollment_runtime;Password={enrollment_password};SSL Mode=Disable')
                 yield config
@@ -176,10 +178,13 @@ has_table_privilege('platform_enrollment_approval_runtime','control.approved_enr
 (SELECT count(*) FROM control.organization_memberships WHERE organization_id=:'org' AND NOT is_active),
 (SELECT count(*) FROM control.external_identities WHERE issuer=:'issuer' AND subject=:'subject' AND NOT is_active),
 (SELECT count(*) FROM control.approved_enrollments r JOIN control.customer_sessions s ON s.id=r.approved_session_id AND s.account_id=r.approved_by WHERE r.organization_id=:'org' AND r.staged_at IS NOT NULL),
-(SELECT count(*) FROM control.customer_sessions);""")
-                if counts != '1|2|1|1|1|1':
+(SELECT count(*) FROM control.customer_sessions),
+(SELECT count(*) FROM control.approved_enrollments),
+(SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""")
+                if counts != '1|2|1|1|1|1|1|1':
                     raise RuntimeError('Live enrollment staging state mismatch')
                 print('PASS: live enrollment persisted one inactive account and no session for it with isolated writers', flush=True)
+                print('PASS: provider-denied requests left no approval rows while local approver session remained active', flush=True)
                 return
             if with_receipt_writer:
                 # The login role exists only inside this uniquely named disposable
