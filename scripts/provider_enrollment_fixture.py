@@ -172,7 +172,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state):
         def probe(stage, marker):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
@@ -184,14 +184,17 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 capture_output=True, text=True, timeout=120)
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt)) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan)) HTTP (\d{3}) expected (\d{3})', result.stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
             require(marker in result.stdout, 'Missing coordinator evidence')
             print(marker, flush=True)
 
-        def provider_account(reservation):
-            username = 'enroll-' + config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '') + '-' + config['PROBE_RESERVATION_REQUEST'].replace('-', '')
+        def reservation_username(request_id):
+            return 'enroll-' + config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '') + '-' + request_id.replace('-', '')
+
+        def provider_account(reservation, request_id=None):
+            username = reservation_username(request_id or config['PROBE_RESERVATION_REQUEST'])
             matches = admin_json('/users?' + urllib.parse.urlencode({'username': username, 'exact': 'true', 'max': 2}))
             require(len(matches) == 1, 'Expected exactly one reserved provider account')
             user = admin_json('/users/' + matches[0]['id'])
@@ -214,10 +217,29 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         require(all(after[k] == before[k] for k in ('nonce', 'reserved_at', 'expires_at'))
                 and after['subject'] == provider_subject and after['bound_at'] is not None
                 and provider_account(after) == provider_subject, 'Binding did not preserve original reservation or provider subject')
+        require(len(reserved_users()) == 4, 'Coordinator created duplicate accounts before cancellation')
+        print('PASS: exact disabled provider subject and atomic approval recovered after interruption, no extra accounts or sessions', flush=True)
+        probe('cancel', 'PASS: verified cancellation before and after disabled creation and binding; unavailable inspection cannot revive intent')
+        cancelled = cancellation_state()
+        rows = {r['request']: r for r in cancelled}
+        missing_request = config['PROBE_CANCEL_MISSING_REQUEST']
+        orphan_request = config['PROBE_CANCEL_ORPHAN_REQUEST']
+        require(rows[missing_request]['subject'] is None and rows[orphan_request]['subject'] is None
+                and rows[config['PROBE_RESERVATION_REQUEST']]['subject'] == provider_subject,
+                'Cancelled reservation evidence changed subject')
+        missing = admin_json('/users?' + urllib.parse.urlencode({
+            'username': reservation_username(missing_request), 'exact': 'true', 'max': 2}))
+        require(not missing, 'Cancellation unexpectedly created missing provider account')
+        orphan_subject = provider_account(rows[orphan_request], orphan_request)
+        require(orphan_subject != provider_subject and provider_account(after) == provider_subject
+                and len(reserved_users()) == 5, 'Cancellation changed provider accounts')
+        probe('cancel-retry', 'PASS: read-only cancellation retry observes missing and retained disabled accounts without recreation')
+        require(cancellation_state() == cancelled and provider_account(rows[orphan_request], orphan_request) == orphan_subject
+                and len(reserved_users()) == 5, 'Cancellation retry changed audit or provider identity')
         status, _, _ = logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': high['refresh_token']})
         require(status == 204, 'Coordinator actor provider logout failed')
         probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
-        require(state(bound=True) == after and len(reserved_users()) == 4,
-                'Coordinator retry or denied request changed durable state or created extra provider account')
-        print('PASS: exact disabled provider subject and atomic approval recovered after interruption, no extra accounts or sessions', flush=True)
+        require(cancellation_state() == cancelled and len(reserved_users()) == 5,
+                'Coordinator retry or denied request changed cancellation state or created extra provider account')
+        print('PASS: committed cancellation audit preserved, exact disabled orphan retained, missing account not created, no extra internal accounts or sessions', flush=True)
