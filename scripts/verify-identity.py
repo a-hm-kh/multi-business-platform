@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from live_identity_login import verify_live_login
+from live_identity_login import verify_live_login, verify_live_enrollment
 from provider_renewal_boundary import verify_provider_boundary
 from live_provider_logout import verify_live_logout
 
@@ -237,6 +237,7 @@ def main():
             verify_live_login(business, base, username, password, subject, ROOT)
             verify_live_login(business, base, second_user, second_password, second_subject, ROOT, suspend_instead=True)
             print('PASS: independent provider subjects and credentials with the same contact email; suspended account denied')
+            verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT)
             renewal_metadata = wait_json(base + '/realms/renewal-fixture/.well-known/openid-configuration')
             verify_provider_boundary(renewal_metadata, base, renewal_user, renewal_password, renewal_subject)
             address = run('port', 'logout-receiver', '8080').stdout.strip()
