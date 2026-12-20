@@ -161,6 +161,15 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     from live_session_fixture import control_fixture
     _, _, low = browser_login(metadata, base, actor_user, actor_password)
     logout, _, high = browser_login(metadata, base, actor_user, actor_password, otp_secret=otp_secret)
+    def token_claims(token):
+        payload = token.split('.')[1]
+        return json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+    low_claims, high_claims = token_claims(low['access_token']), token_claims(high['access_token'])
+    require(low_claims.get('sub') == high_claims.get('sub') == actor_subject
+            and low_claims.get('sid') != high_claims.get('sid')
+            and low_claims.get('acr') != 'enrollment-mfa' and high_claims.get('acr') == 'enrollment-mfa',
+            'Coordinator fixture did not establish independent assurance levels')
+    print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
                          with_reservation_writer=True) as (config, state, restart):
