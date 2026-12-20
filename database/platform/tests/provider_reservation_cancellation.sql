@@ -20,8 +20,8 @@ BEGIN
  INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(actor,org,true),(other_actor,org,true);
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'actor',actor,true),(iss,'other',other_actor,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,org),(other_actor,org);
- actor_session:=control.issue_customer_session(iss,'actor','device',org);
- second_session:=control.issue_customer_session(iss,'other','device',org);
+ actor_session:=control.issue_customer_session(iss,'actor','device',org, date_trunc('second',transaction_timestamp()));
+ second_session:=control.issue_customer_session(iss,'other','device',org, date_trunc('second',transaction_timestamp()));
  IF actor_session IS NULL OR second_session IS NULL THEN RAISE EXCEPTION 'Missing fixture actor session'; END IF;
  nonce:=control.reserve_provider_enrollment(req,org,iss,'actor','device');
  bound_nonce:=control.reserve_provider_enrollment(bound_req,org,iss,'actor','device');
