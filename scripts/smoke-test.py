@@ -351,6 +351,23 @@ def independent_handoff_attestation_checks():
     print('PASS: distinct scoped handoff verifier, exact credential, current original session, immutable attestation and isolated privileges')
 
 
+def recipient_password_setup_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=21")
+    assert result.returncode == 0 and result.stdout.strip() == 'recipient_password_setup'
+    fixture = (ROOT / 'database/platform/tests/recipient_password_setup.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Recipient password fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Recipient password fixture rollback failed'
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_recipient_password_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0', 'Recipient password fixture role survived rollback'
+    print('PASS: one-shot recipient password replacement, exact attested session and immutable observation, isolated privileges')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -389,6 +406,7 @@ def main():
     initial_credential_write_checks()
     recipient_handoff_challenge_checks()
     independent_handoff_attestation_checks()
+    recipient_password_setup_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')
