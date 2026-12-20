@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using Npgsql;
 using NpgsqlTypes;
 using Platform.Api.Modules.Authentication;
@@ -45,17 +44,10 @@ internal sealed class VerifiedEnrollmentApprover
     private async Task<EnrollmentApprovalOutcome> ExecuteAsync(HttpContext context, Guid requestId, Guid organizationId,
         ApprovedEnrollmentTarget? approval, CancellationToken cancellationToken)
     {
-        var actor = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
-        if (actor is null || !CustomerBearerAuthentication.HasEnrollmentMfa(context.User, DateTimeOffset.UtcNow) ||
-            requestId == Guid.Empty || organizationId == Guid.Empty ||
-            !AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization.ToString(), out var header) ||
-            !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrEmpty(header.Parameter))
+        if (requestId == Guid.Empty || organizationId == Guid.Empty)
             return EnrollmentApprovalOutcome.Denied;
-        var state = await provider.CheckAsync(header.Parameter, actor, cancellationToken);
-        if (state != ProviderTokenState.Active)
-            return state == ProviderTokenState.Inactive ? EnrollmentApprovalOutcome.Denied
-                : EnrollmentApprovalOutcome.ProviderUnavailable;
+        var (outcome, actor) = await EnrollmentActorGate.CheckAsync(context, provider, cancellationToken);
+        if (actor is null) return outcome;
 
         // Local eligibility is rechecked in the database transaction; external
         // logout after introspection is not an atomic distributed transaction.
