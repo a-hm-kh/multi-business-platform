@@ -19,7 +19,7 @@ import uuid
 from live_identity_login import verify_live_login, verify_live_enrollment
 from provider_renewal_boundary import verify_provider_boundary
 from live_provider_logout import verify_live_logout
-from enrollment_mfa_fixture import configure_mfa_fixture
+from enrollment_mfa_fixture import configure_mfa_fixture, add_fixture_otp
 from provider_enrollment_fixture import verify_provider_provisioning
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,6 +145,16 @@ def main():
                                  credentials=[{'type': 'password', 'value': renewal_password, 'temporary': False}])]
         (fixture_path.parent / 'renewal-fixture-realm.json').write_text(json.dumps(renewal), encoding='utf-8')
         otp_secret = configure_mfa_fixture(fixture, fixture['users'][1])
+        # Separate actor and OTP seed for coordinator acceptance. The preceding
+        # enrollment test may have just consumed the current 30-second TOTP.
+        coordinator_subject = str(uuid.uuid4())
+        coordinator_user = 'fixture-' + uuid.uuid4().hex[:12]
+        coordinator_password = secrets.token_hex(32)
+        coordinator_actor = dict(fixture['users'][0], id=coordinator_subject, username=coordinator_user,
+                                 email=coordinator_user + '@example.invalid',
+                                 credentials=[{'type': 'password', 'value': coordinator_password, 'temporary': False}])
+        coordinator_otp = add_fixture_otp(coordinator_actor)
+        fixture['users'].append(coordinator_actor)
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
         shutil.copy2(ROOT / 'tests/identity-fixtures/logout_receiver.py', work)
         override = work / 'logout.override.yaml'
@@ -172,7 +182,8 @@ def main():
                                     capture_output=True, text=True, timeout=timeout)
             if check and result.returncode:
                 error = result.stderr
-                for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret]:
+                for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret,
+                               coordinator_password, coordinator_otp]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -251,7 +262,8 @@ def main():
             # after the dedicated receiver test so its queue cannot contaminate that test.
             verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT, introspection_secret, otp_secret)
             verify_provider_provisioning(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT, business,
-                                         second_user, second_password, second_subject, otp_secret, introspection_secret)
+                                         coordinator_user, coordinator_password, coordinator_subject,
+                                         coordinator_otp, introspection_secret)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
