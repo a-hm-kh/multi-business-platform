@@ -23,6 +23,9 @@ def control_fixture(root, issuer, subject, token, with_receipt_writer=False, wit
     if claims.get('iss') != issuer or claims.get('sub') != subject:
         raise RuntimeError('Unexpected fixture token identity')
     sid = claims.get('sid')
+    auth = claims.get('auth_time')
+    if type(auth) is not int or auth <= 0:
+        raise RuntimeError('Missing signed fixture authentication instant')
     if not isinstance(sid, str) or not sid or len(sid) > 512:
         raise RuntimeError('Missing fixture provider session')
     account, org, session, other_org = (str(uuid.uuid4()) for _ in range(4))
@@ -69,7 +72,7 @@ def control_fixture(root, issuer, subject, token, with_receipt_writer=False, wit
                 'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1 -Atq "$@"',
                 'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
                 '-v', 'account=' + account, '-v', 'org=' + org, '-v', 'session=' + session,
-                '-v', 'other_org=' + other_org, *values, input_text=statement)
+                '-v', 'other_org=' + other_org, '-v', 'auth=' + str(auth), *values, input_text=statement)
 
         def seed():
             sql("""
@@ -80,8 +83,8 @@ VALUES (:'org','Live fixture A','restaurant','active','USD','UTC','en'),
        (:'other_org','Live fixture B','restaurant','active','USD','UTC','en');
 INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES (:'account',:'org',true);
 INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES (:'issuer',:'subject',:'account',true);
-INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at)
-VALUES (:'session',:'account',:'org',now()-interval '1 minute',now()+interval '10 minutes');
+INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,authenticated_at)
+VALUES (:'session',:'account',:'org',clock_timestamp(),to_timestamp(:'auth'::double precision)+interval '12 hours',to_timestamp(:'auth'::double precision));
 INSERT INTO control.customer_session_bindings(issuer,subject,provider_session_id,account_id,session_id)
 VALUES (:'issuer',:'subject',:'sid',:'account',:'session');
 COMMIT;
@@ -114,8 +117,8 @@ COMMIT;
                         or not isinstance(low_sid, str) or not low_sid.strip() or len(low_sid) > 512 or low_sid == sid):
                     raise RuntimeError('Invalid coordinator low-assurance session')
                 sql("INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES (:'account',:'org');")
-                if sql("SELECT control.issue_customer_session(:'issuer',:'subject',:'low_sid',:'org') IS NOT NULL;",
-                       '-v', 'low_sid=' + low_sid) != 't':
+                if sql("SELECT control.issue_customer_session(:'issuer',:'subject',:'low_sid',:'org',to_timestamp(:'low_auth'::double precision)) IS NOT NULL;",
+                       '-v', 'low_sid=' + low_sid, '-v', 'low_auth=' + str(low_claims['auth_time'])) != 't':
                     raise RuntimeError('Coordinator low-assurance session failed')
                 reservation_password = secrets.token_hex(32)
                 credential_password = secrets.token_hex(32)
@@ -162,7 +165,7 @@ has_function_privilege('platform_reservation_runtime','control.stage_enrollment_
 has_function_privilege('platform_reservation_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
-has_function_privilege('platform_reservation_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_table_privilege('platform_reservation_runtime','control.provider_enrollment_reservations','SELECT'),
 has_table_privilege('platform_reservation_runtime','control.approved_enrollments','INSERT');""")
                 if privileges != 't|t|t|t|t|f|f|f|f|f|f|f':
@@ -196,7 +199,7 @@ has_table_privilege('platform_credential_setup_runtime','control.recipient_hando
 has_table_privilege('platform_credential_setup_runtime','control.initial_credential_writes','UPDATE'),
 has_function_privilege('platform_credential_setup_runtime','control.stage_reserved_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
-has_function_privilege('platform_credential_setup_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','SELECT'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','UPDATE'),
 has_function_privilege('platform_reservation_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE');""")
@@ -335,10 +338,11 @@ INSERT INTO control.organization_memberships(account_id,organization_id,is_activ
 INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(:'issuer',:'witness_subject',:'witness',true);
 INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(:'witness',:'org');
 INSERT INTO control.enrollment_handoff_verifier_grants(account_id,organization_id) VALUES(:'witness',:'org'),(:'account',:'org');
-SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_sid',:'org');
-SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_low_sid',:'org');
+SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_sid',:'org',to_timestamp(:'witness_auth'::double precision));
+SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_low_sid',:'org',to_timestamp(:'witness_low_auth'::double precision));
 COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witness_subject,
-                        '-v', 'witness_sid=' + high['sid'], '-v', 'witness_low_sid=' + low['sid'])
+                        '-v', 'witness_sid=' + high['sid'], '-v', 'witness_low_sid=' + low['sid'],
+                        '-v', 'witness_auth=' + str(high['auth_time']), '-v', 'witness_low_auth=' + str(low['auth_time']))
                     config['PROBE_WITNESS_TOKEN'] = high_token
                     config['PROBE_WITNESS_LOW_TOKEN'] = low_token
                 def witness_state():
@@ -453,18 +457,18 @@ INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUE
 INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES ('{actor}',:'org');
 INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES (:'issuer',:'actor_subject','{actor}',true);
 """, '-v', 'actor_subject=' + actor_subject)
-                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org') IS NOT NULL;",
-                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + actor_sid) != 't':
+                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org',to_timestamp(:'actor_auth'::double precision)) IS NOT NULL;",
+                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + actor_sid, '-v', 'actor_auth=' + str(actor_claims['auth_time'])) != 't':
                     raise RuntimeError('Fixture approver session failed')
-                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org') IS NOT NULL;",
-                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + low_sid) != 't':
+                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org',to_timestamp(:'actor_auth'::double precision)) IS NOT NULL;",
+                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + low_sid, '-v', 'actor_auth=' + str(low_claims['auth_time'])) != 't':
                     raise RuntimeError('Fixture password-only approver session failed')
                 config['PROBE_LOW_MFA_REQUEST'] = str(uuid.uuid4())
                 privileges = sql("""SELECT
 has_function_privilege('platform_enrollment_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_runtime','control.cancel_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
-has_function_privilege('platform_enrollment_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_enrollment_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_table_privilege('platform_enrollment_runtime','control.approved_enrollments','SELECT'),
 has_table_privilege('platform_enrollment_runtime','control.identity_accounts','UPDATE'),
 has_function_privilege('platform_enrollment_approval_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
@@ -477,7 +481,7 @@ has_function_privilege('platform_enrollment_activation_runtime','control.activat
 has_function_privilege('platform_enrollment_activation_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_activation_runtime','control.cancel_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_activation_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
-has_function_privilege('platform_enrollment_activation_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_enrollment_activation_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_table_privilege('platform_enrollment_activation_runtime','control.identity_accounts','UPDATE'),
 has_table_privilege('platform_enrollment_activation_runtime','control.enrollment_activator_grants','INSERT');""")
                 if privileges != 't|f|f|f|f|f|t|f|t|f|f|f|t|f|f|f|f|f|f':
@@ -542,7 +546,7 @@ COMMIT;""")
                 config['PROBE_LOGOUT_CONNECTION'] = (
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_logout_runtime;Password={writer_password};SSL Mode=Disable')
                 privileges = sql("""SELECT has_function_privilege('platform_logout_runtime','control.apply_provider_logout_event(text,text,text,text)','EXECUTE'),
-has_function_privilege('platform_logout_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_logout_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_function_privilege('platform_logout_runtime','control.record_provider_logout(text,text,text)','EXECUTE'),
 has_table_privilege('platform_logout_runtime','control.customer_sessions','UPDATE'),
 has_table_privilege('platform_logout_runtime','control.provider_logout_receipts','SELECT');""")
@@ -571,7 +575,7 @@ has_table_privilege('platform_logout_runtime','control.provider_logout_receipts'
 
             if with_receipt_writer:
                 def prepare_restore():
-                    return quarantined_restore(run, sql, issuer, subject, sid, org, session)
+                    return quarantined_restore(run, sql, issuer, subject, sid, org, session, auth)
                 yield config, seed, revoke, suspend, set_database_available, prepare_restore
             else:
                 yield config, seed, revoke, suspend
@@ -584,7 +588,7 @@ has_table_privilege('platform_logout_runtime','control.provider_logout_receipts'
                 if counts != '1|1|1|1':
                     raise RuntimeError('Concurrent live logout receipt, barrier and audit mismatch')
                 print('PASS: one durable receipt, logout barrier and revocation audit after concurrent retries; scoped writer privileges', flush=True)
-                verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root)
+                verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root, auth)
         finally:
             run('down', '-v', '--remove-orphans')
             print('PASS: disposable live control database removed', flush=True)
