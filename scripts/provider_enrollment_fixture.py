@@ -172,7 +172,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None, recipient_input=None):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
@@ -186,7 +186,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
             stderr = result.stderr.decode('utf-8', errors='replace')
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable|enable-recipient|enable-wrong-org|enable-unavailable|target-identity)) HTTP (\d{3}) expected (\d{3})', stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable|recipient-password|recipient-password-wrong-org|recipient-password-unavailable|enable-recipient|enable-wrong-org|enable-unavailable|target-identity|target-proof|target-proof-wrong-org|target-proof-cancelled|target-proof-unavailable)) HTTP (\d{3}) expected (\d{3})', stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
             require(marker in stdout, 'Missing coordinator evidence')
@@ -328,7 +328,17 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 'Target login returned a different identity')
         config['PROBE_TARGET_TOKEN'] = target_tokens['access_token']
         config['PROBE_TARGET_SUBJECT'] = staged['subject']
-        probe('target-login', 'PASS: actual target authorization-code token verified by production bearer middleware')
+        probe('target-login', 'PASS: actual target authorization-code token verified by production bearer middleware',
+              'PASS: exact live target login evidence committed once without local activation')
+        target_login = target_login_state()
+        target_claims = token_claims(target_tokens['access_token'])
+        require(target_login['sid'] == target_claims['sid'] and target_login['authenticated_at'] == target_claims['auth_time']
+                and target_login['credential_id'] == recipient_setup['credential_id']
+                and staging_state() == staged, 'Committed target proof does not match exact live token or changed local account')
+        restart()
+        probe('target-proof-retry', 'PASS: target login evidence cannot be replayed after database restart')
+        require(target_login_state() == target_login and staging_state() == staged,
+                'Target login evidence changed after restart')
         result = subprocess.run(
             ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
              '-c', 'Release', '--no-build', '--no-restore'],
@@ -352,6 +362,8 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         status, _, _ = target_logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': target_tokens['refresh_token']})
         require(status == 204, 'Target provider logout failed')
+        probe('target-proof-logged-out', 'PASS: logged-out target token denied by live provider check')
+        require(target_login_state() == target_login, 'Target logout changed original evidence')
         del config['PROBE_TARGET_TOKEN']
         del config['PROBE_TARGET_SUBJECT']
         restart()
@@ -368,6 +380,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
         require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged and len(reserved_users()) == 6
                 and witness_state() == witnessed and recipient_password_state() == recipient_setup and enablement_state() == enabled_evidence
+                and target_login_state() == target_login
                 and credential_state() == authorization and initial_write_state() == initial_write and handoff_state() == handoff
                 and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False, enabled=True) == staged['subject'],
                 'Coordinator retry or denied request changed committed cancellation/staging evidence')
@@ -379,3 +392,4 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         print('PASS: independent witness attestation audit survives database restart and both actor logouts; target remains locally inactive', flush=True)
         print('PASS: one recipient-simulated replacement credential and immutable audit survive restart and logout; no local recipient session', flush=True)
         print('PASS: exact provider enablement audit survives restart and logout; real target login verified, internal business access remains denied', flush=True)
+        print('PASS: exact live target login receipt survives restart and logout; no local activation or target session', flush=True)
