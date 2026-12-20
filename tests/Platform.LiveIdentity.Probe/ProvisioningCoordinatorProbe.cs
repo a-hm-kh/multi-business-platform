@@ -190,6 +190,37 @@ internal static class ProvisioningCoordinatorProbe
         PasswordRoute("/password-write", credentialSetup);
         PasswordRoute("/password-wrong-ticket", credentialSetup, true);
         PasswordRoute("/password-unavailable", unavailableCredentialSetup);
+        CredentialSetupTicket? recipientChallenge = null;
+        void HandoffIssueRoute(string route, Guid request, Guid org, VerifiedCredentialSetup service)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+            {
+                var result = await service.IssueHandoffAsync(context, request, org, context.RequestAborted);
+                using var issued = result.Ticket;
+                if (result.Outcome == CredentialSetupOutcome.Issued)
+                {
+                    if (issued is null || recipientChallenge is not null)
+                        throw new InvalidOperationException("Unexpected handoff challenge.");
+                    // Disposable simulation only: copy to a distinct recipient
+                    // buffer and dispose of the issuing buffer. No real channel
+                    // or proof of a human recipient's identity is implemented.
+                    recipientChallenge = new CredentialSetupTicket(issued.Bytes.ToArray());
+                }
+                else if (issued is not null) throw new InvalidOperationException("Challenge returned on denial.");
+                return CredentialResult(result.Outcome);
+            })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        HandoffIssueRoute("/handoff-issue", stageRequest, organization, credentialSetup);
+        HandoffIssueRoute("/handoff-wrong-org", stageRequest, other, credentialSetup);
+        HandoffIssueRoute("/handoff-cancelled", requestId, organization, credentialSetup);
+        HandoffIssueRoute("/handoff-unavailable", stageRequest, organization, unavailableCredentialSetup);
+        app.MapPost("/handoff-confirm", (Func<HttpContext, Task<IResult>>)(async context =>
+            CredentialResult(await credentialSetup.ConfirmHandoffAsync(context, stageRequest, organization,
+                recipientChallenge ?? throw new InvalidOperationException("Missing fixture challenge."), context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/handoff-wrong-proof", (Func<HttpContext, Task<IResult>>)(async context =>
+            CredentialResult(await credentialSetup.ConfirmHandoffAsync(context, stageRequest, organization, wrongTicket, context.RequestAborted))))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
         {
@@ -287,11 +318,26 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/password-write", actorToken, HttpStatusCode.NoContent);
                     await Expect("/password-write", actorToken, HttpStatusCode.Conflict);
                     Console.WriteLine("PASS: actual initial temporary password written once and observed on exact disabled account; no delivery or activation");
+                    await Expect("/handoff-issue", null, HttpStatusCode.Unauthorized);
+                    await Expect("/handoff-issue", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/handoff-wrong-org", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/handoff-cancelled", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/handoff-unavailable", actorToken, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/handoff-wrong-proof", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/handoff-issue", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/handoff-issue", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/handoff-wrong-proof", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/handoff-confirm", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/handoff-confirm", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/handoff-confirm", actorToken, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: simulated supervised handoff challenge confirmed once under exact credential and current MFA; no recipient identity claim");
                     break;
                 case "credential-retry":
                     await Expect("/credential-issue", actorToken, HttpStatusCode.Conflict);
                     await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Conflict);
                     await Expect("/password-wrong-ticket", actorToken, HttpStatusCode.Conflict);
+                    await Expect("/handoff-issue", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/handoff-wrong-proof", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: committed authorization cannot be reissued after process and database restart");
                     break;
                 case "logged-out":
@@ -303,11 +349,13 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/credential-issue", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/credential-wrong-claim", actorToken, HttpStatusCode.Forbidden);
                     await Expect("/password-wrong-ticket", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/handoff-issue", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/handoff-wrong-proof", actorToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: actual provider logout denies reservation retry and new request");
                     break;
                 default: throw new InvalidOperationException("Unknown coordinator stage.");
             }
         }
-        finally { ticket?.Dispose(); await app.StopAsync(); }
+        finally { recipientChallenge?.Dispose(); ticket?.Dispose(); await app.StopAsync(); }
     }
 }
