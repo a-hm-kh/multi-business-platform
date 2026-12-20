@@ -32,7 +32,7 @@ services:
     volumes:
       - ./database/platform/migrations:/migrations:ro
     networks: [database]
-    command: [psql, --no-psqlrc, --set, ON_ERROR_STOP=1, --file, /migrations/0001_control_registry.sql, --file, /migrations/0002_identity_registry.sql, --file, /migrations/0003_external_identities.sql, --file, /migrations/0004_customer_session_bindings.sql, --file, /migrations/0005_session_lifecycle.sql, --file, /migrations/0006_session_logout_barrier.sql, --file, /migrations/0007_organization_owned_accounts.sql, --file, /migrations/0008_continuous_customer_sessions.sql, --file, /migrations/0009_provider_logout_receipts.sql, --file, /migrations/0010_approved_enrollment.sql, --file, /migrations/0011_bound_enrollment_approval.sql, --file, /migrations/0012_session_bound_enrollment_approval.sql]
+    command: [psql, --no-psqlrc, --set, ON_ERROR_STOP=1, --file, /migrations/0001_control_registry.sql, --file, /migrations/0002_identity_registry.sql, --file, /migrations/0003_external_identities.sql, --file, /migrations/0004_customer_session_bindings.sql, --file, /migrations/0005_session_lifecycle.sql, --file, /migrations/0006_session_logout_barrier.sql, --file, /migrations/0007_organization_owned_accounts.sql, --file, /migrations/0008_continuous_customer_sessions.sql, --file, /migrations/0009_provider_logout_receipts.sql, --file, /migrations/0010_approved_enrollment.sql, --file, /migrations/0011_bound_enrollment_approval.sql, --file, /migrations/0012_session_bound_enrollment_approval.sql, --file, /migrations/0013_controlled_enrollment_activation.sql]
   api:
     build:
       context: .
