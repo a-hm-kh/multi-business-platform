@@ -32,7 +32,7 @@ internal sealed class VerifiedAccountManagement
     }
 
     internal Task<SessionManagementResult> IssueAsync(HttpContext context, Guid organization, CancellationToken ct) =>
-        ExecuteAsync(context, organization, null, false, "SELECT control.issue_ordinary_customer_session(@org,@issuer,@subject,@sid)", ct);
+        ExecuteAsync(context, organization, null, false, "SELECT control.issue_ordinary_customer_session(@org,@issuer,@subject,@sid,@auth)", ct);
     internal Task<SessionManagementResult> ListManagedAsync(HttpContext context, Guid organization, Guid account, CancellationToken ct) =>
         ExecuteAsync(context, organization, account, true, "SELECT control.list_managed_customer_sessions(@org,@issuer,@subject,@sid,@target)", ct);
     internal Task<SessionManagementResult> RevokeManagedAsync(HttpContext context, Guid organization, Guid session, CancellationToken ct) =>
@@ -69,6 +69,7 @@ internal sealed class VerifiedAccountManagement
             command.Parameters.AddWithValue("subject", NpgsqlDbType.Text, actor.Subject);
             command.Parameters.AddWithValue("sid", NpgsqlDbType.Text, actor.ProviderSessionId);
             if (target is Guid id) command.Parameters.AddWithValue("target", NpgsqlDbType.Uuid, id);
+            if (sql.Contains("@auth", StringComparison.Ordinal)) command.Parameters.AddWithValue("auth", NpgsqlDbType.TimestampTz, actor.AuthenticatedAt.ToUniversalTime());
             var result = await command.ExecuteScalarAsync(ct);
             await transaction.CommitAsync(ct);
             if (result is bool accepted) return new(accepted ? CredentialSetupOutcome.Claimed : CredentialSetupOutcome.Denied);
