@@ -9,6 +9,11 @@ namespace Platform.LiveIdentity.Probe;
 
 internal static class AdministratorIdentityProbe
 {
+    private sealed class UnavailableHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromException<HttpResponseMessage>(new HttpRequestException("Disposable introspection transport outage"));
+    }
     internal static async Task RunAsync()
     {
         static string Required(string name) => Environment.GetEnvironmentVariable(name)
@@ -36,7 +41,24 @@ internal static class AdministratorIdentityProbe
             PlatformAdministratorAuthentication.GetVerifiedIdentity(context.User) is null
                 ? Results.NoContent() : Results.StatusCode(403))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
-        var sessions = new PlatformAdministratorSessions(Required("PROBE_ADMIN_SESSION_CONNECTION"));
+        using var provider = ProviderTokenIntrospection.ForAdministrator(Required("PROBE_ADMIN_AUTHORITY"), Required("PROBE_ADMIN_INTROSPECTION_SECRET"));
+        using var unavailableProvider = ProviderTokenIntrospection.ForAdministrator(Required("PROBE_ADMIN_AUTHORITY"),
+            Required("PROBE_ADMIN_INTROSPECTION_SECRET"), new UnavailableHandler());
+        var sessions = new PlatformAdministratorSessions(Required("PROBE_ADMIN_SESSION_CONNECTION"), provider);
+        var unavailableSessions = new PlatformAdministratorSessions(Required("PROBE_ADMIN_SESSION_CONNECTION"), unavailableProvider);
+        app.MapGet("/admin-provider-state", async (HttpContext context) =>
+        {
+            var identity = PlatformAdministratorAuthentication.GetVerifiedIdentity(context.User)!;
+            var token = AuthenticationHeaderValue.Parse(context.Request.Headers.Authorization.ToString()).Parameter!;
+            var state = await provider.CheckAdministratorAsync(token, identity, context.RequestAborted);
+            return Results.StatusCode(state == ProviderTokenState.Active ? 204 : state == ProviderTokenState.Inactive ? 403 : 503);
+        }).RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+        app.MapGet("/admin-session-unavailable", async (HttpContext context) =>
+            await unavailableSessions.ResolveAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
+            .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/admin-session-issue-unavailable", async (HttpContext context) =>
+            await unavailableSessions.IssueAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
+            .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
         app.MapPost("/admin-session-issue", async (HttpContext context) =>
             await sessions.IssueAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
             .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
@@ -65,6 +87,18 @@ internal static class AdministratorIdentityProbe
             }
             var admin = Required("PROBE_ADMIN_ACCESS");
             var customer = Required("PROBE_CUSTOMER_ACCESS");
+            if (Required("PROBE_ADMIN_STAGE") == "logged-out")
+            {
+                await Expect("/admin-identity", admin, HttpStatusCode.NoContent);
+                await Expect("/admin-provider-state", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-session-issue", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+                await Expect("/admin-session-revoke", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+                await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-session-issue", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+                Console.WriteLine("PASS: actual administrator provider logout denied access before local revocation; local revoke remained available");
+                return;
+            }
             await Expect("/admin-identity", null, HttpStatusCode.Unauthorized);
             await Expect("/admin-identity", admin, HttpStatusCode.NoContent);
             await Expect("/admin-identity", Required("PROBE_ADMIN_ID"), HttpStatusCode.Unauthorized);
@@ -74,16 +108,23 @@ internal static class AdministratorIdentityProbe
             await Expect("/customer-identity", admin, HttpStatusCode.Unauthorized);
             await Expect("/unclassified", customer, HttpStatusCode.Forbidden);
             await Expect("/unclassified", admin, HttpStatusCode.Unauthorized);
+            await Expect("/admin-provider-state", admin, HttpStatusCode.NoContent);
             await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+            await Expect("/admin-session-issue-unavailable", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
             await Expect("/admin-session-issue", customer, HttpStatusCode.Unauthorized, HttpMethod.Post);
             await Expect("/admin-session-issue", Required("PROBE_ADMIN_LOW"), HttpStatusCode.Unauthorized, HttpMethod.Post);
             await Expect("/admin-session-issue", admin, HttpStatusCode.NoContent, HttpMethod.Post);
             await Expect("/admin-session-issue", admin, HttpStatusCode.NoContent, HttpMethod.Post);
             await Expect("/admin-session", admin, HttpStatusCode.NoContent);
-            await Expect("/admin-session-revoke", admin, HttpStatusCode.NoContent, HttpMethod.Post);
-            await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
-            await Expect("/admin-session-issue", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
-            Console.WriteLine("PASS: actual administrator local session issued, resolved and revoked; replay denied");
+            await Expect("/admin-session-unavailable", admin, HttpStatusCode.Forbidden);
+            await Expect("/admin-session", admin, HttpStatusCode.NoContent);
+            if (Required("PROBE_ADMIN_STAGE") == "local-revoke")
+            {
+                await Expect("/admin-session-revoke", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+                await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-session-issue", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+            }
+            Console.WriteLine("PASS: actual administrator local session issued and resolved; simulated transport outage denied");
             Console.WriteLine("PASS: actual MFA admin identity accepted; low assurance, ID tokens, cross-realm tokens and unclassified routes denied");
         }
         finally { await app.StopAsync(); }

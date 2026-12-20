@@ -184,6 +184,15 @@ def main():
             'config': {'included.custom.audience': 'platform-admin-api',
                        'id.token.claim': 'false', 'access.token.claim': 'true'}
         }]
+        admin_introspection_secret = secrets.token_hex(32)
+        admin_fixture['clients'].append({
+            'clientId': 'platform-admin-api', 'enabled': True, 'protocol': 'openid-connect',
+            'publicClient': False, 'clientAuthenticatorType': 'client-secret',
+            'secret': admin_introspection_secret, 'standardFlowEnabled': False,
+            'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,
+            'serviceAccountsEnabled': False, 'fullScopeAllowed': False,
+            'redirectUris': [], 'webOrigins': []
+        })
         admin_path.write_text(json.dumps(admin_fixture), encoding='utf-8')
         shutil.copy2(ROOT / 'tests/identity-fixtures/logout_receiver.py', work)
         override = work / 'logout.override.yaml'
@@ -212,7 +221,7 @@ def main():
             if check and result.returncode:
                 error = result.stderr
                 for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret,
-                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp]:
+                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp, admin_introspection_secret]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -315,7 +324,7 @@ def main():
             # token to prove the API rejects it, then enforce provider minimum MFA.
             from admin_identity_fixture import verify_admin_identity
             verify_admin_identity(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT, admin, business,
-                                  admin_user, admin_password, admin_subject, admin_otp, username, password)
+                                  admin_user, admin_password, admin_subject, admin_otp, username, password, admin_introspection_secret)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')

@@ -17,7 +17,7 @@ def claims(token):
 
 
 def verify_admin_identity(base, bootstrap_password, root, admin, business,
-                          user, password, subject, otp, customer_user, customer_password):
+                          user, password, subject, otp, customer_user, customer_password, introspection_secret):
     require(base.startswith('http://127.0.0.1:'), 'Admin fixture requires loopback')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
@@ -73,22 +73,35 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
             and current['acr'] == original['acr'] and current['exp'] - current['iat'] <= 300
             and refreshed['refresh_token'] != high['refresh_token'], 'Administrative refresh changed assurance or original authentication')
     _, _, customer = browser_login(business, base, customer_user, customer_password)
-    with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
-                         customer['access_token'], admin_grant=(admin['issuer'], subject)) as config:
+    def probe(config, stage, marker):
         result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
             '-c', 'Release', '--no-build', '--no-restore', '--', 'administrator-identity'],
             cwd=root, env=dict(os.environ, **config, PROBE_BUSINESS_AUTHORITY=business['issuer'],
                 PROBE_ADMIN_AUTHORITY=admin['issuer'], PROBE_ADMIN_SUBJECT=subject,
                 PROBE_ADMIN_ACCESS=refreshed['access_token'], PROBE_ADMIN_ID=high['id_token'],
-                PROBE_ADMIN_LOW=low['access_token'], PROBE_CUSTOMER_ACCESS=customer['access_token']),
+                PROBE_ADMIN_LOW=low['access_token'], PROBE_CUSTOMER_ACCESS=customer['access_token'],
+                PROBE_ADMIN_INTROSPECTION_SECRET=introspection_secret, PROBE_ADMIN_STAGE=stage),
             capture_output=True, text=True, timeout=90)
-        require(result.returncode == 0, 'Administrative local session probe failed (exit ' + str(result.returncode) + ')')
-    if result.returncode:
-        import re
-        match = re.search(r'Admin identity probe (/[a-z-]+) HTTP (\d{3}) expected (\d{3})', result.stderr)
-        detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
-        raise RuntimeError('Administrative bearer probe failed (exit ' + str(result.returncode) + ')' + detail)
-    require('PASS: actual MFA admin identity accepted' in result.stdout and 'PASS: actual administrator local session' in result.stdout, 'Missing administrative bearer/session evidence')
+        if result.returncode:
+            import re
+            match = re.search(r'Admin identity probe (/[a-z-]+) HTTP (\d{3}) expected (\d{3})', result.stderr)
+            detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
+            raise RuntimeError('Administrative probe failed at ' + stage + ' (exit ' + str(result.returncode) + ')' + detail)
+        require(marker in result.stdout, 'Missing administrative probe evidence: ' + stage)
+        print(marker, flush=True)
+
+    # Separate disposable databases preserve the previous local revocation test
+    # and independently prove external logout denial before any local revocation.
+    with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
+                         customer['access_token'], admin_grant=(admin['issuer'], subject)) as config:
+        probe(config, 'local-revoke', 'PASS: actual administrator local session issued and resolved; simulated transport outage denied')
+    with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
+                         customer['access_token'], admin_grant=(admin['issuer'], subject)) as config:
+        probe(config, 'active', 'PASS: actual MFA admin identity accepted')
+        status, _, _ = admin_request(admin['end_session_endpoint'], {
+            'client_id': 'platform-admin-native', 'refresh_token': refreshed['refresh_token']})
+        require(status == 204, 'Administrative provider logout failed')
+        probe(config, 'logged-out', 'PASS: actual administrator provider logout denied access before local revocation; local revoke remained available')
     print('PASS: real administrative password plus OTP, provider minimum assurance, original auth_time preserved on rotating refresh, cross-realm and low-assurance bearer denial', flush=True)
     # The committed realm configuration stays disabled; restore disposable
     # client state too, without introducing any production authorization.

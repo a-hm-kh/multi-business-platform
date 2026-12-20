@@ -46,6 +46,51 @@ public sealed class ProviderTokenIntrospectionTests
         Assert.Equal(expected, (await provider.CheckAsync("fixture-token", Identity, CancellationToken.None)).ToString());
     }
 
+    [Theory]
+    [InlineData("matching", "Active")]
+    [InlineData("wrong-auth", "Unavailable")]
+    [InlineData("missing-auth", "Unavailable")]
+    [InlineData("wrong-acr", "Unavailable")]
+    [InlineData("inactive", "Inactive")]
+    public async Task AdministratorIntrospectionRequiresExactMfaAndOriginalAuthentication(string variation, string expected)
+    {
+        const string adminIssuer = "http://127.0.0.1:5081/realms/platform-admin";
+        var auth = DateTimeOffset.FromUnixTimeSeconds(1760000000);
+        var identity = new VerifiedPlatformAdministratorIdentity(adminIssuer, "subject", "session", auth);
+        var claims = new Dictionary<string, object>
+        {
+            ["active"] = variation != "inactive", ["iss"] = adminIssuer, ["sub"] = "subject",
+            ["sid"] = "session", ["auth_time"] = auth.ToUnixTimeSeconds(),
+            ["acr"] = PlatformAdministratorAuthentication.MfaAcr
+        };
+        if (variation == "wrong-auth") claims["auth_time"] = auth.ToUnixTimeSeconds() + 1;
+        if (variation == "missing-auth") claims.Remove("auth_time");
+        if (variation == "wrong-acr") claims["acr"] = "1";
+        using var provider = ProviderTokenIntrospection.ForAdministrator(adminIssuer, Secret, new Handler((request, _) =>
+        {
+            Assert.Equal(adminIssuer + "/protocol/openid-connect/token/introspect", request.RequestUri!.AbsoluteUri);
+            Assert.Equal("platform-admin-api:" + Secret,
+                Encoding.ASCII.GetString(Convert.FromBase64String(request.Headers.Authorization!.Parameter!)));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(claims), Encoding.UTF8, "application/json")
+            });
+        }));
+        Assert.Equal(expected, (await provider.CheckAdministratorAsync("fixture-token", identity, CancellationToken.None)).ToString());
+        Assert.Equal(ProviderTokenState.Inactive, await provider.CheckAsync("fixture-token", Identity, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AdministrativeClientAndCustomerClientCannotBeInterchanged()
+    {
+        const string adminIssuer = "http://127.0.0.1:5081/realms/platform-admin";
+        Assert.Throws<InvalidOperationException>(() => ProviderTokenIntrospection.ForAdministrator(Issuer, Secret));
+        using var provider = new ProviderTokenIntrospection(Issuer, Secret,
+            new Handler((_, _) => throw new InvalidOperationException("Unexpected network request")));
+        Assert.Equal(ProviderTokenState.Inactive, await provider.CheckAdministratorAsync("fixture-token",
+            new(adminIssuer, "subject", "session", DateTimeOffset.UtcNow), CancellationToken.None));
+    }
+
     [Fact]
     public async Task NetworkFailureIsUnavailableNotActiveOrInactive()
     {
