@@ -20,7 +20,7 @@ def require(condition, message):
 
 
 def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor_user, actor_password,
-                                 actor_subject, otp_secret, introspection_secret):
+                                 actor_subject, otp_secret, introspection_secret, witness_user, witness_password, witness_subject, witness_otp):
     require(base.startswith('http://127.0.0.1:'), 'Provisioning fixture requires loopback')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
@@ -172,7 +172,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
@@ -184,7 +184,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 capture_output=True, text=True, timeout=120)
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof)) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged|credential-issue|credential-unavailable|credential-wrong-org|credential-cancelled|credential-claim|credential-wrong-claim|password-write|password-wrong-ticket|password-unavailable|handoff-issue|handoff-wrong-org|handoff-cancelled|handoff-unavailable|handoff-confirm|handoff-wrong-proof|witness|witness-wrong-org|witness-cancelled|witness-unavailable)) HTTP (\d{3}) expected (\d{3})', result.stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
             require(marker in result.stdout, 'Missing coordinator evidence')
@@ -275,11 +275,30 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 and handoff_state() == handoff
                 and provider_account(staged, config['PROBE_STAGE_REQUEST'], initial_write['credential_id']) == staged['subject'],
                 'Credential replay or reissue changed durable evidence or provider credential')
+        _, _, witness_low = browser_login(metadata, base, witness_user, witness_password)
+        witness_logout, _, witness_high = browser_login(metadata, base, witness_user, witness_password, otp_secret=witness_otp)
+        require(token_claims(witness_high['access_token']).get('sub') == witness_subject,
+                'Independent witness token subject mismatch')
+        seed_witness(witness_high['access_token'], witness_low['access_token'])
+        probe('witness', 'PASS: distinct scoped MFA witness attests exact handoff once; original actor cannot self-attest')
+        witnessed = witness_state()
+        require(staging_state() == staged and handoff_state() == handoff and initial_write_state() == initial_write
+                and cancellation_state(staged=True, witnessed=True) == cancelled
+                and provider_account(staged, config['PROBE_STAGE_REQUEST'], initial_write['credential_id']) == staged['subject'],
+                'Independent attestation changed account or credential state')
+        restart()
+        probe('witness-retry', 'PASS: independent attestation cannot be replayed after database restart')
+        require(witness_state() == witnessed, 'Independent attestation audit changed after restart')
+        status, _, _ = witness_logout(metadata['end_session_endpoint'], {
+            'client_id': 'business-native', 'refresh_token': witness_high['refresh_token']})
+        require(status == 204, 'Independent witness provider logout failed')
+        probe('witness-logged-out', 'PASS: actual witness provider logout denies attestation')
         status, _, _ = logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': high['refresh_token']})
         require(status == 204, 'Coordinator actor provider logout failed')
         probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
-        require(cancellation_state(staged=True) == cancelled and staging_state() == staged and len(reserved_users()) == 6
+        require(cancellation_state(staged=True, witnessed=True) == cancelled and staging_state() == staged and len(reserved_users()) == 6
+                and witness_state() == witnessed
                 and credential_state() == authorization and initial_write_state() == initial_write and handoff_state() == handoff
                 and provider_account(staged, config['PROBE_STAGE_REQUEST'], initial_write['credential_id']) == staged['subject'],
                 'Coordinator retry or denied request changed committed cancellation/staging evidence')
@@ -288,3 +307,4 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         print('PASS: single committed digest-only authorization and claim audit survive restart and logout; no target session', flush=True)
         print('PASS: one exact temporary password credential and committed observation audit survive restart and denied retries; target remains disabled and inactive', flush=True)
         print('PASS: simulated handoff confirmation audit survives actual database restart and actor logout; no recipient login or activation', flush=True)
+        print('PASS: independent witness attestation audit survives database restart and both actor logouts; target remains disabled', flush=True)
