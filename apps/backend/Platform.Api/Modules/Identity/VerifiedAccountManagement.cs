@@ -6,7 +6,7 @@ using Platform.Api.Modules.Authentication;
 
 namespace Platform.Api.Modules.Identity;
 
-internal sealed record SessionManagementResult(CredentialSetupOutcome Outcome, JsonElement? Sessions = null);
+internal sealed record SessionManagementResult(CredentialSetupOutcome Outcome, JsonElement? Sessions = null, Guid? SessionId = null);
 
 // Development-only server capability, not a public endpoint. Local denial is
 // immediate; provider-side session revocation/reconciliation is still required.
@@ -31,6 +31,12 @@ internal sealed class VerifiedAccountManagement
         this.provider = provider;
     }
 
+    internal Task<SessionManagementResult> IssueAsync(HttpContext context, Guid organization, CancellationToken ct) =>
+        ExecuteAsync(context, organization, null, false, "SELECT control.issue_ordinary_customer_session(@org,@issuer,@subject,@sid)", ct);
+    internal Task<SessionManagementResult> ListManagedAsync(HttpContext context, Guid organization, Guid account, CancellationToken ct) =>
+        ExecuteAsync(context, organization, account, true, "SELECT control.list_managed_customer_sessions(@org,@issuer,@subject,@sid,@target)", ct);
+    internal Task<SessionManagementResult> RevokeManagedAsync(HttpContext context, Guid organization, Guid session, CancellationToken ct) =>
+        ExecuteAsync(context, organization, session, true, "SELECT control.revoke_managed_customer_session(@org,@issuer,@subject,@sid,@target)", ct);
     internal Task<SessionManagementResult> ListAsync(HttpContext context, Guid organization, CancellationToken ct) =>
         ExecuteAsync(context, organization, null, false, "SELECT control.list_own_customer_sessions(@org,@issuer,@subject,@sid)", ct);
     internal Task<SessionManagementResult> RevokeAsync(HttpContext context, Guid organization, Guid session, CancellationToken ct) =>
@@ -66,6 +72,7 @@ internal sealed class VerifiedAccountManagement
             var result = await command.ExecuteScalarAsync(ct);
             await transaction.CommitAsync(ct);
             if (result is bool accepted) return new(accepted ? CredentialSetupOutcome.Claimed : CredentialSetupOutcome.Denied);
+            if (result is Guid sessionId && sessionId != Guid.Empty) return new(CredentialSetupOutcome.Claimed, SessionId: sessionId);
             if (result is DBNull) return new(CredentialSetupOutcome.Denied);
             if (result is string json)
             {
