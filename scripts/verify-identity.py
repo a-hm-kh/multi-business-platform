@@ -237,13 +237,15 @@ def main():
             verify_live_login(business, base, username, password, subject, ROOT)
             verify_live_login(business, base, second_user, second_password, second_subject, ROOT, suspend_instead=True)
             print('PASS: independent provider subjects and credentials with the same contact email; suspended account denied')
-            verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT)
             renewal_metadata = wait_json(base + '/realms/renewal-fixture/.well-known/openid-configuration')
             verify_provider_boundary(renewal_metadata, base, renewal_user, renewal_password, renewal_subject)
             address = run('port', 'logout-receiver', '8080').stdout.strip()
             host, port = address.rsplit(':', 1)
             require(host == '127.0.0.1' and port.isdecimal(), 'Unexpected logout receiver binding')
             verify_live_logout(business, base, username, password, subject, ROOT, 'http://' + address, introspection_secret)
+            # The enrollment logout emits another backchannel event; run it
+            # after the dedicated receiver test so its queue cannot contaminate that test.
+            verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT, introspection_secret)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
