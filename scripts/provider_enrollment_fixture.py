@@ -337,8 +337,17 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 PROBE_EXPECTED_SUBJECT=staged['subject'], PROBE_SESSION_STAGE='suspended',
                 PROBE_INTROSPECTION_SECRET=introspection_secret, PROBE_INTROSPECTION_EXPECTED='local-denied'),
             capture_output=True, text=True, timeout=90)
-        require(result.returncode == 0 and 'PASS: provider-aware session gate (local-denied)' in result.stdout,
-                'Enabled target was not denied by inactive local account gate')
+        if result.returncode:
+            # Only numeric status evidence and fixed exception categories;
+            # never forward arbitrary subprocess output, tokens or secrets.
+            import re
+            match = re.search(r'Unexpected probe status: (\d{3}); expected (\d{3})\.', result.stderr)
+            detail = ('; HTTP ' + match[1] + ' expected ' + match[2]) if match else ''
+            if 'NpgsqlException' in result.stderr or 'SocketException' in result.stderr:
+                detail += '; database/transport exception'
+            raise RuntimeError('Inactive local target probe failed (exit ' + str(result.returncode) + ')' + detail)
+        require('PASS: provider-aware session gate (local-denied)' in result.stdout,
+                'Missing inactive local target denial evidence')
         print('PASS: real recipient password and verified provider token still cannot authorize internal account/session/business access', flush=True)
         status, _, _ = target_logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': target_tokens['refresh_token']})
