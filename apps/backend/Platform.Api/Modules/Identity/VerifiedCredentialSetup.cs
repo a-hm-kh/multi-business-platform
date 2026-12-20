@@ -126,6 +126,67 @@ internal sealed class VerifiedCredentialSetup
         }
     }
 
+    // Internal supervised handoff prerequisite. The future caller must
+    // verify the recipient independently; possession alone proves no identity.
+    // Do not expose these methods as an unauthenticated redemption route.
+    internal async Task<CredentialSetupResult> IssueHandoffAsync(HttpContext context, Guid request,
+        Guid organization, CancellationToken cancellationToken)
+    {
+        var secret = RandomNumberGenerator.GetBytes(32);
+        var transfer = false;
+        try
+        {
+            var outcome = await ExecuteHandoffAsync(context, request, organization, SHA256.HashData(secret),
+                true, cancellationToken);
+            if (outcome != CredentialSetupOutcome.Issued) return new(outcome);
+            var ticket = new CredentialSetupTicket(secret);
+            transfer = true;
+            return new(outcome, ticket);
+        }
+        finally { if (!transfer) CryptographicOperations.ZeroMemory(secret); }
+    }
+
+    internal Task<CredentialSetupOutcome> ConfirmHandoffAsync(HttpContext context, Guid request, Guid organization,
+        CredentialSetupTicket returnedChallenge, CancellationToken cancellationToken) =>
+        ExecuteHandoffAsync(context, request, organization, SHA256.HashData(returnedChallenge.Bytes),
+            false, cancellationToken);
+
+    private async Task<CredentialSetupOutcome> ExecuteHandoffAsync(HttpContext context, Guid request, Guid organization,
+        byte[] digest, bool issue, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (request == Guid.Empty || organization == Guid.Empty) return CredentialSetupOutcome.Denied;
+            var (gate, actor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (actor is null) return Map(gate);
+            if (actor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var lookup = await QueryAsync("SELECT control.resolve_recipient_handoff_nonce(@request,@org,@issuer,@subject,@sid)",
+                request, organization, actor, null, null, null, cancellationToken);
+            if (lookup is DBNull) return CredentialSetupOutcome.Denied;
+            if (lookup is not Guid nonce || nonce == Guid.Empty)
+                throw new InvalidOperationException("Unexpected handoff lookup result.");
+            var observation = await provisioner.InspectInitialPasswordAsync(new(organization, request, nonce), cancellationToken);
+            if (observation.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (observation.State != ProviderProvisioningState.InitialPasswordObserved ||
+                !Guid.TryParseExact(observation.Subject, "D", out var subject) || subject == Guid.Empty ||
+                observation.CredentialId is not Guid credential || credential == Guid.Empty)
+                return CredentialSetupOutcome.Conflict;
+            var (finalGate, finalActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (finalActor is null) return Map(finalGate);
+            if (finalActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var statement = issue
+                ? "SELECT control.issue_recipient_handoff(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@credential,@digest)"
+                : "SELECT control.confirm_recipient_handoff(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@credential,@digest)";
+            var result = await QueryAsync(statement, request, organization, finalActor, nonce, subject, digest,
+                cancellationToken, credential);
+            if (result is not bool accepted) throw new InvalidOperationException("Unexpected handoff result.");
+            return !accepted ? CredentialSetupOutcome.Denied : issue ? CredentialSetupOutcome.Issued : CredentialSetupOutcome.Claimed;
+        }
+        catch (NpgsqlException) { return CredentialSetupOutcome.Unavailable; }
+        catch (TimeoutException) { return CredentialSetupOutcome.Unavailable; }
+        finally { CryptographicOperations.ZeroMemory(digest); }
+    }
+
     private async Task<CredentialSetupOutcome> ExecuteAsync(HttpContext context, Guid request, Guid organization,
         byte[] digest, bool issue, CancellationToken cancellationToken)
     {
