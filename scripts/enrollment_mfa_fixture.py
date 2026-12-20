@@ -1,6 +1,7 @@
 """Disposable MFA step-up configuration; no production users or credentials."""
 import json
 import secrets
+import uuid
 
 
 def configure_mfa_fixture(realm, actor):
@@ -47,7 +48,7 @@ def add_fixture_otp(actor):
     # reuse a previously consumed TOTP or relax provider replay protection.
     secret = secrets.token_hex(20)
     actor['credentials'].append({
-        'id': 'fixture-otp-' + actor['id'], 'type': 'otp', 'userLabel': 'Disposable integration OTP',
+        'id': str(uuid.uuid4()), 'type': 'otp', 'userLabel': 'Disposable integration OTP',
         'secretData': json.dumps({'value': secret}),
         'credentialData': json.dumps({'digits': 6, 'counter': 0, 'period': 30,
                                       'algorithm': 'HmacSHA1', 'subType': 'totp'})})
