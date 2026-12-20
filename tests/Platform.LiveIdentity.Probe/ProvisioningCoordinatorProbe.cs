@@ -231,6 +231,18 @@ internal static class ProvisioningCoordinatorProbe
         WitnessRoute("/witness-wrong-org", stageRequest, other, credentialSetup);
         WitnessRoute("/witness-cancelled", requestId, organization, credentialSetup);
         WitnessRoute("/witness-unavailable", stageRequest, organization, unavailableCredentialSetup);
+        // Simulated recipient chooses a fresh secret in its own buffer.
+        // Never place it in an HTTP body, URL, log or environment variable.
+        using var recipientPassword = new CredentialSetupTicket(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        void RecipientPasswordRoute(string route, Guid request, Guid org, VerifiedCredentialSetup service)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                CredentialResult(await service.SetRecipientPasswordAsync(context, request, org, recipientPassword, context.RequestAborted))))
+                .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        RecipientPasswordRoute("/recipient-password", stageRequest, organization, credentialSetup);
+        RecipientPasswordRoute("/recipient-password-wrong-org", stageRequest, other, credentialSetup);
+        RecipientPasswordRoute("/recipient-password-unavailable", stageRequest, organization, unavailableCredentialSetup);
         await app.StartAsync();
         try
         {
@@ -358,6 +370,7 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/witness-wrong-org", witnessToken, HttpStatusCode.Forbidden);
                     await Expect("/witness-cancelled", witnessToken, HttpStatusCode.Forbidden);
                     await Expect("/witness-unavailable", witnessToken, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/recipient-password", witnessToken, HttpStatusCode.Forbidden);
                     await Expect("/witness", witnessToken, HttpStatusCode.NoContent);
                     await Expect("/witness", witnessToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: distinct scoped MFA witness attests exact handoff once; original actor cannot self-attest");
@@ -366,8 +379,24 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/witness", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: independent attestation cannot be replayed after database restart");
                     break;
+                case "recipient-password":
+                    var recipientWitness = Required("PROBE_WITNESS_TOKEN");
+                    await Expect("/recipient-password", null, HttpStatusCode.Unauthorized);
+                    await Expect("/recipient-password", actorToken, HttpStatusCode.Forbidden);
+                    await Expect("/recipient-password", Required("PROBE_WITNESS_LOW_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/recipient-password-wrong-org", recipientWitness, HttpStatusCode.Forbidden);
+                    await Expect("/recipient-password-unavailable", recipientWitness, HttpStatusCode.ServiceUnavailable);
+                    await Expect("/recipient-password", recipientWitness, HttpStatusCode.NoContent);
+                    await Expect("/recipient-password", recipientWitness, HttpStatusCode.Conflict);
+                    Console.WriteLine("PASS: actual recipient-simulated password replaces discarded temporary credential once while account remains disabled");
+                    break;
+                case "recipient-password-retry":
+                    await Expect("/recipient-password", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Conflict);
+                    Console.WriteLine("PASS: recipient password replacement denied after process and database restart");
+                    break;
                 case "witness-logged-out":
                     await Expect("/witness", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/recipient-password", Required("PROBE_WITNESS_TOKEN"), HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: actual witness provider logout denies attestation");
                     break;
                 case "logged-out":
