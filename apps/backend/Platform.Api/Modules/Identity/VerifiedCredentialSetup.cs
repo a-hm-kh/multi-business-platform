@@ -186,6 +186,59 @@ internal sealed class VerifiedCredentialSetup
         catch (TimeoutException) { return CredentialSetupOutcome.Unavailable; }
     }
 
+    // Disposable supervised setup: the simulated recipient supplies its own
+    // high-entropy secret. No delivery, recipient authentication or activation.
+    internal async Task<CredentialSetupOutcome> SetRecipientPasswordAsync(HttpContext context, Guid request,
+        Guid organization, CredentialSetupTicket recipientSecret, CancellationToken cancellationToken)
+    {
+        if (request == Guid.Empty || organization == Guid.Empty || recipientSecret.Bytes.Length != 32)
+            return CredentialSetupOutcome.Denied;
+        byte[]? secret = null;
+        try
+        {
+            var (gate, actor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (actor is null) return Map(gate);
+            if (actor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var lookup = await QueryAsync("SELECT control.resolve_recipient_password_nonce(@request,@org,@issuer,@subject,@sid)",
+                request, organization, actor, null, null, null, cancellationToken);
+            if (lookup is DBNull) return CredentialSetupOutcome.Denied;
+            if (lookup is not Guid nonce || nonce == Guid.Empty)
+                throw new InvalidOperationException("Unexpected recipient setup lookup result.");
+            var reservation = new ProviderEnrollmentReservation(organization, request, nonce);
+            var before = await provisioner.InspectInitialPasswordAsync(reservation, cancellationToken);
+            if (before.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (before.State != ProviderProvisioningState.InitialPasswordObserved ||
+                !Guid.TryParseExact(before.Subject, "D", out var subject) || subject == Guid.Empty ||
+                before.CredentialId is not Guid previous || previous == Guid.Empty)
+                return CredentialSetupOutcome.Conflict;
+            var (writeGate, writeActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (writeActor is null) return Map(writeGate);
+            if (writeActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var started = await QueryAsync(
+                "SELECT control.begin_recipient_password_setup(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@credential)",
+                request, organization, writeActor, nonce, subject, null, cancellationToken, previous);
+            if (started is not bool accepted) throw new InvalidOperationException("Unexpected recipient setup dispatch result.");
+            if (!accepted) return CredentialSetupOutcome.Denied;
+            secret = recipientSecret.Bytes.ToArray();
+            var observed = await provisioner.SetRecipientPasswordAsync(reservation, subject, previous, secret, cancellationToken);
+            if (observed.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
+            if (observed.State != ProviderProvisioningState.RecipientPasswordObserved ||
+                observed.CredentialId is not Guid credential || credential == Guid.Empty)
+                return CredentialSetupOutcome.Conflict;
+            var (finalGate, finalActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+            if (finalActor is null) return Map(finalGate);
+            if (finalActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
+            var result = await QueryAsync(
+                "SELECT control.observe_recipient_password_setup(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@credential)",
+                request, organization, finalActor, nonce, subject, null, cancellationToken, credential);
+            if (result is not bool recorded) throw new InvalidOperationException("Unexpected recipient setup observation result.");
+            return recorded ? CredentialSetupOutcome.PasswordObserved : CredentialSetupOutcome.Denied;
+        }
+        catch (NpgsqlException) { return CredentialSetupOutcome.Unavailable; }
+        catch (TimeoutException) { return CredentialSetupOutcome.Unavailable; }
+        finally { if (secret is not null) CryptographicOperations.ZeroMemory(secret); }
+    }
+
     private async Task<CredentialSetupOutcome> ExecuteHandoffAsync(HttpContext context, Guid request, Guid organization,
         byte[] digest, bool issue, CancellationToken cancellationToken)
     {

@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace Platform.Api.Modules.Identity;
 
-internal enum ProviderProvisioningState { Disabled, Conflict, Unavailable, Missing, InitialPasswordObserved }
+internal enum ProviderProvisioningState { Disabled, Conflict, Unavailable, Missing, InitialPasswordObserved, RecipientPasswordObserved }
 internal sealed record ProviderProvisioningResult(ProviderProvisioningState State, string? Subject = null,
     string? DiagnosticStage = null, int? HttpStatus = null, Guid? CredentialId = null);
 // Fixed stage and numeric HTTP status only; never expose tokens or response bodies.
@@ -120,8 +120,17 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
     // Only called after a committed one-shot dispatch intent. Never retries
     // the password write or changes enabled status. The caller retains the
     // random secret in process; no recipient delivery is implemented here.
-    internal async Task<ProviderProvisioningResult> SetInitialPasswordAsync(ProviderEnrollmentReservation reservation,
-        Guid expectedSubject, byte[] randomSecret, CancellationToken cancellationToken)
+    internal Task<ProviderProvisioningResult> SetInitialPasswordAsync(ProviderEnrollmentReservation reservation,
+        Guid expectedSubject, byte[] randomSecret, CancellationToken cancellationToken) =>
+        WritePasswordAsync(reservation, expectedSubject, randomSecret, null, cancellationToken);
+
+    internal Task<ProviderProvisioningResult> SetRecipientPasswordAsync(ProviderEnrollmentReservation reservation,
+        Guid expectedSubject, Guid previousCredential, byte[] recipientSecret, CancellationToken cancellationToken) =>
+        previousCredential == Guid.Empty ? Task.FromResult(new ProviderProvisioningResult(ProviderProvisioningState.Conflict))
+            : WritePasswordAsync(reservation, expectedSubject, recipientSecret, previousCredential, cancellationToken);
+
+    private async Task<ProviderProvisioningResult> WritePasswordAsync(ProviderEnrollmentReservation reservation,
+        Guid expectedSubject, byte[] randomSecret, Guid? previousCredential, CancellationToken cancellationToken)
     {
         if (reservation.OrganizationId == Guid.Empty || reservation.RequestId == Guid.Empty ||
             reservation.OwnershipNonce == Guid.Empty || expectedSubject == Guid.Empty || randomSecret.Length != 32)
@@ -145,9 +154,10 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
                 return Unavailable("credential-token-format");
 
             stage = "credential-precheck";
-            var before = await LookupAsync(reservation, token, deadline.Token);
+            var before = await LookupAsync(reservation, token, deadline.Token, expectInitialPassword: previousCredential.HasValue);
             if (before?.State == ProviderProvisioningState.Unavailable) return before;
-            if (before?.State != ProviderProvisioningState.Disabled ||
+            if (before?.State != (previousCredential.HasValue ? ProviderProvisioningState.InitialPasswordObserved : ProviderProvisioningState.Disabled) ||
+                (previousCredential.HasValue && before.CredentialId != previousCredential) ||
                 !Guid.TryParseExact(before.Subject, "D", out var actual) || actual != expectedSubject)
                 return new(ProviderProvisioningState.Conflict);
 
@@ -157,15 +167,15 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             // string and HTTP library copies cannot be guaranteed zeroized.
             reset.Content = new StringContent(JsonSerializer.Serialize(new
             {
-                type = "password", value = Convert.ToHexString(randomSecret), temporary = true
+                type = "password", value = Convert.ToHexString(randomSecret), temporary = !previousCredential.HasValue
             }), Encoding.UTF8, "application/json");
             using var written = await client.SendAsync(reset, deadline.Token);
             if (written.StatusCode != HttpStatusCode.NoContent) return Unavailable(stage, written.StatusCode);
 
             stage = "credential-readback";
-            var after = await LookupAsync(reservation, token, deadline.Token, expectInitialPassword: true);
+            var after = await LookupAsync(reservation, token, deadline.Token, expectInitialPassword: true, expectRecipientPassword: previousCredential.HasValue);
             if (after?.State == ProviderProvisioningState.Unavailable) return after;
-            if (after?.State != ProviderProvisioningState.InitialPasswordObserved ||
+            if (after?.State != (previousCredential.HasValue ? ProviderProvisioningState.RecipientPasswordObserved : ProviderProvisioningState.InitialPasswordObserved) ||
                 !Guid.TryParseExact(after.Subject, "D", out actual) || actual != expectedSubject)
                 return new(ProviderProvisioningState.Conflict);
             return after;
@@ -184,7 +194,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         new(ProviderProvisioningState.Unavailable, DiagnosticStage: stage, HttpStatus: status is null ? null : (int)status.Value);
 
     private async Task<ProviderProvisioningResult?> LookupAsync(ProviderEnrollmentReservation reservation, string token,
-        CancellationToken cancellationToken, bool expectInitialPassword = false)
+        CancellationToken cancellationToken, bool expectInitialPassword = false, bool expectRecipientPassword = false)
     {
         using var search = Request(HttpMethod.Get, "/users?username=" + Uri.EscapeDataString(reservation.Username) +
             "&exact=true&max=2", token);
@@ -223,9 +233,10 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             !ReadString(entries[0], "id", out var credential) || !Guid.TryParseExact(credential, "D", out var credentialId) ||
             credentialId == Guid.Empty || !SingleProperty(user, "requiredActions", out var actions) ||
             actions.ValueKind != JsonValueKind.Array ||
-            !actions.EnumerateArray().Any(a => a.ValueKind == JsonValueKind.String && a.GetString() == "UPDATE_PASSWORD"))
+            actions.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String) ||
+            actions.EnumerateArray().Any(a => a.GetString() == "UPDATE_PASSWORD") == expectRecipientPassword)
             return new(ProviderProvisioningState.Conflict);
-        return new(ProviderProvisioningState.InitialPasswordObserved, id, CredentialId: credentialId);
+        return new(expectRecipientPassword ? ProviderProvisioningState.RecipientPasswordObserved : ProviderProvisioningState.InitialPasswordObserved, id, CredentialId: credentialId);
     }
 
     private HttpRequestMessage Request(HttpMethod method, string path, string token)
