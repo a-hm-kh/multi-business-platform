@@ -82,6 +82,7 @@ BEGIN
  END IF;
  -- An existing mapping or approval cannot be adopted. Competing reservations
  -- for the same provider subject serialize at the unique constraint.
+ PERFORM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(v_row.issuer,p_provider_subject::text)::text,52403));
  IF EXISTS (SELECT 1 FROM control.external_identities WHERE issuer=v_row.issuer AND subject=p_provider_subject::text)
  OR EXISTS (SELECT 1 FROM control.approved_enrollments WHERE target_issuer=v_row.issuer AND target_subject=p_provider_subject::text)
  THEN RETURN false; END IF;
@@ -116,6 +117,8 @@ BEGIN
  -- Same request namespace as durable provisioning reservations.
  PERFORM pg_advisory_xact_lock(hashtextextended(p_request::text,52402));
  IF EXISTS (SELECT 1 FROM control.provider_enrollment_reservations WHERE request_id=p_request) THEN RETURN false; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended(jsonb_build_array(p_issuer,p_subject)::text,52403));
+ IF EXISTS (SELECT 1 FROM control.provider_enrollment_reservations WHERE issuer=p_issuer COLLATE "C" AND provider_subject::text=p_subject COLLATE "C") THEN RETURN false; END IF;
  v_now:=clock_timestamp();
  -- 24 hours is a conservative development limit, not a final invitation policy.
  INSERT INTO control.approved_enrollments(request_id,organization_id,approved_by,approved_at,expires_at,target_issuer,target_subject,approved_session_id)
