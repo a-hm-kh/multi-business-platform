@@ -49,17 +49,17 @@ internal static class EnrollmentProbe
         app.UseAuthentication();
         app.UseAuthorization();
         // These fixed targets are trusted test fixtures, not HTTP inputs.
-        app.MapPost("/approve", async (HttpContext context) =>
-            ApprovalResult(await approver.ApproveAsync(context, target, context.RequestAborted)))
+        app.MapPost("/approve", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.ApproveAsync(context, target, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
-        app.MapPost("/approve-wrong-org", async (HttpContext context) =>
-            ApprovalResult(await approver.ApproveAsync(context, other, context.RequestAborted)))
+        app.MapPost("/approve-wrong-org", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.ApproveAsync(context, other, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
-        app.MapPost("/approve-unavailable", async (HttpContext context) =>
-            ApprovalResult(await unavailableApprover.ApproveAsync(context, unavailable, context.RequestAborted)))
+        app.MapPost("/approve-unavailable", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await unavailableApprover.ApproveAsync(context, unavailable, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
-        app.MapPost("/approve-after-logout", async (HttpContext context) =>
-            ApprovalResult(await approver.ApproveAsync(context, afterLogout, context.RequestAborted)))
+        app.MapPost("/approve-after-logout", (Func<HttpContext, Task<IResult>>)(async context =>
+            ApprovalResult(await approver.ApproveAsync(context, afterLogout, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/stage", async (HttpContext context) =>
         {
@@ -90,7 +90,7 @@ internal static class EnrollmentProbe
                 if (token is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 using var response = await client.SendAsync(request);
                 if (response.StatusCode != expected)
-                    throw new InvalidOperationException($"Unexpected enrollment probe status: {(int)response.StatusCode}.");
+                    throw new InvalidOperationException($"Unexpected enrollment probe status: {path} {(int)response.StatusCode}; expected {(int)expected}.");
                 return expected == HttpStatusCode.OK
                     ? await response.Content.ReadFromJsonAsync<Guid>() : null;
             }
