@@ -171,7 +171,7 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
     _, _, tokens = browser_login(metadata, base, user, password)
     _, _, other_tokens = browser_login(metadata, base, other_user, other_password)
     with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
-                         with_enrollment_writer=True) as config:
+                         with_enrollment_writer=True, enrollment_actor_token=other_tokens['access_token']) as config:
         env = dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
                    PROBE_ACCESS_TOKEN=tokens['access_token'],
                    PROBE_ID_TOKEN=tokens['id_token'],
