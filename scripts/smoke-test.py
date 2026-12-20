@@ -411,6 +411,8 @@ def verified_identity_operations_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'uniform_session_deadline'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=27")
     assert result.returncode == 0 and result.stdout.strip() == 'provider_suspension_reconciliation'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=28")
+    assert result.returncode == 0 and result.stdout.strip() == 'account_management_authentication_binding'
     fixture = (ROOT / 'database/platform/tests/verified_identity_operations.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',

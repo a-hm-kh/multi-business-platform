@@ -164,9 +164,9 @@ GRANT USAGE ON SCHEMA control TO platform_local_activation_runtime,platform_acco
 GRANT EXECUTE ON FUNCTION control.resolve_verified_local_activation_nonce(uuid,uuid,text,text,text,text,text,timestamptz),
  control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid) TO platform_local_activation_runtime;
 GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz),
- control.list_own_customer_sessions(uuid,text,text,text),control.revoke_own_customer_session(uuid,text,text,text,uuid),
- control.list_managed_customer_sessions(uuid,text,text,text,uuid),control.revoke_managed_customer_session(uuid,text,text,text,uuid),
- control.suspend_ordinary_account(uuid,text,text,text,uuid) TO platform_account_management_runtime;
+ control.list_own_customer_sessions(uuid,text,text,text,timestamptz),control.revoke_own_customer_session(uuid,text,text,text,timestamptz,uuid),
+ control.list_managed_customer_sessions(uuid,text,text,text,timestamptz,uuid),control.revoke_managed_customer_session(uuid,text,text,text,timestamptz,uuid),
+ control.suspend_ordinary_account(uuid,text,text,text,timestamptz,uuid) TO platform_account_management_runtime;
 CREATE ROLE platform_suspension_reconciliation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reconciliation_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_suspension_reconciliation_runtime;
 GRANT USAGE ON SCHEMA control TO platform_suspension_reconciliation_runtime;

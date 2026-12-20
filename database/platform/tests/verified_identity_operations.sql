@@ -6,9 +6,9 @@ GRANT USAGE ON SCHEMA control TO platform_local_activation_fixture,platform_acco
 GRANT EXECUTE ON FUNCTION control.resolve_verified_local_activation_nonce(uuid,uuid,text,text,text,text,text,timestamptz),
  control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid) TO platform_local_activation_fixture;
 GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz),
- control.list_own_customer_sessions(uuid,text,text,text),control.revoke_own_customer_session(uuid,text,text,text,uuid),
- control.list_managed_customer_sessions(uuid,text,text,text,uuid),control.revoke_managed_customer_session(uuid,text,text,text,uuid),
- control.suspend_ordinary_account(uuid,text,text,text,uuid) TO platform_account_management_fixture;
+ control.list_own_customer_sessions(uuid,text,text,text,timestamptz),control.revoke_own_customer_session(uuid,text,text,text,timestamptz,uuid),
+ control.list_managed_customer_sessions(uuid,text,text,text,timestamptz,uuid),control.revoke_managed_customer_session(uuid,text,text,text,timestamptz,uuid),
+ control.suspend_ordinary_account(uuid,text,text,text,timestamptz,uuid) TO platform_account_management_fixture;
 CREATE ROLE platform_suspension_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 GRANT USAGE ON SCHEMA control TO platform_suspension_fixture;
 GRANT EXECUTE ON FUNCTION control.resolve_pending_provider_suspension(uuid),
@@ -150,36 +150,45 @@ BEGIN
  OR v_session=second_session OR v_session=third_session OR second_session=third_session
  OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'target-device', date_trunc('second',transaction_timestamp())) IS DISTINCT FROM v_session
  THEN RAISE EXCEPTION 'Ordinary session issue failed'; END IF;
- own_list:=control.list_own_customer_sessions(org,iss,v_subject::text,'target-device');
+ -- Same signed provider sid with a different or missing original auth_time must not read or revoke.
+ IF control.list_own_customer_sessions(org,iss,v_subject::text,'target-device',NULL) IS NOT NULL
+ OR control.list_own_customer_sessions(org,iss,v_subject::text,'target-device',date_trunc('second',transaction_timestamp())-interval '1 second') IS NOT NULL
+ OR control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',date_trunc('second',transaction_timestamp())-interval '1 second',second_session)
+ THEN RAISE EXCEPTION 'Mismatched original authentication accepted for self management'; END IF;
+ own_list:=control.list_own_customer_sessions(org,iss,v_subject::text,'target-device',date_trunc('second',transaction_timestamp()));
  IF jsonb_array_length(own_list) IS DISTINCT FROM 3
  OR NOT own_list @> jsonb_build_array(jsonb_build_object('session_id',v_session,'is_current',true))
- OR control.list_own_customer_sessions(other_org,iss,v_subject::text,'target-device') IS NOT NULL
- OR control.list_managed_customer_sessions(org,iss,'verifier','device',v_account) IS NOT NULL
- OR control.revoke_managed_customer_session(org,iss,'verifier','device',third_session)
- OR control.suspend_ordinary_account(org,iss,'verifier','device',v_account)
- OR control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',other_session)
+ OR control.list_own_customer_sessions(other_org,iss,v_subject::text,'target-device',date_trunc('second',transaction_timestamp())) IS NOT NULL
+ OR control.list_managed_customer_sessions(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),v_account) IS NOT NULL
+ OR control.revoke_managed_customer_session(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),third_session)
+ OR control.suspend_ordinary_account(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),v_account)
+ OR control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',date_trunc('second',transaction_timestamp()),other_session)
  THEN RAISE EXCEPTION 'Invalid management accepted or own list mismatch'; END IF;
- IF NOT control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',second_session)
- OR NOT control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',second_session)
+ IF NOT control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',date_trunc('second',transaction_timestamp()),second_session)
+ OR NOT control.revoke_own_customer_session(org,iss,v_subject::text,'target-device',date_trunc('second',transaction_timestamp()),second_session)
  OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'second-target-device', date_trunc('second',transaction_timestamp())) IS NOT NULL
- OR control.list_own_customer_sessions(org,iss,v_subject::text,'second-target-device') IS NOT NULL
+ OR control.list_own_customer_sessions(org,iss,v_subject::text,'second-target-device',date_trunc('second',transaction_timestamp())) IS NOT NULL
  THEN RAISE EXCEPTION 'Own session revocation failed'; END IF;
  RESET ROLE;
  INSERT INTO control.account_manager_grants(account_id,organization_id) VALUES(verifier,org);
  SET LOCAL ROLE platform_account_management_fixture;
- IF jsonb_array_length(control.list_managed_customer_sessions(org,iss,'verifier','device',v_account)) IS DISTINCT FROM 2
- OR control.list_managed_customer_sessions(org,iss,'verifier','device',actor) IS NOT NULL
- OR control.list_managed_customer_sessions(org,iss,'verifier','device',other_account) IS NOT NULL
- OR control.revoke_managed_customer_session(org,iss,'verifier','device',other_session)
- OR control.suspend_ordinary_account(org,iss,'verifier','device',actor)
- OR control.suspend_ordinary_account(org,iss,'verifier','device',other_account)
+ IF control.list_managed_customer_sessions(org,iss,'verifier','device',NULL,v_account) IS NOT NULL
+ OR control.revoke_managed_customer_session(org,iss,'verifier','device',date_trunc('second',transaction_timestamp())-interval '1 second',third_session)
+ OR control.suspend_ordinary_account(org,iss,'verifier','device',date_trunc('second',transaction_timestamp())-interval '1 second',v_account)
+ THEN RAISE EXCEPTION 'Mismatched original authentication accepted for managed operations'; END IF;
+ IF jsonb_array_length(control.list_managed_customer_sessions(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),v_account)) IS DISTINCT FROM 2
+ OR control.list_managed_customer_sessions(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),actor) IS NOT NULL
+ OR control.list_managed_customer_sessions(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),other_account) IS NOT NULL
+ OR control.revoke_managed_customer_session(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),other_session)
+ OR control.suspend_ordinary_account(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),actor)
+ OR control.suspend_ordinary_account(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),other_account)
  THEN RAISE EXCEPTION 'Manager scope failed'; END IF;
- IF NOT control.revoke_managed_customer_session(org,iss,'verifier','device',third_session)
- OR NOT control.revoke_managed_customer_session(org,iss,'verifier','device',third_session)
- OR NOT control.suspend_ordinary_account(org,iss,'verifier','device',v_account)
- OR control.suspend_ordinary_account(org,iss,'verifier','device',v_account)
+ IF NOT control.revoke_managed_customer_session(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),third_session)
+ OR NOT control.revoke_managed_customer_session(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),third_session)
+ OR NOT control.suspend_ordinary_account(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),v_account)
+ OR control.suspend_ordinary_account(org,iss,'verifier','device',date_trunc('second',transaction_timestamp()),v_account)
  OR control.issue_ordinary_customer_session(org,iss,v_subject::text,'new-target-device', date_trunc('second',transaction_timestamp())) IS NOT NULL
- OR control.list_own_customer_sessions(org,iss,v_subject::text,'target-device') IS NOT NULL
+ OR control.list_own_customer_sessions(org,iss,v_subject::text,'target-device',date_trunc('second',transaction_timestamp())) IS NOT NULL
  THEN RAISE EXCEPTION 'Managed session revoke/suspension failed'; END IF;
  RESET ROLE;
  IF EXISTS(SELECT 1 FROM control.customer_sessions WHERE account_id=v_account AND revoked_at IS NULL)
