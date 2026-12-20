@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Platform.Api.Modules.Authentication;
 using Platform.Api.Modules.Identity;
 using Platform.Api.Infrastructure;
+using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
 namespace Platform.LiveIdentity.Probe;
