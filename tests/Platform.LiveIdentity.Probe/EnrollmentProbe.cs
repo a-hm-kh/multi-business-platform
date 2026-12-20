@@ -21,7 +21,18 @@ internal static class EnrollmentProbe
             Guid.Parse(Required("PROBE_EXPECTED_ORGANIZATION")), Required("PROBE_AUTHORITY"),
             Required("PROBE_EXPECTED_SUBJECT"));
         var writer = new VerifiedEnrollmentWriter(Required("PROBE_ENROLLMENT_CONNECTION"));
-        var approver = new VerifiedEnrollmentApprover(Required("PROBE_APPROVAL_CONNECTION"));
+        using var provider = new ProviderTokenIntrospection(target.Issuer, Required("PROBE_INTROSPECTION_SECRET"));
+        using var unavailableProvider = new ProviderTokenIntrospection(target.Issuer, new string('0', 64));
+        var approver = new VerifiedEnrollmentApprover(Required("PROBE_APPROVAL_CONNECTION"), provider);
+        var unavailableApprover = new VerifiedEnrollmentApprover(Required("PROBE_APPROVAL_CONNECTION"), unavailableProvider);
+        var afterLogout = target with { RequestId = Guid.Parse(Required("PROBE_AFTER_LOGOUT_REQUEST")) };
+        var unavailable = target with { RequestId = Guid.Parse(Required("PROBE_UNAVAILABLE_REQUEST")) };
+        static IResult ApprovalResult(EnrollmentApprovalOutcome outcome) => outcome switch
+        {
+            EnrollmentApprovalOutcome.Approved => Results.NoContent(),
+            EnrollmentApprovalOutcome.ProviderUnavailable => Results.StatusCode(503),
+            _ => Results.StatusCode(403)
+        };
         var other = target with { OrganizationId = Guid.Parse(Required("PROBE_OTHER_ORGANIZATION")) };
         var connection = ControlConnection.Validate(Required("PROBE_CONTROL_CONNECTION"));
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -39,12 +50,16 @@ internal static class EnrollmentProbe
         app.UseAuthorization();
         // These fixed targets are trusted test fixtures, not HTTP inputs.
         app.MapPost("/approve", async (HttpContext context) =>
-            await approver.ApproveAsync(context.User, target, context.RequestAborted)
-                ? Results.NoContent() : Results.StatusCode(403))
+            ApprovalResult(await approver.ApproveAsync(context, target, context.RequestAborted)))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/approve-wrong-org", async (HttpContext context) =>
-            await approver.ApproveAsync(context.User, other, context.RequestAborted)
-                ? Results.StatusCode(500) : Results.StatusCode(403))
+            ApprovalResult(await approver.ApproveAsync(context, other, context.RequestAborted)))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/approve-unavailable", async (HttpContext context) =>
+            ApprovalResult(await unavailableApprover.ApproveAsync(context, unavailable, context.RequestAborted)))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/approve-after-logout", async (HttpContext context) =>
+            ApprovalResult(await approver.ApproveAsync(context, afterLogout, context.RequestAborted)))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/stage", async (HttpContext context) =>
         {
@@ -79,6 +94,14 @@ internal static class EnrollmentProbe
                 return expected == HttpStatusCode.OK
                     ? await response.Content.ReadFromJsonAsync<Guid>() : null;
             }
+            if (Environment.GetEnvironmentVariable("PROBE_APPROVAL_STAGE") == "logged-out")
+            {
+                var oldActorToken = Required("PROBE_OTHER_ACCESS_TOKEN");
+                await Expect(HttpMethod.Post, "/approve-after-logout", oldActorToken, HttpStatusCode.Forbidden);
+                await Expect(HttpMethod.Post, "/approve", oldActorToken, HttpStatusCode.Forbidden);
+                Console.WriteLine("PASS: live provider logout denies new approval and retry before local revocation");
+                return;
+            }
             var access = Required("PROBE_ACCESS_TOKEN");
             var parts = access.Split('.');
             parts[2] = (parts[2][0] == 'A' ? "B" : "A") + parts[2][1..];
@@ -92,6 +115,8 @@ internal static class EnrollmentProbe
             await Expect(HttpMethod.Post, "/approve", null, HttpStatusCode.Unauthorized);
             await Expect(HttpMethod.Post, "/approve", access, HttpStatusCode.Forbidden);
             await Expect(HttpMethod.Post, "/approve-wrong-org", actorToken, HttpStatusCode.Forbidden);
+            await Expect(HttpMethod.Post, "/approve-unavailable", actorToken, HttpStatusCode.ServiceUnavailable);
+            Console.WriteLine("PASS: unavailable provider refuses approval before database write");
             await Expect(HttpMethod.Post, "/approve", actorToken, HttpStatusCode.NoContent);
             await Expect(HttpMethod.Post, "/approve", actorToken, HttpStatusCode.NoContent);
             Console.WriteLine("PASS: live verified approver session authorized exact target, unbound actor and wrong organization refused");
