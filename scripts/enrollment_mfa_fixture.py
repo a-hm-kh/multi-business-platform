@@ -28,6 +28,9 @@ def configure_mfa_fixture(realm, actor):
         dict(alias='fixture-level-2', config={'loa-condition-level': '2', 'loa-max-age': '0'})]
     realm['authenticationFlows'] = [
         flow('fixture step-up browser', True, [
+            dict(execution('auth-cookie', 10), requirement='ALTERNATIVE'),
+            dict(subflow('fixture auth forms', 20), requirement='ALTERNATIVE')]),
+        flow('fixture auth forms', False, [
             subflow('fixture password', 10), subflow('fixture otp', 20)]),
         flow('fixture password', False, [
             execution('conditional-level-of-authentication', 10, 'fixture-level-1'),
