@@ -1,17 +1,20 @@
-using System.Security.Claims;
+using System.Net.Http.Headers;
 using Npgsql;
 using NpgsqlTypes;
 using Platform.Api.Modules.Authentication;
 
 namespace Platform.Api.Modules.Identity;
 
-// Internal prerequisite only. The caller must enforce privileged MFA,
-// provider liveness and authorization before any operational endpoint exists.
+internal enum EnrollmentApprovalOutcome { Denied, ProviderUnavailable, Approved }
+
+// Internal prerequisite only. Privileged MFA and final authorization remain
+// required before exposing any operational endpoint. No positive cache.
 internal sealed class VerifiedEnrollmentApprover
 {
     private readonly string connectionString;
+    private readonly ProviderTokenIntrospection provider;
 
-    internal VerifiedEnrollmentApprover(string configuration)
+    internal VerifiedEnrollmentApprover(string configuration, ProviderTokenIntrospection provider)
     {
         NpgsqlConnectionStringBuilder settings;
         try { settings = new NpgsqlConnectionStringBuilder(configuration); }
@@ -25,14 +28,27 @@ internal sealed class VerifiedEnrollmentApprover
         settings.Timeout = 5;
         settings.CommandTimeout = 15;
         connectionString = settings.ConnectionString;
+        this.provider = provider ?? throw new ArgumentNullException(nameof(provider));
     }
 
-    internal async Task<bool> ApproveAsync(ClaimsPrincipal principal, ApprovedEnrollmentTarget target,
+    // Call only from the same authenticated request; the bearer header is the
+    // token that produced the normalized principal, not a second caller input.
+    internal async Task<EnrollmentApprovalOutcome> ApproveAsync(HttpContext context, ApprovedEnrollmentTarget target,
         CancellationToken cancellationToken)
     {
-        var actor = CustomerBearerAuthentication.GetVerifiedIdentity(principal);
-        if (actor is null || target.RequestId == Guid.Empty || target.OrganizationId == Guid.Empty)
-            return false;
+        var actor = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
+        if (actor is null || target.RequestId == Guid.Empty || target.OrganizationId == Guid.Empty ||
+            !AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization.ToString(), out var header) ||
+            !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrEmpty(header.Parameter))
+            return EnrollmentApprovalOutcome.Denied;
+        var state = await provider.CheckAsync(header.Parameter, actor, cancellationToken);
+        if (state != ProviderTokenState.Active)
+            return state == ProviderTokenState.Inactive ? EnrollmentApprovalOutcome.Denied
+                : EnrollmentApprovalOutcome.ProviderUnavailable;
+
+        // Local eligibility is rechecked in the database transaction; external
+        // logout after introspection is not an atomic distributed transaction.
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(
@@ -49,6 +65,6 @@ internal sealed class VerifiedEnrollmentApprover
         var result = await command.ExecuteScalarAsync(cancellationToken);
         if (result is not bool accepted) throw new InvalidOperationException("Unexpected approval result.");
         await transaction.CommitAsync(cancellationToken);
-        return accepted;
+        return accepted ? EnrollmentApprovalOutcome.Approved : EnrollmentApprovalOutcome.Denied;
     }
 }
