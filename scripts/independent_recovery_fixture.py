@@ -20,7 +20,7 @@ TABLES = (
     'schema_migrations', 'templates', 'organizations', 'identity_accounts',
     'organization_memberships', 'external_identities', 'customer_sessions',
     'customer_session_bindings', 'session_lifecycle_audit', 'account_state_audit',
-    'provider_session_logout_barriers', 'provider_logout_receipts', 'approved_enrollments', 'enrollment_approver_grants', 'enrollment_activator_grants', 'provider_enrollment_reservations',
+    'provider_session_logout_barriers', 'provider_logout_receipts', 'approved_enrollments', 'enrollment_approver_grants', 'enrollment_activator_grants', 'provider_enrollment_reservations', 'credential_setup_authorizations',
 )
 
 
