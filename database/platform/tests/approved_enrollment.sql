@@ -5,7 +5,7 @@ DECLARE
  oa uuid:=gen_random_uuid(); ob uuid:=gen_random_uuid(); inactive uuid:=gen_random_uuid();
  actor uuid:=gen_random_uuid(); actor_b uuid:=gen_random_uuid(); other_actor uuid:=gen_random_uuid(); legacy uuid:=gen_random_uuid(); revoked_grant uuid:=gen_random_uuid();
  req uuid:=gen_random_uuid(); duplicate_req uuid:=gen_random_uuid(); cancelled uuid:=gen_random_uuid();
- expired uuid:=gen_random_uuid(); account uuid; before_count bigint;
+ expired uuid:=gen_random_uuid(); denied uuid:=gen_random_uuid(); suspended_req uuid:=gen_random_uuid(); account uuid;
  iss text:='https://enrollment.invalid';
 BEGIN
  INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
@@ -37,6 +37,8 @@ BEGIN
  OR NOT control.approve_customer_enrollment(req,oa,actor,iss,'person-A')
  OR NOT control.approve_customer_enrollment(req,oa,actor,iss,'person-A')
  OR control.approve_customer_enrollment(req,ob,actor,iss,'person-A')
+ OR control.approve_customer_enrollment(denied,oa,other_actor,iss,'person-A')
+ OR control.approve_customer_enrollment(denied,ob,actor,iss,'person-A')
  OR control.approve_customer_enrollment(req,oa,other_actor,iss,'person-A')
  OR control.approve_customer_enrollment(legacy,oa,actor,iss,'person-A')
  OR control.stage_customer_enrollment(legacy,oa,iss,'person-A') IS NOT NULL
@@ -74,12 +76,23 @@ BEGIN
  THEN RAISE EXCEPTION 'Revoked approver grant accepted'; END IF;
  RESET ROLE;
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,oa);
+ SET LOCAL ROLE platform_enrollment_writer;
+ IF NOT control.approve_customer_enrollment(suspended_req,oa,actor,iss,'person-S') THEN RAISE EXCEPTION 'Suspension test approval failed'; END IF;
+ RESET ROLE;
+ UPDATE control.identity_accounts SET is_active=false WHERE id=actor;
+ SET LOCAL ROLE platform_enrollment_writer;
+ IF control.stage_customer_enrollment(suspended_req,oa,iss,'person-S') IS NOT NULL
+ OR control.approve_customer_enrollment(denied,oa,actor,iss,'person-S')
+ THEN RAISE EXCEPTION 'Suspended approver accepted'; END IF;
+ RESET ROLE;
+ UPDATE control.identity_accounts SET is_active=true WHERE id=actor;
  IF (SELECT count(*) FROM control.identity_accounts WHERE organization_id IN (oa,ob,inactive))<>4
  OR NOT EXISTS (SELECT 1 FROM control.identity_accounts WHERE id=account AND organization_id=oa AND NOT is_active)
  OR NOT EXISTS (SELECT 1 FROM control.organization_memberships WHERE account_id=account AND organization_id=oa AND NOT is_active)
  OR NOT EXISTS (SELECT 1 FROM control.external_identities WHERE account_id=account AND issuer=iss AND subject='person-A' AND NOT is_active)
  OR NOT EXISTS (SELECT 1 FROM control.approved_enrollments WHERE request_id=req AND account_id=account AND approved_by=actor AND target_issuer=iss AND target_subject='person-A' AND staged_at IS NOT NULL)
- OR EXISTS (SELECT 1 FROM control.approved_enrollments WHERE request_id=duplicate_req AND account_id IS NOT NULL)
+ OR EXISTS (SELECT 1 FROM control.approved_enrollments WHERE request_id=denied)
+ OR EXISTS (SELECT 1 FROM control.approved_enrollments WHERE request_id IN (duplicate_req,revoked_grant,suspended_req) AND account_id IS NOT NULL)
  OR NOT EXISTS (SELECT 1 FROM control.approved_enrollments WHERE request_id=cancelled AND cancelled_by=actor AND cancelled_at IS NOT NULL)
  THEN RAISE EXCEPTION 'Inactive account or approval audit mismatch'; END IF;
  IF control.issue_customer_session(iss,'person-A','device',oa) IS NOT NULL
