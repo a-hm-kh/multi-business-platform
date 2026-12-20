@@ -1,13 +1,14 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 
 namespace Platform.Api.Modules.Identity;
 
 internal enum ProviderProvisioningState { Disabled, Conflict, Unavailable }
-internal sealed record ProviderProvisioningResult(ProviderProvisioningState State, string? Subject = null);
+internal sealed record ProviderProvisioningResult(ProviderProvisioningState State, string? Subject = null,
+    string? DiagnosticStage = null, int? HttpStatus = null);
+// Fixed stage and numeric HTTP status only; never expose tokens or response bodies.
 
 // Server-owned reservation identity. Ownership nonce must be generated once and
 // persisted by a trusted future coordinator before calling the provider.
@@ -52,22 +53,26 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             return new(ProviderProvisioningState.Conflict);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        var stage = "token";
         try
         {
             using var login = new HttpRequestMessage(HttpMethod.Post, origin + "/realms/business/protocol/openid-connect/token");
             login.Headers.Authorization = authorization;
             login.Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["grant_type"] = "client_credentials" });
             using var response = await client.SendAsync(login, deadline.Token);
-            if (response.StatusCode != HttpStatusCode.OK) return new(ProviderProvisioningState.Unavailable);
+            if (response.StatusCode != HttpStatusCode.OK) return Unavailable(stage, response.StatusCode);
             using var tokenDoc = await ReadJsonAsync(response, deadline.Token);
             if (!ReadString(tokenDoc.RootElement, "access_token", out var token) || token.Length > 16384 ||
                 !ReadString(tokenDoc.RootElement, "token_type", out var type) || type != "Bearer")
-                return new(ProviderProvisioningState.Unavailable);
+                return Unavailable("token-format");
 
+            stage = "initial-lookup";
             var existing = await LookupAsync(reservation, token, deadline.Token);
             if (existing is not null) return existing;
+            stage = "create";
             using var create = Request(HttpMethod.Post, "/users", token);
-            create.Content = JsonContent.Create(new
+            // Buffer the small, fixed JSON representation so POST has a known content length.
+            create.Content = new StringContent(JsonSerializer.Serialize(new
             {
                 username = reservation.Username,
                 enabled = false,
@@ -76,23 +81,27 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
                     ["platformEnrollmentOwner"] = [reservation.OwnershipNonce.ToString("N")],
                     ["platformEnrollmentOrganization"] = [reservation.OrganizationId.ToString("N")]
                 }
-            });
+            }), Encoding.UTF8, "application/json");
             using var created = await client.SendAsync(create, deadline.Token);
             if (created.StatusCode is not (HttpStatusCode.Created or HttpStatusCode.Conflict))
-                return new(ProviderProvisioningState.Unavailable);
+                return Unavailable(stage, created.StatusCode);
             // Never follow a returned Location or treat a conflict as ownership.
             // Re-read by exact reserved username and verify the full disabled state.
-            return await LookupAsync(reservation, token, deadline.Token) ?? new(ProviderProvisioningState.Unavailable);
+            stage = "post-create-lookup";
+            return await LookupAsync(reservation, token, deadline.Token) ?? Unavailable("post-create-missing");
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return new(ProviderProvisioningState.Unavailable);
+            return Unavailable(stage + "-timeout");
         }
         catch (Exception error) when (error is HttpRequestException or IOException or JsonException or InvalidOperationException)
         {
-            return new(ProviderProvisioningState.Unavailable);
+            return Unavailable(stage + (error is JsonException ? "-json" : "-transport"));
         }
     }
+
+    private static ProviderProvisioningResult Unavailable(string stage, HttpStatusCode? status = null) =>
+        new(ProviderProvisioningState.Unavailable, DiagnosticStage: stage, HttpStatus: status is null ? null : (int)status.Value);
 
     private async Task<ProviderProvisioningResult?> LookupAsync(ProviderEnrollmentReservation reservation, string token,
         CancellationToken cancellationToken)
@@ -100,10 +109,10 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         using var search = Request(HttpMethod.Get, "/users?username=" + Uri.EscapeDataString(reservation.Username) +
             "&exact=true&max=2", token);
         using var response = await client.SendAsync(search, cancellationToken);
-        if (response.StatusCode != HttpStatusCode.OK) return new(ProviderProvisioningState.Unavailable);
+        if (response.StatusCode != HttpStatusCode.OK) return Unavailable("search", response.StatusCode);
         using var doc = await ReadJsonAsync(response, cancellationToken);
         var users = doc.RootElement;
-        if (users.ValueKind != JsonValueKind.Array) return new(ProviderProvisioningState.Unavailable);
+        if (users.ValueKind != JsonValueKind.Array) return Unavailable("search-format");
         if (users.GetArrayLength() == 0) return null;
         if (users.GetArrayLength() != 1 || !ReadString(users[0], "id", out var id) ||
             !Guid.TryParseExact(id, "D", out var subject) || subject == Guid.Empty)
@@ -112,7 +121,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         // Fetch by verified safe ID, then check exact identity and metadata.
         using var get = Request(HttpMethod.Get, "/users/" + id, token);
         using var found = await client.SendAsync(get, cancellationToken);
-        if (found.StatusCode != HttpStatusCode.OK) return new(ProviderProvisioningState.Unavailable);
+        if (found.StatusCode != HttpStatusCode.OK) return Unavailable("read-user", found.StatusCode);
         using var details = await ReadJsonAsync(found, cancellationToken);
         var user = details.RootElement;
         if (!ReadString(user, "id", out var actualId) || actualId != id ||
@@ -124,7 +133,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             return new(ProviderProvisioningState.Conflict);
         using var credentials = Request(HttpMethod.Get, "/users/" + id + "/credentials", token);
         using var credentialResponse = await client.SendAsync(credentials, cancellationToken);
-        if (credentialResponse.StatusCode != HttpStatusCode.OK) return new(ProviderProvisioningState.Unavailable);
+        if (credentialResponse.StatusCode != HttpStatusCode.OK) return Unavailable("read-credentials", credentialResponse.StatusCode);
         using var credentialDoc = await ReadJsonAsync(credentialResponse, cancellationToken);
         if (credentialDoc.RootElement.ValueKind != JsonValueKind.Array || credentialDoc.RootElement.GetArrayLength() != 0)
             return new(ProviderProvisioningState.Conflict);
