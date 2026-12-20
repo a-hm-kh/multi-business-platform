@@ -97,7 +97,9 @@ def verify_provider_provisioning(base, bootstrap_password, root):
     require(status in (401, 403), 'Provisioning service crossed admin realm boundary')
     status, _ = request('GET', realm + '/clients?max=1', service_token)
     require(status in (401, 403), 'Provisioning service unexpectedly manages clients')
-    print('PASS: disposable provisioning service cannot read central admin users or client registry', flush=True)
+    status, payload = request('GET', realm + '/users?username=enroll-&max=2', service_token)
+    require(status == 200 and json.loads(payload) == [], 'Fixture service user lookup failed: HTTP ' + str(status))
+    print('PASS: disposable provisioning service can query users but cannot read central admin users or client registry', flush=True)
 
     def reserved_users():
         return admin_json('/users?username=enroll-&max=100')
@@ -113,8 +115,8 @@ def verify_provider_provisioning(base, bootstrap_password, root):
     if result.returncode:
         # Fixed allowlisted diagnostics only, never raw provider responses or tokens.
         import re
-        match = re.search(r'Disabled provider creation failed: (Disabled|Conflict|Unavailable)', result.stderr)
-        detail = ': ' + match[1] if match else ''
+        match = re.search(r'Disabled provider creation failed: (Disabled|Conflict|Unavailable) stage=([a-z-]+) status=(\d{1,3})', result.stderr)
+        detail = ': ' + match[1] + ' stage=' + match[2] + ' status=' + match[3] if match else ''
         raise RuntimeError('Live provider provisioning probe failed' + detail)
     for marker in (
         'PASS: actual disabled provider provisioning, no credentials, exact retry, conflicting ownership denial, independent scope and concurrent convergence',
