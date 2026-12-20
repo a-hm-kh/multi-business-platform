@@ -48,7 +48,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def browser_login(metadata, base, user, password, otp_secret=None):
+def browser_login(metadata, base, user, password, otp_secret=None, client_id='business-native', requested_acr=None):
     # Browsers treat HTTP loopback as a trustworthy origin. Python's default
     # CookieJar does not send Secure cookies there. This exception is strictly
     # limited to the disposable test harness, never application authentication.
@@ -76,10 +76,12 @@ def browser_login(metadata, base, user, password, otp_secret=None):
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).decode('ascii').rstrip('=')
     state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
-    fields = {'client_id': 'business-native', 'response_type': 'code', 'scope': 'openid',
+    fields = {'client_id': client_id, 'response_type': 'code', 'scope': 'openid',
               'redirect_uri': redirect, 'state': state, 'nonce': nonce,
               'code_challenge': challenge, 'code_challenge_method': 'S256'}
-    if otp_secret is not None:
+    if requested_acr is not None:
+        fields['acr_values'] = requested_acr
+    elif otp_secret is not None:
         fields['acr_values'] = 'enrollment-mfa'
     status, body, _ = request(metadata['authorization_endpoint'] + '?' + urllib.parse.urlencode(fields))
     require(status == 200, 'Login page unavailable')
@@ -116,7 +118,7 @@ def browser_login(metadata, base, user, password, otp_secret=None):
     require(target._replace(query='', fragment='').geturl() == redirect, 'Unexpected login callback')
     params = urllib.parse.parse_qs(target.query)
     require(params.get('state') == [state] and len(params.get('code', [])) == 1, 'Invalid callback state/code')
-    token_fields = {'grant_type': 'authorization_code', 'client_id': 'business-native',
+    token_fields = {'grant_type': 'authorization_code', 'client_id': client_id,
                     'redirect_uri': redirect, 'code': params['code'][0], 'code_verifier': verifier}
     status, body, _ = request(metadata['token_endpoint'], token_fields)
     require(status == 200, 'Authorization code exchange failed')
