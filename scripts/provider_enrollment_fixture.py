@@ -191,7 +191,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None, recipient_input=None):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
@@ -403,9 +403,22 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         require(target_login_state() == target_login, 'Target logout changed original evidence')
         del config['PROBE_TARGET_TOKEN']
         del config['PROBE_TARGET_SUBJECT']
+        pending_suspension = suspension_state()
+        require(pending_suspension['observed_at'] is None, 'Suspension acknowledged before provider readback')
+        probe('suspension-unavailable', 'PASS: unavailable provider leaves committed local suspension pending')
+        require(suspension_state() == pending_suspension and operations_state() == operations,
+                'Provider outage changed committed local denial or queue')
         restart()
-        require(enablement_state() == enabled_evidence and operations_state() == operations,
-                'Provider enablement or local operation evidence changed after restart')
+        require(enablement_state() == enabled_evidence and operations_state() == operations
+                and suspension_state() == pending_suspension, 'Pending suspension or previous evidence changed after restart')
+        probe('suspension-reconcile', 'PASS: exact suspended provider account disabled and observed once; unrelated request and replay denied')
+        reconciled = suspension_state()
+        require(reconciled['observed_at'] is not None
+                and all(reconciled[k] == pending_suspension[k] for k in ('request','audit','queued_at'))
+                and operations_state() == operations, 'Suspension observation or local state mismatch')
+        restart()
+        require(suspension_state() == reconciled and operations_state() == operations,
+                'Suspension acknowledgement changed after restart')
         status, _, _ = witness_logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': witness_high['refresh_token']})
         require(status == 204, 'Independent witness provider logout failed')
@@ -420,9 +433,9 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         final_read_token = scoped_fixture_token()
         require(cancellation_state(staged=True, witnessed=True) == cancelled and operations_state() == operations and len(reserved_users(final_read_token)) == 6
                 and witness_state() == witnessed and recipient_password_state() == recipient_setup and enablement_state() == enabled_evidence
-                and target_login_state() == target_login
+                and target_login_state() == target_login and suspension_state() == reconciled
                 and credential_state() == authorization and initial_write_state() == initial_write and handoff_state() == handoff
-                and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False, enabled=True, read_token=final_read_token) == staged['subject'],
+                and provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False, enabled=False, read_token=final_read_token) == staged['subject'],
                 'Coordinator retry or denied request changed committed cancellation/staging evidence')
         print('PASS: committed cancellation audit preserved, exact disabled orphan retained, missing account not created, no extra internal accounts or sessions', flush=True)
         print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit before local activation', flush=True)
@@ -433,3 +446,4 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         print('PASS: one recipient-simulated replacement credential and immutable audit survive restart and logout', flush=True)
         print('PASS: exact provider enablement audit survives restart and logout; real target login verified, internal business access remains denied', flush=True)
         print('PASS: exact live target login receipt survives restart and logout; suspended target and revoked local session remain denied', flush=True)
+        print('PASS: actual provider disablement follows durable local suspension, outage recovery and restart; independent final disabled readback', flush=True)
