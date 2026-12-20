@@ -29,7 +29,7 @@ BEGIN
  IF nonce IS NULL OR bound_nonce IS NULL OR staged_nonce IS NULL
  OR NOT control.bind_provider_enrollment(bound_req,org,iss,'actor','device',bound_nonce,v_bound_subject)
  OR NOT control.bind_provider_enrollment(staged_req,org,iss,'actor','device',staged_nonce,staged_subject)
- OR control.stage_customer_enrollment(staged_req,org,iss,staged_subject::text) IS NULL
+ OR control.stage_reserved_provider_enrollment(staged_req,org,iss,'actor','device',staged_nonce,staged_subject) IS NULL
  OR NOT control.approve_customer_enrollment(legacy,org,iss,'actor','device',iss,'legacy-subject')
  THEN RAISE EXCEPTION 'Cancellation fixture setup failed'; END IF;
  INSERT INTO control.provider_enrollment_reservations(request_id,organization_id,ownership_nonce,issuer,reserved_by,reserved_session_id,reserved_at,expires_at)

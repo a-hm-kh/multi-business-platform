@@ -172,7 +172,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state):
         def probe(stage, marker):
             result = subprocess.run(
                 ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
@@ -184,7 +184,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 capture_output=True, text=True, timeout=120)
             if result.returncode:
                 import re
-                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan)) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                match = re.search(r'Coordinator probe (/(?:provision|wrong-org|unavailable|new|interrupt|cancel-bound|cancel-missing|cancel-orphan|cancel-missing-unavailable|cancel-wrong-org|cancel-unknown|reserve-missing|interrupt-orphan|retry-missing|retry-orphan|stage-target|stage-unavailable|stage-wrong-org|stage-cancelled|provision-stage|cancel-staged)) HTTP (\d{3}) expected (\d{3})', result.stderr)
                 detail = '; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3] if match else ''
                 raise RuntimeError('Coordinator probe failed at ' + stage + detail)
             require(marker in result.stdout, 'Missing coordinator evidence')
@@ -236,10 +236,19 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         probe('cancel-retry', 'PASS: read-only cancellation retry observes missing and retained disabled accounts without recreation')
         require(cancellation_state() == cancelled and provider_account(rows[orphan_request], orphan_request) == orphan_subject
                 and len(reserved_users()) == 5, 'Cancellation retry changed audit or provider identity')
+        probe('stage', 'PASS: verified actor stages exact disabled provider account without target login or credential delivery')
+        staged = staging_state()
+        require(staged['subject'] == provider_account(staged, config['PROBE_STAGE_REQUEST'])
+                and len(reserved_users()) == 6 and cancellation_state(staged=True) == cancelled,
+                'Provider staging changed cancellation or disabled provider evidence')
+        probe('stage-retry', 'PASS: exact verified staging retry cannot recreate or cancel staged account')
+        require(staging_state() == staged and len(reserved_users()) == 6,
+                'Staging retry changed durable account or audit evidence')
         status, _, _ = logout(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': high['refresh_token']})
         require(status == 204, 'Coordinator actor provider logout failed')
         probe('logged-out', 'PASS: actual provider logout denies reservation retry and new request')
-        require(cancellation_state() == cancelled and len(reserved_users()) == 5,
-                'Coordinator retry or denied request changed cancellation state or created extra provider account')
+        require(cancellation_state(staged=True) == cancelled and staging_state() == staged and len(reserved_users()) == 6,
+                'Coordinator retry or denied request changed committed cancellation/staging evidence')
         print('PASS: committed cancellation audit preserved, exact disabled orphan retained, missing account not created, no extra internal accounts or sessions', flush=True)
+        print('PASS: exact disabled provider subject linked to one inactive internal account, immutable staging audit and no target session', flush=True)

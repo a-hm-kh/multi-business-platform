@@ -6,6 +6,8 @@ namespace Platform.Api.Modules.Identity;
 
 internal enum EnrollmentProvisioningOutcome { Denied, Unavailable, Conflict, Reserved, Bound }
 internal sealed record EnrollmentProvisioningResult(EnrollmentProvisioningOutcome Outcome, Guid? Subject = null);
+internal enum EnrollmentStagingOutcome { Denied, Unavailable, Conflict, Staged }
+internal sealed record EnrollmentStagingResult(EnrollmentStagingOutcome Outcome, Guid? AccountId = null);
 internal enum EnrollmentCancellationOutcome { Denied, Unavailable, Cancelled }
 internal sealed record EnrollmentCancellationResult(EnrollmentCancellationOutcome Outcome,
     ProviderProvisioningState? Observation = null);
@@ -64,6 +66,45 @@ internal sealed class VerifiedProvisioningCoordinator
         if (accepted is not bool bound) throw new InvalidOperationException("Unexpected reservation binding result.");
         return bound ? new(EnrollmentProvisioningOutcome.Bound, subject) : new(EnrollmentProvisioningOutcome.Denied);
     }
+
+    // The disabled target cannot authenticate. A verified scoped approver
+    // stages its exact provider subject without issuing a credential or session.
+    internal async Task<EnrollmentStagingResult> StageAsync(HttpContext context, Guid requestId, Guid organizationId,
+        CancellationToken cancellationToken)
+    {
+        if (requestId == Guid.Empty || organizationId == Guid.Empty)
+            return new(EnrollmentStagingOutcome.Denied);
+        var (gate, actor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+        if (actor is null) return new(MapStage(gate));
+        if (actor.Issuer != provisioner.Authority) return new(EnrollmentStagingOutcome.Denied);
+        var result = await ExecuteAsync("SELECT control.resolve_provider_staging_nonce(@request,@org,@issuer,@subject,@sid)",
+            requestId, organizationId, actor, null, null, cancellationToken);
+        if (result is DBNull) return new(EnrollmentStagingOutcome.Denied);
+        if (result is not Guid nonce || nonce == Guid.Empty)
+            throw new InvalidOperationException("Unexpected provider staging lookup result.");
+
+        var observation = await provisioner.InspectDisabledAsync(new(organizationId, requestId, nonce), cancellationToken);
+        if (observation.State == ProviderProvisioningState.Unavailable)
+            return new(EnrollmentStagingOutcome.Unavailable);
+        if (observation.State != ProviderProvisioningState.Disabled ||
+            !Guid.TryParseExact(observation.Subject, "D", out var subject) || subject == Guid.Empty)
+            return new(EnrollmentStagingOutcome.Conflict);
+
+        var (finalGate, finalActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
+        if (finalActor is null) return new(MapStage(finalGate));
+        if (finalActor.Issuer != provisioner.Authority) return new(EnrollmentStagingOutcome.Denied);
+        var staged = await ExecuteAsync(
+            "SELECT control.stage_reserved_provider_enrollment(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject)",
+            requestId, organizationId, finalActor, nonce, subject, cancellationToken);
+        if (staged is DBNull) return new(EnrollmentStagingOutcome.Denied);
+        if (staged is not Guid account || account == Guid.Empty)
+            throw new InvalidOperationException("Unexpected provider staging result.");
+        return new(EnrollmentStagingOutcome.Staged, account);
+    }
+
+    private static EnrollmentStagingOutcome MapStage(EnrollmentApprovalOutcome outcome) =>
+        outcome == EnrollmentApprovalOutcome.ProviderUnavailable ? EnrollmentStagingOutcome.Unavailable
+            : EnrollmentStagingOutcome.Denied;
 
     // Cancellation commits first. The external readback is a point-in-time
     // observation, not proof of cleanup or permanent absence. An outage must
