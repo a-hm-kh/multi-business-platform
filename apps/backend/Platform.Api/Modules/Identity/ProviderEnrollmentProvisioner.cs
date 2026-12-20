@@ -62,7 +62,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         CancellationToken cancellationToken) => ExecuteAsync(reservation, false, cancellationToken, expectInitialPassword: true, expectRecipientPassword: true);
 
     private async Task<ProviderProvisioningResult> ExecuteAsync(ProviderEnrollmentReservation reservation,
-        bool allowCreate, CancellationToken cancellationToken, bool expectInitialPassword = false, bool expectRecipientPassword = false, bool expectEnabled = false)
+        bool allowCreate, CancellationToken cancellationToken, bool expectInitialPassword = false, bool expectRecipientPassword = false)
     {
         if (reservation.OrganizationId == Guid.Empty || reservation.RequestId == Guid.Empty ||
             reservation.OwnershipNonce == Guid.Empty)
@@ -253,7 +253,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         new(ProviderProvisioningState.Unavailable, DiagnosticStage: stage, HttpStatus: status is null ? null : (int)status.Value);
 
     private async Task<ProviderProvisioningResult?> LookupAsync(ProviderEnrollmentReservation reservation, string token,
-        CancellationToken cancellationToken, bool expectInitialPassword = false, bool expectRecipientPassword = false)
+        CancellationToken cancellationToken, bool expectInitialPassword = false, bool expectRecipientPassword = false, bool expectEnabled = false)
     {
         using var search = Request(HttpMethod.Get, "/users?username=" + Uri.EscapeDataString(reservation.Username) +
             "&exact=true&max=2", token);
