@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -108,6 +108,33 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if admin_grant is not None:
+                admin_issuer, admin_subject = admin_grant
+                admin_writer_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_admin_session_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{admin_writer_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_session_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_session_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_platform_administrator_session(text,text,text,timestamptz),
+ control.resolve_platform_administrator_session(text,text,text,timestamptz),
+ control.revoke_platform_administrator_session(text,text,text,timestamptz) TO platform_admin_session_runtime;
+COMMIT;""")
+                config['PROBE_ADMIN_SESSION_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_session_runtime;Password={admin_writer_password};SSL Mode=Disable')
+                sql("INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'admin_issuer',:'admin_subject',true);",
+                    '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject)
+                yield config
+                counts = sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NOT NULL AND expires_at=authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.customer_sessions);""")
+                if counts != '1|1|1|0':
+                    raise RuntimeError('Administrative local session evidence mismatch')
+                print('PASS: actual independent administrative session persisted, revoked and audited without customer session', flush=True)
+                return
             if with_reservation_writer:
                 seed()
                 low_part = enrollment_low_actor_token.split('.')[1]

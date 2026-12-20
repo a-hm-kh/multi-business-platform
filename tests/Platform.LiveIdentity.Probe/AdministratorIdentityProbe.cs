@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Platform.Api.Modules.Authentication;
+using Platform.Api.Modules.Identity;
 
 namespace Platform.LiveIdentity.Probe;
 
@@ -35,6 +36,16 @@ internal static class AdministratorIdentityProbe
             PlatformAdministratorAuthentication.GetVerifiedIdentity(context.User) is null
                 ? Results.NoContent() : Results.StatusCode(403))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        var sessions = new PlatformAdministratorSessions(Required("PROBE_ADMIN_SESSION_CONNECTION"));
+        app.MapPost("/admin-session-issue", async (HttpContext context) =>
+            await sessions.IssueAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
+            .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+        app.MapGet("/admin-session", async (HttpContext context) =>
+            await sessions.ResolveAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
+            .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/admin-session-revoke", async (HttpContext context) =>
+            await sessions.RevokeAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
+            .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
         app.MapGet("/unclassified", () => Results.NoContent());
         await app.StartAsync();
         try
@@ -44,9 +55,9 @@ internal static class AdministratorIdentityProbe
             {
                 BaseAddress = new Uri(addresses.Addresses.Single()), Timeout = TimeSpan.FromSeconds(30)
             };
-            async Task Expect(string route, string? token, HttpStatusCode expected)
+            async Task Expect(string route, string? token, HttpStatusCode expected, HttpMethod? method = null)
             {
-                using var message = new HttpRequestMessage(HttpMethod.Get, route);
+                using var message = new HttpRequestMessage(method ?? HttpMethod.Get, route);
                 if (token is not null) message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 using var response = await client.SendAsync(message);
                 if (response.StatusCode != expected)
@@ -63,6 +74,16 @@ internal static class AdministratorIdentityProbe
             await Expect("/customer-identity", admin, HttpStatusCode.Unauthorized);
             await Expect("/unclassified", customer, HttpStatusCode.Forbidden);
             await Expect("/unclassified", admin, HttpStatusCode.Unauthorized);
+            await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+            await Expect("/admin-session-issue", customer, HttpStatusCode.Unauthorized, HttpMethod.Post);
+            await Expect("/admin-session-issue", Required("PROBE_ADMIN_LOW"), HttpStatusCode.Unauthorized, HttpMethod.Post);
+            await Expect("/admin-session-issue", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+            await Expect("/admin-session-issue", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+            await Expect("/admin-session", admin, HttpStatusCode.NoContent);
+            await Expect("/admin-session-revoke", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+            await Expect("/admin-session", admin, HttpStatusCode.Forbidden);
+            await Expect("/admin-session-issue", admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+            Console.WriteLine("PASS: actual administrator local session issued, resolved and revoked; replay denied");
             Console.WriteLine("PASS: actual MFA admin identity accepted; low assurance, ID tokens, cross-realm tokens and unclassified routes denied");
         }
         finally { await app.StopAsync(); }

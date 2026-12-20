@@ -428,6 +428,20 @@ def verified_identity_operations_checks():
     print('PASS: durable suspension reconciliation intent, exact identity evidence and replay/privilege denial')
 
 
+def administrator_session_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=29")
+    assert result.returncode == 0 and result.stdout.strip() == 'platform_administrator_sessions'
+    fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Administrator session fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_admin_session_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: independent administrative grants, immutable original-auth deadline, revocation, suspension isolation and audit')
+
+
 def main():
     wait_status('/health/live', 200, 'healthy')
     wait_status('/health/ready', 200, 'healthy')
@@ -470,6 +484,7 @@ def main():
     provider_enablement_checks()
     verified_target_login_checks()
     verified_identity_operations_checks()
+    administrator_session_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')

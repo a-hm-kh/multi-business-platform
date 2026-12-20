@@ -8,6 +8,7 @@ import urllib.request
 import urllib.error
 
 from live_identity_login import browser_login, require, NoRedirect
+from live_session_fixture import control_fixture
 
 
 def claims(token):
@@ -72,19 +73,22 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
             and current['acr'] == original['acr'] and current['exp'] - current['iat'] <= 300
             and refreshed['refresh_token'] != high['refresh_token'], 'Administrative refresh changed assurance or original authentication')
     _, _, customer = browser_login(business, base, customer_user, customer_password)
-    result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
-        '-c', 'Release', '--no-build', '--no-restore', '--', 'administrator-identity'],
-        cwd=root, env=dict(os.environ, PROBE_BUSINESS_AUTHORITY=business['issuer'],
-            PROBE_ADMIN_AUTHORITY=admin['issuer'], PROBE_ADMIN_SUBJECT=subject,
-            PROBE_ADMIN_ACCESS=refreshed['access_token'], PROBE_ADMIN_ID=high['id_token'],
-            PROBE_ADMIN_LOW=low['access_token'], PROBE_CUSTOMER_ACCESS=customer['access_token']),
-        capture_output=True, text=True, timeout=90)
+    with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
+                         customer['access_token'], admin_grant=(admin['issuer'], subject)) as config:
+        result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+            '-c', 'Release', '--no-build', '--no-restore', '--', 'administrator-identity'],
+            cwd=root, env=dict(os.environ, **config, PROBE_BUSINESS_AUTHORITY=business['issuer'],
+                PROBE_ADMIN_AUTHORITY=admin['issuer'], PROBE_ADMIN_SUBJECT=subject,
+                PROBE_ADMIN_ACCESS=refreshed['access_token'], PROBE_ADMIN_ID=high['id_token'],
+                PROBE_ADMIN_LOW=low['access_token'], PROBE_CUSTOMER_ACCESS=customer['access_token']),
+            capture_output=True, text=True, timeout=90)
+        require(result.returncode == 0, 'Administrative local session probe failed (exit ' + str(result.returncode) + ')')
     if result.returncode:
         import re
         match = re.search(r'Admin identity probe (/[a-z-]+) HTTP (\d{3}) expected (\d{3})', result.stderr)
         detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
         raise RuntimeError('Administrative bearer probe failed (exit ' + str(result.returncode) + ')' + detail)
-    require('PASS: actual MFA admin identity accepted' in result.stdout, 'Missing administrative bearer evidence')
+    require('PASS: actual MFA admin identity accepted' in result.stdout and 'PASS: actual administrator local session' in result.stdout, 'Missing administrative bearer/session evidence')
     print('PASS: real administrative password plus OTP, provider minimum assurance, original auth_time preserved on rotating refresh, cross-realm and low-assurance bearer denial', flush=True)
     # The committed realm configuration stays disabled; restore disposable
     # client state too, without introducing any production authorization.
