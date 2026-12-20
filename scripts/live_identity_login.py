@@ -198,7 +198,7 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
     print('PASS: actual Keycloak password plus OTP challenge emitted distinct enrollment MFA assurance', flush=True)
     with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
                          with_enrollment_writer=True, enrollment_actor_token=other_tokens['access_token'],
-                         enrollment_low_actor_token=low_tokens['access_token']) as config:
+                         enrollment_low_actor_token=low_tokens['access_token']) as (config, check_state):
         env = dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
                    PROBE_ACCESS_TOKEN=tokens['access_token'],
                    PROBE_ID_TOKEN=tokens['id_token'],
@@ -215,7 +215,7 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
             if result.returncode:
                 # Report only fixed route names and numeric statuses, not raw stderr.
                 import re
-                match = re.search(r'Unexpected enrollment probe status: (/(?:stage|wrong-org|eligible|approve|approve-wrong-org|approve-unavailable|approve-after-logout|approve-low-mfa|approve-cancel-target|approve-pending-target|cancel|cancel-wrong-org|cancel-unknown|cancel-unavailable|cancel-pending|cancel-staged|stage-cancelled)) (\d{3}); expected (\d{3})\.', result.stderr)
+                match = re.search(r'Unexpected enrollment probe status: (/(?:stage|wrong-org|eligible|approve|approve-wrong-org|approve-unavailable|approve-after-logout|approve-low-mfa|approve-cancel-target|approve-pending-target|cancel|cancel-wrong-org|cancel-unknown|cancel-unavailable|cancel-pending|cancel-staged|stage-cancelled|activate|activate-wrong-org|activate-cancelled|activate-pending|activate-unavailable|activated-account|session-eligible)) (\d{3}); expected (\d{3})\.', result.stderr)
                 detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
                 raise RuntimeError('Live enrollment probe failed at ' + stage + ' (exit ' + str(result.returncode) + ')' + detail)
             return result.stdout
@@ -230,6 +230,11 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
             require(marker in evidence, 'Missing live enrollment evidence')
             print(marker, flush=True)
 
+        check_state()
+        marker = 'PASS: verified MFA activation, scope and outage denial, exact retry, active account without customer session'
+        require(marker in probe('activate'), 'Missing live activation evidence')
+        print(marker, flush=True)
+
         # Real provider logout, no callback applied to the disposable control DB.
         status, _, _ = actor_request(metadata['end_session_endpoint'], {
             'client_id': 'business-native', 'refresh_token': other_tokens['refresh_token']})
@@ -240,4 +245,7 @@ def verify_live_enrollment(metadata, base, user, password, subject, other_user, 
         print(marker, flush=True)
         marker = 'PASS: live provider logout denies cancellation and cancellation retry before local revocation'
         require(marker in evidence, 'Missing provider logout cancellation denial evidence')
+        print(marker, flush=True)
+        marker = 'PASS: live provider logout denies activation retry before local revocation'
+        require(marker in evidence, 'Missing provider logout activation denial evidence')
         print(marker, flush=True)
