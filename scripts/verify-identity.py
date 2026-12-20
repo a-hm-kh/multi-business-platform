@@ -250,7 +250,8 @@ def main():
             # The enrollment logout emits another backchannel event; run it
             # after the dedicated receiver test so its queue cannot contaminate that test.
             verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT, introspection_secret, otp_secret)
-            verify_provider_provisioning(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT)
+            verify_provider_provisioning(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT, business,
+                                         second_user, second_password, second_subject, otp_secret, introspection_secret)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
