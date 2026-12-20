@@ -58,7 +58,10 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         {
             using var login = new HttpRequestMessage(HttpMethod.Post, origin + "/realms/business/protocol/openid-connect/token");
             login.Headers.Authorization = authorization;
-            login.Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["grant_type"] = "client_credentials" });
+            login.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "client_credentials", ["scope"] = "kc-admin-api"
+            });
             using var response = await client.SendAsync(login, deadline.Token);
             if (response.StatusCode != HttpStatusCode.OK) return Unavailable(stage, response.StatusCode);
             using var tokenDoc = await ReadJsonAsync(response, deadline.Token);
