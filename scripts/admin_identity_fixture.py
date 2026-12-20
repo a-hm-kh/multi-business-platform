@@ -1,0 +1,92 @@
+"""Disposable actual administrator MFA and isolated bearer acceptance."""
+import base64
+import json
+import os
+import subprocess
+import urllib.parse
+import urllib.request
+import urllib.error
+
+from live_identity_login import browser_login, require, NoRedirect
+
+
+def claims(token):
+    part = token.split('.')[1]
+    return json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+
+
+def verify_admin_identity(base, bootstrap_password, root, admin, business,
+                          user, password, subject, otp, customer_user, customer_password):
+    require(base.startswith('http://127.0.0.1:'), 'Admin fixture requires loopback')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def request(method, path, token=None, fields=None, form=False):
+        headers = {}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        data = None
+        if fields is not None:
+            data = urllib.parse.urlencode(fields).encode('ascii') if form else json.dumps(fields).encode('utf-8')
+            headers['Content-Type'] = 'application/x-www-form-urlencoded' if form else 'application/json'
+        try:
+            response = opener.open(urllib.request.Request(base + path, data=data, headers=headers, method=method), timeout=15)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            payload = response.read(262145)
+            require(len(payload) <= 262144, 'Admin fixture response too large')
+            return response.status, payload
+
+    status, payload = request('POST', '/realms/master/protocol/openid-connect/token', fields={
+        'grant_type': 'password', 'client_id': 'admin-cli', 'username': 'local-bootstrap',
+        'password': bootstrap_password}, form=True)
+    require(status == 200, 'Admin fixture bootstrap failed')
+    token = json.loads(payload)['access_token']
+    status, payload = request('GET', '/admin/realms/platform-admin/clients?clientId=platform-admin-native', token)
+    require(status == 200, 'Admin fixture client lookup failed')
+    clients = json.loads(payload)
+    require(len(clients) == 1 and clients[0]['enabled'] is False, 'Admin client not initially disabled')
+    client = clients[0]
+    path = '/admin/realms/platform-admin/clients/' + client['id']
+    client['enabled'] = True
+    require(request('PUT', path, token, client)[0] == 204, 'Disposable admin client enable failed')
+    # Deliberately obtain a valid signature and low ACR from the isolated
+    # fixture before enforcing the provider minimum. API must reject it.
+    _, _, low = browser_login(admin, base, user, password, client_id='platform-admin-native')
+    require(claims(low['access_token']).get('acr') != 'enrollment-mfa', 'Low assurance fixture not low')
+    client['attributes']['minimum.acr.value'] = 'enrollment-mfa'
+    client['attributes']['default.acr.values'] = 'enrollment-mfa'
+    require(request('PUT', path, token, client)[0] == 204, 'Disposable minimum MFA configuration failed')
+    # Even explicitly requesting level 1 must not yield a password-only token.
+    admin_request, _, high = browser_login(admin, base, user, password, otp,
+        client_id='platform-admin-native', requested_acr='1')
+    original = claims(high['access_token'])
+    require(original['sub'] == subject and original['acr'] == 'enrollment-mfa'
+            and original['exp'] - original['iat'] <= 300, 'Wrong administrative MFA claims')
+    status, payload, _ = admin_request(admin['token_endpoint'], {
+        'grant_type': 'refresh_token', 'client_id': 'platform-admin-native', 'refresh_token': high['refresh_token']})
+    require(status == 200, 'Administrative refresh failed')
+    refreshed = json.loads(payload)
+    current = claims(refreshed['access_token'])
+    require(current['auth_time'] == original['auth_time'] and current['sid'] == original['sid']
+            and current['acr'] == original['acr'] and current['exp'] - current['iat'] <= 300
+            and refreshed['refresh_token'] != high['refresh_token'], 'Administrative refresh changed assurance or original authentication')
+    _, _, customer = browser_login(business, base, customer_user, customer_password)
+    result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+        '-c', 'Release', '--no-build', '--no-restore', '--', 'administrator-identity'],
+        cwd=root, env=dict(os.environ, PROBE_BUSINESS_AUTHORITY=business['issuer'],
+            PROBE_ADMIN_AUTHORITY=admin['issuer'], PROBE_ADMIN_SUBJECT=subject,
+            PROBE_ADMIN_ACCESS=refreshed['access_token'], PROBE_ADMIN_ID=high['id_token'],
+            PROBE_ADMIN_LOW=low['access_token'], PROBE_CUSTOMER_ACCESS=customer['access_token']),
+        capture_output=True, text=True, timeout=90)
+    if result.returncode:
+        import re
+        match = re.search(r'Admin identity probe (/[a-z-]+) HTTP (\d{3}) expected (\d{3})', result.stderr)
+        detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
+        raise RuntimeError('Administrative bearer probe failed (exit ' + str(result.returncode) + ')' + detail)
+    require('PASS: actual MFA admin identity accepted' in result.stdout, 'Missing administrative bearer evidence')
+    print('PASS: real administrative password plus OTP, provider minimum assurance, original auth_time preserved on rotating refresh, cross-realm and low-assurance bearer denial', flush=True)
+    # The committed realm configuration stays disabled; restore disposable
+    # client state too, without introducing any production authorization.
+    client['enabled'] = False
+    require(request('PUT', path, token, client)[0] == 204, 'Disposable admin client disable failed')
