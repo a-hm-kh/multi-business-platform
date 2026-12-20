@@ -203,6 +203,9 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                 config['PROBE_CANCEL_ORPHAN_REQUEST'] = str(uuid.uuid4())
                 config['PROBE_STAGE_REQUEST'] = str(uuid.uuid4())
                 def set_connection(p):
+                    # Every connection must follow the actual Docker port after restart.
+                    config['PROBE_CONTROL_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_runtime;Password={passwords["PLATFORM_RUNTIME_PASSWORD"]};SSL Mode=Disable')
                     config['PROBE_RESERVATION_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_reservation_runtime;Password={reservation_password};SSL Mode=Disable')
                     config['PROBE_CREDENTIAL_CONNECTION'] = (
