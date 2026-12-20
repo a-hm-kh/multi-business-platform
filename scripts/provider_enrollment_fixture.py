@@ -59,7 +59,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
 
     def put(path, fields):
         status, _ = request('PUT', realm + path, admin, fields)
-        require(status == 200 or status == 204, 'Fixture administration update failed')
+        require(status in (200, 204), 'Fixture administration update failed: HTTP ' + str(status))
 
     profile = admin_json('/users/profile')
     for name in ('platformEnrollmentOwner', 'platformEnrollmentOrganization'):
@@ -305,12 +305,14 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         grant_enablement()
         # Fixture-only synthetic profile completion, not a production profile
         # or recipient identity verification process. Preserve ownership attributes.
+        # The reserved username has 72 characters; using it as an email local
+        # part exceeds the 64-octet limit. Use a short synthetic address.
         target_profile = admin_json('/users/' + staged['subject'])
         put('/users/' + staged['subject'], {
             'username': target_profile['username'], 'enabled': False,
             'attributes': target_profile['attributes'], 'requiredActions': target_profile.get('requiredActions', []),
             'firstName': 'Disposable', 'lastName': 'Recipient',
-            'email': reservation_username(config['PROBE_STAGE_REQUEST']) + '@example.invalid'})
+            'email': 'recipient-' + staged['subject'].replace('-', '') + '@example.invalid'})
         require(provider_account(staged, config['PROBE_STAGE_REQUEST'], recipient_setup['credential_id'], temporary=False) == staged['subject'],
                 'Fixture profile setup changed provider ownership or credential')
         probe('enable', 'PASS: exact provider account enabled once after verified credential setup and explicit activation grant')
