@@ -4,6 +4,10 @@ CREATE ROLE platform_recovery_start_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCRE
 GRANT USAGE ON SCHEMA control TO platform_recovery_start_fixture;
 GRANT EXECUTE ON FUNCTION control.resolve_recovery_start_target(text,text,text,timestamptz,text,text),
  control.begin_verified_identity_recovery(uuid,text,text,text,timestamptz,text,text,text,uuid) TO platform_recovery_start_fixture;
+CREATE ROLE platform_recovery_dispatch_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA control TO platform_recovery_dispatch_fixture;
+GRANT EXECUTE ON FUNCTION control.claim_next_identity_recovery_dispatch(text),
+ control.observe_identity_recovery_dispatch(uuid,text,text) TO platform_recovery_dispatch_fixture;
 CREATE ROLE platform_notification_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 GRANT USAGE ON SCHEMA control TO platform_recovery_fixture,platform_notification_fixture;
 GRANT EXECUTE ON FUNCTION control.begin_identity_recovery(uuid,text,text,text,timestamptz,text,text,uuid),
@@ -60,8 +64,20 @@ BEGIN
  OR NOT control.begin_identity_recovery(recovery,admin,'recover-operator','actor',auth,business,'recover-target',baseline)
  OR control.begin_identity_recovery(gen_random_uuid(),admin,'recover-operator','actor',auth,business,'recover-target',baseline)
  THEN RAISE EXCEPTION 'Recovery scope or exact retry failed'; END IF;
- IF NOT EXISTS(SELECT 1 FROM control.claim_identity_recovery_dispatch(recovery) r WHERE r.subject='recover-target' AND r.email='recipient@example.invalid' AND r.baseline_credential=baseline)
- OR EXISTS(SELECT 1 FROM control.claim_identity_recovery_dispatch(recovery))
+ RESET ROLE;
+ IF has_function_privilege('platform_runtime','control.claim_next_identity_recovery_dispatch(text)','EXECUTE')
+ OR has_function_privilege('platform_recovery_dispatch_fixture','control.claim_identity_recovery_dispatch(uuid)','EXECUTE')
+ OR has_function_privilege('platform_recovery_dispatch_fixture','control.complete_identity_recovery(uuid,text,text,timestamptz,boolean,text,uuid,timestamptz)','EXECUTE')
+ THEN RAISE EXCEPTION 'Queued recovery capability not isolated'; END IF;
+ SET LOCAL ROLE platform_recovery_dispatch_fixture;
+ IF EXISTS(SELECT 1 FROM control.claim_next_identity_recovery_dispatch(admin))
+ OR EXISTS(SELECT 1 FROM control.claim_next_identity_recovery_dispatch('https://unrelated.invalid/realms/business'))
+ THEN RAISE EXCEPTION 'Cross-issuer recovery claim'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM control.claim_next_identity_recovery_dispatch(business) r
+ WHERE r.recovery_id=recovery AND r.issuer=business AND r.subject='recover-target'
+ AND r.email='recipient@example.invalid' AND r.baseline_credential=baseline)
+ THEN RAISE EXCEPTION 'Exact queued recovery claim failed'; END IF;
+ IF EXISTS(SELECT 1 FROM control.claim_next_identity_recovery_dispatch(business))
  OR control.observe_identity_recovery_dispatch(recovery,business,'recover-other')
  OR NOT control.observe_identity_recovery_dispatch(recovery,business,'recover-target')
  THEN RAISE EXCEPTION 'Recovery dispatch scope or replay failed'; END IF;

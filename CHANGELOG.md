@@ -111,3 +111,5 @@ Created documentation and source traceability register. Recorded founder develop
 ## Phase 1B — maintenance execution (21 December 2026, draft)
 - Both 524833c exact-head workflows passed (289 unit, 44 smoke, 174 live markers); actual administrator reconciliation and ordinary recovery fresh-login acceptance verified.
 - Added separate opt-in development maintenance process for four leased workers, bounded polling and CLI regression tests. No production service or authorization changes; new CI pending.
+
+- Added migration 0041 and automatic realm-scoped recovery dispatch selection for the separate development maintenance process. Pending uncertain cases are not resent. Actual recovery fixture now invokes the process without a case ID; acceptance pending.

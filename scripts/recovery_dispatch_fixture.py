@@ -77,20 +77,26 @@ def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, pas
     _, _, tokens = browser_login(metadata, base, user, password)
     with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
                          recovery_dispatch=(baseline, email)) as (db, state):
+        # Actual separate maintenance process receives no case ID. The
+        # dedicated fixture DB login cannot invoke the manual claim function.
         def probe(expected):
-            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
-                '-c', 'Release', '--no-build', '--no-restore', '--', 'recovery-dispatch'],
-                cwd=root, env=dict(os.environ, **db, PROBE_AUTHORITY=metadata['issuer'], PROBE_RECOVERY_PROVIDER_SECRET=secret),
+            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'apps/backend/Platform.Api'),
+                '-c', 'Release', '--no-build', '--no-restore', '--no-launch-profile', '--', '--identity-maintenance-once'],
+                cwd=root, env=dict(os.environ, DOTNET_ENVIRONMENT='Development', ASPNETCORE_ENVIRONMENT='Development',
+                    SHIFT_IDENTITY_MAINTENANCE_ENABLED='1', SHIFT_IDENTITY_MAINTENANCE_KIND='recovery-dispatch',
+                    SHIFT_IDENTITY_MAINTENANCE_CONNECTION=db['PROBE_RECOVERY_DISPATCH_CONNECTION'],
+                    SHIFT_IDENTITY_MAINTENANCE_AUTHORITY=metadata['issuer'],
+                    SHIFT_IDENTITY_MAINTENANCE_PROVIDER_SECRET=secret),
                 capture_output=True, text=True, timeout=90)
-            require(result.returncode == 0 and result.stdout.strip() == expected, 'Unexpected provider recovery dispatch outcome: expected ' + expected)
+            require(result.returncode == 0 and result.stdout.strip() == expected, 'Unexpected queued recovery dispatch outcome')
         require(state() == '0|0|0|0', 'Recovery did not block original local session')
-        probe('Dispatched')
+        probe('maintenance completed=1 pending=0 limit=0')
         require(state() == '1|1|0|0', 'Provider recovery dispatch not recorded')
         with opener.open(mailbox + '/provider-recovery', timeout=10) as response:
             received = json.loads(response.read(65536))
         require(received.get('recipient') == email and 'login-actions/action-token' in received.get('body', ''),
                 'Expected provider-owned action link in exact fixture recipient mailbox')
-        probe('NoClaim')
+        probe('maintenance completed=0 pending=0 limit=0')
         try:
             opener.open(mailbox + '/provider-recovery', timeout=10)
         except urllib.error.HTTPError as error:
@@ -98,6 +104,7 @@ def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, pas
         else:
             raise RuntimeError('Recovery action email dispatched twice')
         print('PASS: real Keycloak password-update action link received by isolated SMTP mailbox; exact replay denied', flush=True)
+        print('PASS: separate recovery maintenance process selected realm-scoped case without caller ID and refused duplicate dispatch', flush=True)
         # Actual bearer verification, provider liveness and dedicated DB
         # capabilities are exercised through the application adapters.
         def complete_probe(stage, access, id_token):

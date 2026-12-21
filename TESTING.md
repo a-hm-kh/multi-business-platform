@@ -179,3 +179,5 @@ Submitted 0040 pre-staging abandoned reservation observation worker with negativ
 Exact 524833c530e353261a208029411c79cec622ab3c builds passed 289/44, zero failed/skipped unit cases or build warnings/errors; migration 0040 SQL passed. Submitted actual Keycloak abandoned-reservation read-only worker fixture with restart, three observations and separate simulated delayed provider create followed by recheck; new live CI pending.
 
 Verified both 2b807964 workflows (286/43/174) and both 524833c workflows (289/44/174), including actual administrator reconciliation and complete ordinary recovery with fresh session. Both aa33070b2d0a55ee99a52df2884da6807cac2b16 builds passed 289/44; its added live acceptance still running. Submitted development-only separate bounded maintenance runner and command opt-in tests, actual one-shot command in abandoned fixture; new CI pending.
+
+Exact c2fe719725c874e75fd4096786bd945c10de24bd builds passed 301/44; live pending at preparation. Both aa33070b runs passed 289/44/176. Submitted 0041 exact-realm one-shot queue claim and actual recovery maintenance CLI integration with no caller ID, no redispatch and dedicated ACL. New CI pending.

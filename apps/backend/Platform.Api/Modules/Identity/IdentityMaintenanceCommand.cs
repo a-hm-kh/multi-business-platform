@@ -88,6 +88,17 @@ internal static class IdentityMaintenanceCommand
                         _ => MaintenanceStep.Pending
                     });
                 }
+                case "recovery-dispatch":
+                {
+                    using var provider = new ProviderRecoveryDispatcher(Required("AUTHORITY"), Required("PROVIDER_SECRET"));
+                    var worker = new IdentityRecoveryDispatchWorker(connection, provider);
+                    return await Execute(async ct => (await worker.RunNextAsync(ct)) switch
+                    {
+                        RecoveryWorkOutcome.NoClaim => MaintenanceStep.Empty,
+                        RecoveryWorkOutcome.Dispatched => MaintenanceStep.Completed,
+                        _ => MaintenanceStep.Pending
+                    });
+                }
                 case "security-notification":
                 {
                     if (!int.TryParse(Required("SMTP_PORT"), out var port))

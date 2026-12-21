@@ -143,7 +143,7 @@ COMMIT;""")
 CREATE ROLE platform_recovery_dispatch_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{dispatch_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_recovery_dispatch_runtime;
 GRANT USAGE ON SCHEMA control TO platform_recovery_dispatch_runtime;
-GRANT EXECUTE ON FUNCTION control.claim_identity_recovery_dispatch(uuid),control.observe_identity_recovery_dispatch(uuid,text,text) TO platform_recovery_dispatch_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_next_identity_recovery_dispatch(text),control.observe_identity_recovery_dispatch(uuid,text,text) TO platform_recovery_dispatch_runtime;
 CREATE ROLE platform_recovery_completion_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{completion_password}';
 CREATE ROLE platform_account_management_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{issuance_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_recovery_completion_runtime,platform_account_management_runtime;

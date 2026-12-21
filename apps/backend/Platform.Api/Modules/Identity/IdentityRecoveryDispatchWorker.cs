@@ -30,20 +30,29 @@ internal sealed class IdentityRecoveryDispatchWorker
         this.provider = provider;
     }
 
-    internal async Task<RecoveryWorkOutcome> RunOnceAsync(Guid id, CancellationToken ct)
+    internal Task<RecoveryWorkOutcome> RunOnceAsync(Guid id, CancellationToken ct) =>
+        id == Guid.Empty ? Task.FromResult(RecoveryWorkOutcome.NoClaim) : RunCoreAsync(id, ct);
+
+    internal Task<RecoveryWorkOutcome> RunNextAsync(CancellationToken ct) => RunCoreAsync(null, ct);
+
+    private async Task<RecoveryWorkOutcome> RunCoreAsync(Guid? requestedId, CancellationToken ct)
     {
-        if (id == Guid.Empty) return RecoveryWorkOutcome.NoClaim;
         try
         {
             await using var db = new NpgsqlConnection(connection);
             await db.OpenAsync(ct);
             RecoveryDispatchTarget target;
-            await using (var claim = new NpgsqlCommand("SELECT issuer,subject,email,baseline_credential FROM control.claim_identity_recovery_dispatch(@id)", db))
+            Guid id;
+            await using (var claim = new NpgsqlCommand(requestedId.HasValue
+                ? "SELECT @id,issuer,subject,email,baseline_credential FROM control.claim_identity_recovery_dispatch(@id)"
+                : "SELECT recovery_id,issuer,subject,email,baseline_credential FROM control.claim_next_identity_recovery_dispatch(@iss)", db))
             {
-                claim.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+                if (requestedId.HasValue) claim.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, requestedId.Value);
+                else claim.Parameters.AddWithValue("iss", NpgsqlDbType.Text, provider.Authority);
                 await using var row = await claim.ExecuteReaderAsync(ct);
                 if (!await row.ReadAsync(ct)) return RecoveryWorkOutcome.NoClaim;
-                target = new(row.GetString(0), row.GetString(1), row.GetString(2), row.GetGuid(3));
+                id = row.GetGuid(0);
+                target = new(row.GetString(1), row.GetString(2), row.GetString(3), row.GetGuid(4));
                 if (await row.ReadAsync(ct)) throw new InvalidOperationException("Unexpected recovery claim count.");
             }
             if (await provider.DispatchAsync(target, ct) != RecoveryDispatchOutcome.Accepted)
