@@ -1,5 +1,9 @@
 BEGIN;
 CREATE ROLE platform_recovery_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE platform_recovery_start_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA control TO platform_recovery_start_fixture;
+GRANT EXECUTE ON FUNCTION control.resolve_recovery_start_target(text,text,text,timestamptz,text,text),
+ control.begin_verified_identity_recovery(uuid,text,text,text,timestamptz,text,text,text,uuid) TO platform_recovery_start_fixture;
 CREATE ROLE platform_notification_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 GRANT USAGE ON SCHEMA control TO platform_recovery_fixture,platform_notification_fixture;
 GRANT EXECUTE ON FUNCTION control.begin_identity_recovery(uuid,text,text,text,timestamptz,text,text,uuid),
@@ -30,7 +34,21 @@ BEGIN
  THEN RAISE EXCEPTION 'Contact binding or independence failed'; END IF;
  IF control.begin_identity_recovery(recovery,admin,'recover-operator','actor',auth,business,'recover-target',baseline)
  THEN RAISE EXCEPTION 'Unscoped recovery permitted'; END IF;
+ IF control.resolve_recovery_start_target(admin,'recover-operator','actor',auth,business,'recover-target') IS NOT NULL
+ THEN RAISE EXCEPTION 'Unscoped preflight allowed'; END IF;
  INSERT INTO control.platform_recovery_operator_grants(grant_id,scope_id) VALUES(grant_id,org);
+ IF has_function_privilege('platform_recovery_start_fixture','control.begin_identity_recovery(uuid,text,text,text,timestamptz,text,text,uuid)','EXECUTE')
+ OR has_function_privilege('platform_recovery_start_fixture','control.claim_identity_recovery_dispatch(uuid)','EXECUTE')
+ OR has_function_privilege('platform_runtime','control.resolve_recovery_start_target(text,text,text,timestamptz,text,text)','EXECUTE')
+ THEN RAISE EXCEPTION 'Recovery start capability not isolated'; END IF;
+ SET LOCAL ROLE platform_recovery_start_fixture;
+ IF control.resolve_recovery_start_target(admin,'recover-operator','actor',auth,business,'recover-target') IS DISTINCT FROM 'recipient@example.invalid'
+ OR control.resolve_recovery_start_target(admin,'recover-operator','actor',auth,business,'recover-other') IS NOT NULL
+ OR control.resolve_recovery_start_target(admin,'recover-operator','wrong-device',auth,business,'recover-target') IS NOT NULL
+ OR control.begin_verified_identity_recovery(recovery,admin,'recover-operator','actor',auth,business,'recover-target','wrong@example.invalid',baseline)
+ OR NOT control.begin_verified_identity_recovery(recovery,admin,'recover-operator','actor',auth,business,'recover-target','recipient@example.invalid',baseline)
+ THEN RAISE EXCEPTION 'Recovery preflight or verified start failed'; END IF;
+ RESET ROLE;
  IF has_function_privilege('platform_runtime','control.begin_identity_recovery(uuid,text,text,text,timestamptz,text,text,uuid)','EXECUTE')
  OR has_function_privilege('platform_recovery_fixture','control.record_initial_verified_security_contact(text,text,text,uuid)','EXECUTE')
  OR has_function_privilege('platform_notification_fixture','control.complete_identity_recovery(uuid,text,text,timestamptz,boolean,text,uuid,timestamptz)','EXECUTE')
