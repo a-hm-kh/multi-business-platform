@@ -9,6 +9,16 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["recovery-dispatch"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing recovery fixture configuration.");
+    using var provider = new ProviderRecoveryDispatcher(Required("PROBE_AUTHORITY"), Required("PROBE_RECOVERY_PROVIDER_SECRET"));
+    var worker = new IdentityRecoveryDispatchWorker(Required("PROBE_RECOVERY_DISPATCH_CONNECTION"), provider);
+    Console.WriteLine(await worker.RunOnceAsync(Guid.Parse(Required("PROBE_RECOVERY_ID")), CancellationToken.None));
+    return;
+}
+
 if (args is ["security-notification"])
 {
     string Required(string name) => Environment.GetEnvironmentVariable(name)

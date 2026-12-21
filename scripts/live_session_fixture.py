@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -108,6 +108,48 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if recovery_dispatch is not None:
+                baseline, email = recovery_dispatch
+                seed()
+                dispatch_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_recovery_dispatch_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{dispatch_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_recovery_dispatch_runtime;
+GRANT USAGE ON SCHEMA control TO platform_recovery_dispatch_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_identity_recovery_dispatch(uuid),control.observe_identity_recovery_dispatch(uuid,text,text) TO platform_recovery_dispatch_runtime;
+COMMIT;""")
+                config['PROBE_RECOVERY_DISPATCH_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_recovery_dispatch_runtime;Password={dispatch_password};SSL Mode=Disable')
+                recovery = str(uuid.uuid4())
+                admin_issuer = issuer.removesuffix('/business') + '/platform-admin'
+                # Scoped actor/session and verified contact are seeded by trusted
+                # fixture SQL only; actual provider dispatch uses its own role.
+                result = sql("""BEGIN;
+INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'admin_issuer','fixture-recovery-operator',true);
+INSERT INTO control.platform_recovery_operator_grants(grant_id,scope_id)
+ SELECT id,:'org'::uuid FROM control.platform_administrator_grants WHERE issuer=:'admin_issuer' AND subject='fixture-recovery-operator';
+SELECT control.issue_platform_administrator_session(:'admin_issuer','fixture-recovery-operator','fixture-recovery-device',date_trunc('second',transaction_timestamp())) IS NOT NULL;
+SELECT control.record_initial_verified_security_contact(:'issuer',:'subject',:'email',gen_random_uuid());
+SELECT control.begin_identity_recovery(:'recovery',:'admin_issuer','fixture-recovery-operator','fixture-recovery-device',
+ date_trunc('second',transaction_timestamp()),:'issuer',:'subject',:'baseline');
+COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
+                    '-v', 'recovery=' + recovery, '-v', 'baseline=' + baseline)
+                if result != 't\nt\nt':
+                    raise RuntimeError('Scoped recovery fixture setup failed')
+                config['PROBE_RECOVERY_ID'] = recovery
+                def state():
+                    return sql("""SELECT
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_started_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_observed_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE completed_at IS NOT NULL),
+ (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""")
+                yield config, state
+                if state() != '1|1|0|0':
+                    raise RuntimeError('Recovery dispatch evidence mismatch')
+                print('PASS: actual provider recovery dispatch observed once, local account remains session-blocked pending completion', flush=True)
+                return
             if notification_test:
                 seed()
                 notification_password = secrets.token_hex(32)

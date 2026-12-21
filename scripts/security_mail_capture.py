@@ -10,7 +10,7 @@ import threading
 
 
 @contextmanager
-def mail_capture():
+def mail_capture(bind='127.0.0.1', smtp_port=0, http_port=0):
     messages = queue.Queue(maxsize=32)
     refused = threading.Event()
 
@@ -74,6 +74,20 @@ def mail_capture():
         def log_message(self, *args):
             pass
         def do_GET(self):
+            if self.path == '/provider-recovery':
+                try:
+                    recipient, subject, body = messages.get(timeout=5)
+                except queue.Empty:
+                    self.send_error(404)
+                    return
+                import json
+                value = json.dumps({'recipient': recipient, 'subject': subject, 'body': body}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(value)))
+                self.end_headers()
+                self.wfile.write(value)
+                return
             if self.path != '/handoff':
                 self.send_error(404)
                 return
@@ -93,9 +107,9 @@ def mail_capture():
             self.end_headers()
             self.wfile.write(value)
 
-    smtp = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Smtp)
+    smtp = socketserver.ThreadingTCPServer((bind, smtp_port), Smtp)
     smtp.daemon_threads = True
-    http = ThreadingHTTPServer(('127.0.0.1', 0), Recipient)
+    http = ThreadingHTTPServer((bind, http_port), Recipient)
     for service in (smtp, http):
         threading.Thread(target=service.serve_forever, daemon=True).start()
     try:
@@ -104,3 +118,11 @@ def mail_capture():
         for service in (smtp, http):
             service.shutdown()
             service.server_close()
+
+
+if __name__ == '__main__':
+    # Only the disposable container invokes this; host publishes HTTP to loopback.
+    import time
+    with mail_capture('0.0.0.0', 2525, 8080):
+        while True:
+            time.sleep(60)

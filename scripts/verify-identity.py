@@ -205,8 +205,21 @@ def main():
         })
         admin_path.write_text(json.dumps(admin_fixture), encoding='utf-8')
         shutil.copy2(ROOT / 'tests/identity-fixtures/logout_receiver.py', work)
+        shutil.copy2(ROOT / 'scripts/security_mail_capture.py', work)
         override = work / 'logout.override.yaml'
         override.write_text("""services:
+  recovery-mail:
+    image: python:3.13-slim
+    command: ["python", "-B", "/fixture/mail.py"]
+    user: "65534:65534"
+    read_only: true
+    volumes:
+      - ./security_mail_capture.py:/fixture/mail.py:ro
+    ports:
+      - "127.0.0.1::8080"
+    networks: [identity-front]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
   logout-receiver:
     image: python:3.13-slim
     command: ["python", "-B", "/fixture/receiver.py"]
@@ -341,6 +354,11 @@ def main():
                                   username, password, introspection_secret)
             from notification_identity_fixture import verify_security_notification
             verify_security_notification(base, ROOT, business, username, password, subject)
+            from recovery_dispatch_fixture import verify_recovery_dispatch
+            mail_address = run('port', 'recovery-mail', '8080').stdout.strip()
+            require(mail_address.startswith('127.0.0.1:') and mail_address.rsplit(':', 1)[1].isdecimal(), 'Unexpected recovery mail binding')
+            verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
+                                     username, password, subject, 'http://' + mail_address)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
