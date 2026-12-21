@@ -167,3 +167,5 @@ Submitted privileged recovery SQL regression for both owner/admin, including exp
 Submitted 0038 administrator revocation lease and actual dedicated provider termination worker, distinct absence vs signed callback evidence, unit failure-path tests and actual multi-device fixture. Provider role remains disposable only. New CI pending.
 
 Both ed5e50 live jobs passed pending and complete recovery stages after explicit HTTP result fix, failed fresh ordinary issuance (403). Recovery fixture lacked required activated enrollment/reservation, now seeded synthetic historical evidence with separate revoked approver session; no application authorization relaxed. 7a6c5ee build verified 271/41 including privileged SQL. New CI pending.
+
+Exact head 9da79c31c7e85902cca56b43d9dec312261dd269: both workflows failed; SQL late callback and actual reconciliation worker. Split callback/readback statements and add sanitized diagnostics; actual provider failure cause not confirmed. New CI pending.

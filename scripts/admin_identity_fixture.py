@@ -194,8 +194,13 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
                 '-c', 'Release', '--no-build', '--no-restore', '--', 'admin-reconciliation'],
                 cwd=root, env=dict(os.environ, **config, PROBE_AUTHORITY=admin['issuer'],
                 PROBE_ADMIN_RECONCILIATION_SECRET=worker_secret), capture_output=True, text=True, timeout=90)
-            require(result.returncode == 0 and result.stdout.strip() == expected,
-                    'Administrative reconciliation worker expected ' + expected)
+            import re
+            stage = re.search(r'ADMIN_RECONCILIATION_STAGE:([a-zA-Z0-9-]{1,80})', result.stderr)
+            actual = result.stdout.strip()
+            safe_actual = actual if actual in ('Empty', 'Pending', 'Observed') else 'unexpected'
+            require(result.returncode == 0 and actual == expected,
+                    'Administrative reconciliation worker expected ' + expected + '; actual ' + safe_actual
+                    + ('; stage ' + stage[1] if stage else '') + '; exit ' + str(result.returncode))
         run_worker('Observed')
         run_worker('Empty')
         print('PASS: actual dedicated administrative reconciliation worker committed provider absence before signed callback application', flush=True)

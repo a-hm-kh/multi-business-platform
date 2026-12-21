@@ -12,6 +12,7 @@ internal sealed class AdministratorRevocationWorker
 {
     private readonly string connection;
     private readonly AdministratorProviderSessionTerminator provider;
+    internal string LastOutcome { get; private set; } = "not-started";
     internal AdministratorRevocationWorker(string configuration, AdministratorProviderSessionTerminator provider)
     {
         NpgsqlConnectionStringBuilder settings;
@@ -31,6 +32,7 @@ internal sealed class AdministratorRevocationWorker
 
     internal async Task<AdministratorRevocationWorkOutcome> RunOnceAsync(CancellationToken ct)
     {
+        LastOutcome = "claim";
         try
         {
             await using var db = new NpgsqlConnection(connection);
@@ -46,7 +48,13 @@ internal sealed class AdministratorRevocationWorker
                 target = new(row.GetString(2), row.GetString(3), row.GetString(4));
                 if (await row.ReadAsync(ct)) throw new InvalidOperationException("Ambiguous revocation claim.");
             }
-            if (!await provider.TerminateAsync(target, ct)) return AdministratorRevocationWorkOutcome.Pending;
+            LastOutcome = "provider";
+            if (!await provider.TerminateAsync(target, ct))
+            {
+                LastOutcome = provider.LastOutcome;
+                return AdministratorRevocationWorkOutcome.Pending;
+            }
+            LastOutcome = "observe";
             await using var observe = new NpgsqlCommand("SELECT control.observe_administrator_provider_absence(@session,@lease,@iss,@sub,@sid)", db);
             observe.Parameters.AddWithValue("session", NpgsqlDbType.Uuid, session);
             observe.Parameters.AddWithValue("lease", NpgsqlDbType.Uuid, lease);
@@ -56,6 +64,12 @@ internal sealed class AdministratorRevocationWorker
             return await observe.ExecuteScalarAsync(ct) is true ? AdministratorRevocationWorkOutcome.Observed : AdministratorRevocationWorkOutcome.Pending;
         }
         catch (Exception ex) when (ex is NpgsqlException or TimeoutException or OperationCanceledException)
-        { return AdministratorRevocationWorkOutcome.Pending; }
+        {
+            // SQLSTATE is a standard five-character error classification, not
+            // the database error text or command parameters.
+            if (ex is PostgresException pg) LastOutcome += "-sqlstate-" + pg.SqlState;
+            else LastOutcome += "-unavailable";
+            return AdministratorRevocationWorkOutcome.Pending;
+        }
     }
 }

@@ -14,6 +14,9 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
     private readonly HttpClient http;
     private readonly AuthenticationHeaderValue authorization;
     private readonly string adminPath;
+    // Fixed stage and numeric HTTP status only; never retain response bodies,
+    // paths, subject identifiers or credentials in diagnostic output.
+    internal string LastOutcome { get; private set; } = "not-started";
     internal string Authority { get; }
 
     internal AdministratorProviderSessionTerminator(string authority, string secret, HttpMessageHandler? testHandler = null)
@@ -32,18 +35,22 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
 
     internal async Task<bool> TerminateAsync(AdministratorRevocationTarget target, CancellationToken ct)
     {
+        LastOutcome = "invalid-target";
         if (target.Issuer != Authority || !Guid.TryParseExact(target.Subject, "D", out var subject) || subject == Guid.Empty ||
             !Guid.TryParseExact(target.SessionId, "D", out var sid) || sid == Guid.Empty) return false;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
         try
         {
+            LastOutcome = "token-request";
             using var login = new HttpRequestMessage(HttpMethod.Post, Authority + "/protocol/openid-connect/token");
             login.Headers.Authorization = authorization;
             login.Content = new FormUrlEncodedContent(new Dictionary<string, string>
             { ["grant_type"] = "client_credentials", ["scope"] = "kc-admin-api" });
             using var response = await http.SendAsync(login, timeout.Token);
+            LastOutcome = "token-http-" + (int)response.StatusCode;
             if (response.StatusCode != HttpStatusCode.OK) return false;
+            LastOutcome = "token-shape";
             using var token = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(timeout.Token));
             if (!Read(token.RootElement, "access_token", out var bearer) || bearer.Length > 16384 ||
                 !Read(token.RootElement, "token_type", out var type) || type != "Bearer") return false;
@@ -55,11 +62,14 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
             }
             // Require a successful complete subject session list and validate
             // every returned owner. A 404 or failed/malformed read is not proof.
-            async Task<HashSet<string>?> Sessions()
+            async Task<HashSet<string>?> Sessions(string stage)
             {
+                LastOutcome = stage + "-request";
                 using var request = Request(HttpMethod.Get, "/users/" + subject.ToString("D") + "/sessions");
                 using var result = await http.SendAsync(request, timeout.Token);
+                LastOutcome = stage + "-http-" + (int)result.StatusCode;
                 if (result.StatusCode != HttpStatusCode.OK) return null;
+                LastOutcome = stage + "-shape";
                 using var doc = JsonDocument.Parse(await result.Content.ReadAsByteArrayAsync(timeout.Token));
                 if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
                 var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -71,14 +81,18 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
                 }
                 return ids;
             }
-            var before = await Sessions();
+            var before = await Sessions("before");
             if (before is null) return false;
-            if (!before.Contains(target.SessionId)) return true;
+            if (!before.Contains(target.SessionId)) { LastOutcome = "already-absent"; return true; }
+            LastOutcome = "delete-request";
             using var terminate = Request(HttpMethod.Delete, "/sessions/" + sid.ToString("D"));
             using var deleted = await http.SendAsync(terminate, timeout.Token);
+            LastOutcome = "delete-http-" + (int)deleted.StatusCode;
             if (deleted.StatusCode is not (HttpStatusCode.NoContent or HttpStatusCode.NotFound)) return false;
-            var after = await Sessions();
-            return after is not null && !after.Contains(target.SessionId);
+            var after = await Sessions("after");
+            if (after is null) return false;
+            LastOutcome = after.Contains(target.SessionId) ? "still-live" : "absent-after-delete";
+            return LastOutcome == "absent-after-delete";
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException)
         { return false; }

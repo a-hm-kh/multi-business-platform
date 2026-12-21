@@ -15,7 +15,9 @@ if (args is ["admin-reconciliation"])
         ?? throw new InvalidOperationException("Missing admin reconciliation fixture configuration.");
     using var provider = new AdministratorProviderSessionTerminator(Required("PROBE_AUTHORITY"), Required("PROBE_ADMIN_RECONCILIATION_SECRET"));
     var worker = new AdministratorRevocationWorker(Required("PROBE_ADMIN_RECONCILIATION_CONNECTION"), provider);
-    Console.WriteLine(await worker.RunOnceAsync(CancellationToken.None));
+    var outcome = await worker.RunOnceAsync(CancellationToken.None);
+    Console.WriteLine(outcome);
+    if (outcome == AdministratorRevocationWorkOutcome.Pending) Console.Error.WriteLine("ADMIN_RECONCILIATION_STAGE:" + worker.LastOutcome);
     return;
 }
 

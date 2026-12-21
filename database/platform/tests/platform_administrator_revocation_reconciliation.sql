@@ -62,9 +62,12 @@ BEGIN
  AND provider_absence_observed_at IS NOT NULL AND observed_at IS NULL AND observation_event_id IS NULL AND attempts=1)
  THEN RAISE EXCEPTION 'Absence evidence confused with signed receipt'; END IF;
  IF NOT control.apply_platform_administrator_logout(iss,'allowed','actor','late-actor-receipt')
- OR NOT EXISTS(SELECT 1 FROM control.platform_administrator_revocation_reconciliation WHERE session_id=actor
+ THEN RAISE EXCEPTION 'Late callback rejected'; END IF;
+ -- A separate SQL statement observes the state committed by the volatile
+ -- callback rather than relying on expression evaluation order/snapshot.
+ IF NOT EXISTS(SELECT 1 FROM control.platform_administrator_revocation_reconciliation WHERE session_id=actor
  AND provider_absence_observed_at IS NOT NULL AND observation_event_id='late-actor-receipt')
- THEN RAISE EXCEPTION 'Late callback failed'; END IF;
+ THEN RAISE EXCEPTION 'Late callback evidence missing'; END IF;
  UPDATE control.platform_administrator_grants SET is_active=false WHERE issuer=iss AND subject='other';
  IF NOT EXISTS(SELECT 1 FROM control.resolve_pending_administrator_revocation(other))
  THEN RAISE EXCEPTION 'Grant disable obligation missing'; END IF;
