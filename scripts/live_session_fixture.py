@@ -111,6 +111,29 @@ COMMIT;
             if recovery_dispatch is not None:
                 baseline, email = recovery_dispatch
                 seed()
+                # Ordinary issuance requires an already activated provider-backed
+                # enrollment. Seed its historical evidence explicitly for this
+                # isolated recovery test; do not broaden the issuance capability.
+                # A distinct historical approver has no active session or grant.
+                sql("""BEGIN;
+SELECT gen_random_uuid() AS historical_actor,gen_random_uuid() AS historical_session,gen_random_uuid() AS historical_request, transaction_timestamp()-interval '2 hours' AS historical_auth \\gset
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(:'historical_actor',:'org',false);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(:'historical_actor',:'org',false);
+INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,authenticated_at,revoked_at)
+VALUES(:'historical_session',:'historical_actor',:'org',:'historical_auth'::timestamptz,
+ :'historical_auth'::timestamptz+interval '12 hours',:'historical_auth'::timestamptz,transaction_timestamp()-interval '1 hour');
+INSERT INTO control.approved_enrollments(request_id,organization_id,approved_by,approved_at,expires_at,
+ target_issuer,target_subject,approved_session_id,staged_at,account_id,issuer,subject,
+ activated_at,activated_by,activated_session_id)
+VALUES(:'historical_request',:'org',:'historical_actor',clock_timestamp()-interval '110 minutes',clock_timestamp()+interval '22 hours',
+ :'issuer',:'subject',:'historical_session',clock_timestamp()-interval '100 minutes',:'account',:'issuer',:'subject',
+ clock_timestamp()-interval '90 minutes',:'historical_actor',:'historical_session');
+INSERT INTO control.provider_enrollment_reservations(request_id,organization_id,ownership_nonce,issuer,reserved_by,
+ reserved_session_id,reserved_at,expires_at,provider_subject,bound_at,bound_session_id,approval_request_id)
+SELECT request_id,organization_id,gen_random_uuid(),issuer,approved_by,approved_session_id,
+ approved_at-interval '1 minute',expires_at,subject::uuid,approved_at,approved_session_id,request_id
+ FROM control.approved_enrollments WHERE request_id=:'historical_request';
+COMMIT;""")
                 dispatch_password = secrets.token_hex(32)
                 completion_password = secrets.token_hex(32)
                 issuance_password = secrets.token_hex(32)

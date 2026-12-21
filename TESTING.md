@@ -165,3 +165,5 @@ Full redemption head 7502e7fb923e263096568f2f6702038b9e67f5b6 failed both live j
 Submitted privileged recovery SQL regression for both owner/admin, including explicit false/null MFA denial, reauthentication cutoff and exact deadline. Not actual provider recovery; new CI pending.
 
 Submitted 0038 administrator revocation lease and actual dedicated provider termination worker, distinct absence vs signed callback evidence, unit failure-path tests and actual multi-device fixture. Provider role remains disposable only. New CI pending.
+
+Both ed5e50 live jobs passed pending and complete recovery stages after explicit HTTP result fix, failed fresh ordinary issuance (403). Recovery fixture lacked required activated enrollment/reservation, now seeded synthetic historical evidence with separate revoked approver session; no application authorization relaxed. 7a6c5ee build verified 271/41 including privileged SQL. New CI pending.
