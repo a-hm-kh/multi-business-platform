@@ -112,6 +112,8 @@ COMMIT;
                 baseline, email = recovery_dispatch
                 seed()
                 dispatch_password = secrets.token_hex(32)
+                completion_password = secrets.token_hex(32)
+                issuance_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
                     input_text=f"""BEGIN;
@@ -119,9 +121,19 @@ CREATE ROLE platform_recovery_dispatch_runtime LOGIN NOSUPERUSER NOCREATEDB NOCR
 GRANT CONNECT ON DATABASE platform_control TO platform_recovery_dispatch_runtime;
 GRANT USAGE ON SCHEMA control TO platform_recovery_dispatch_runtime;
 GRANT EXECUTE ON FUNCTION control.claim_identity_recovery_dispatch(uuid),control.observe_identity_recovery_dispatch(uuid,text,text) TO platform_recovery_dispatch_runtime;
+CREATE ROLE platform_recovery_completion_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{completion_password}';
+CREATE ROLE platform_account_management_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{issuance_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_recovery_completion_runtime,platform_account_management_runtime;
+GRANT USAGE ON SCHEMA control TO platform_recovery_completion_runtime,platform_account_management_runtime;
+GRANT EXECUTE ON FUNCTION control.complete_identity_recovery(uuid,text,text,timestamptz,boolean,text,uuid,timestamptz) TO platform_recovery_completion_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz) TO platform_account_management_runtime;
 COMMIT;""")
                 config['PROBE_RECOVERY_DISPATCH_CONNECTION'] = (
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_recovery_dispatch_runtime;Password={dispatch_password};SSL Mode=Disable')
+                config['PROBE_RECOVERY_COMPLETION_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_recovery_completion_runtime;Password={completion_password};SSL Mode=Disable')
+                config['PROBE_ACCOUNT_MANAGEMENT_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_account_management_runtime;Password={issuance_password};SSL Mode=Disable')
                 recovery = str(uuid.uuid4())
                 admin_issuer = issuer.removesuffix('/business') + '/platform-admin'
                 # Scoped actor/session and verified contact are seeded by trusted
@@ -146,9 +158,19 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
  (SELECT count(*) FROM control.identity_recovery_cases WHERE completed_at IS NOT NULL),
  (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""")
                 yield config, state
-                if state() != '1|1|0|0':
-                    raise RuntimeError('Recovery dispatch evidence mismatch')
-                print('PASS: actual provider recovery dispatch observed once, local account remains session-blocked pending completion', flush=True)
+                if state() != '1|1|1|1':
+                    raise RuntimeError('Recovery completion evidence mismatch')
+                exact = sql("""SELECT
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE credential_observed_created_at>dispatch_started_at
+ AND credential_observed_created_at<completion_auth AND completed_at>=completion_auth),
+ (SELECT count(*) FROM control.customer_sessions s JOIN control.identity_accounts a ON a.id=s.account_id
+ WHERE s.revoked_at IS NULL AND s.authenticated_at>a.credential_reauthenticate_after
+ AND s.expires_at=s.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.identity_security_audit WHERE kind IN ('recovery_started','recovery_completed')),
+ (SELECT count(*) FROM control.identity_security_notifications);""")
+                if exact != '1|1|2|2':
+                    raise RuntimeError('Recovery final cutoff, audit or notification evidence mismatch')
+                print('PASS: actual provider recovery completion, fresh local session, exact security audit and durable notices', flush=True)
                 return
             if notification_test:
                 seed()

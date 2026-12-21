@@ -155,3 +155,5 @@ Submitted actual Keycloak recovery action-email dispatch with dedicated worker a
 Intermediate SMTP head dfa30d8e1e18589b08d4f53222e96c718a7a5923: both runs 50783583402/50783572231 passed. Recovery-dispatch head c0b3bd94fb0e7adbb17af3e40ca78ceb7ba5e4d2: build passed 267/40; live job 156717365440 failed HTTP 401 during fixture profile setup before recovery dispatch. Actual SMTP handoff marker passed. Fresh bootstrap acquisition added at setup boundary; suspected expiry, no lifetime changes. Re-run pending.
 
 Migration 0036 and completion adapter submitted with same-UUID password update timestamp regression; no credential timestamp synthesized for old records. Actual provider readback/live target token and full link redemption not yet verified.
+
+Full actual recovery link redemption and fresh-login acceptance submitted with real Keycloak, HTTP middleware, PostgreSQL and SMTP; operator/contact evidence seeded and fixture-only, ordinary account only. New CI pending.

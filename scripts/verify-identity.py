@@ -358,7 +358,7 @@ def main():
             mail_address = run('port', 'recovery-mail', '8080').stdout.strip()
             require(mail_address.startswith('127.0.0.1:') and mail_address.rsplit(':', 1)[1].isdecimal(), 'Unexpected recovery mail binding')
             verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
-                                     username, password, subject, 'http://' + mail_address)
+                                     username, password, subject, 'http://' + mail_address, introspection_secret)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')

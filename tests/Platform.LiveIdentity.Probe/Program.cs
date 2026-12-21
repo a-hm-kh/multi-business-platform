@@ -9,6 +9,12 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["recovery-completion"])
+{
+    await Platform.LiveIdentity.Probe.RecoveryCompletionProbe.RunAsync();
+    return;
+}
+
 if (args is ["recovery-dispatch"])
 {
     string Required(string name) => Environment.GetEnvironmentVariable(name)

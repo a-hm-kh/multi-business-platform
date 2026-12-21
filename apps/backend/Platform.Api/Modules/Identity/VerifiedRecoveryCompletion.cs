@@ -39,7 +39,7 @@ internal sealed class VerifiedRecoveryCompletion
         var issuer = customer?.Issuer ?? admin?.Issuer;
         var subject = customer?.Subject ?? admin?.Subject;
         var auth = customer?.AuthenticatedAt ?? admin?.AuthenticatedAt;
-        if (recovery == Guid.Empty || issuer != provider.Authority || subject is null || auth is not { } original ||
+        if (recovery == Guid.Empty || issuer is null || issuer != provider.Authority || subject is null || auth is not { } original ||
             !Fresh(original) ||
             !AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization.ToString(), out var header) ||
             !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(header.Parameter))

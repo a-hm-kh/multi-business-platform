@@ -1,5 +1,10 @@
 """Actual Keycloak action-email dispatch to an isolated SMTP capture service."""
 import json
+import html
+import http.cookiejar
+from html.parser import HTMLParser
+import re
+import time
 import os
 import secrets
 import subprocess
@@ -7,11 +12,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from live_identity_login import browser_login, require, NoRedirect
+from live_identity_login import browser_login, require, NoRedirect, LoginForm
 from live_session_fixture import control_fixture
 
 
-def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, password, subject, mailbox):
+def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, password, subject, mailbox, introspection_secret):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     def request(method, path, token=None, fields=None, form=False):
         headers = {'Authorization': 'Bearer ' + token} if token else {}
@@ -93,5 +98,101 @@ def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, pas
         else:
             raise RuntimeError('Recovery action email dispatched twice')
         print('PASS: real Keycloak password-update action link received by isolated SMTP mailbox; exact replay denied', flush=True)
-    # No link use or password change in this increment; full recovery completion
-    # requires separately verified credential transition and fresh sign-in.
+        # Actual bearer verification, provider liveness and dedicated DB
+        # capabilities are exercised through the application adapters.
+        def complete_probe(stage, access, id_token):
+            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                '-c', 'Release', '--no-build', '--no-restore', '--', 'recovery-completion'],
+                cwd=root, env=dict(os.environ, **db, PROBE_AUTHORITY=metadata['issuer'],
+                    PROBE_RECOVERY_PROVIDER_SECRET=secret, PROBE_INTROSPECTION_SECRET=introspection_secret,
+                    PROBE_RECOVERY_STAGE=stage, PROBE_RECOVERY_ACCESS=access,
+                    PROBE_RECOVERY_ID_TOKEN=id_token), capture_output=True, text=True, timeout=90)
+            if result.returncode:
+                match = re.search(r'Recovery probe (/[a-z-]+) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
+                raise RuntimeError('Recovery completion probe failed at ' + stage + detail)
+            require(result.stdout.strip() == 'PASS: recovery completion ' + stage,
+                    'Missing recovery completion evidence')
+            print(result.stdout.strip(), flush=True)
+
+        complete_probe('pending', tokens['access_token'], tokens['id_token'])
+        require(state() == '1|1|0|0', 'Pending recovery unexpectedly completed')
+        # Redeem the captured provider action link in a separate disposable
+        # browser. Never log the link, password, HTML or redirect URLs.
+        replacement_password = secrets.token_hex(32)
+        redeem_action(base, received['body'], replacement_password)
+        time.sleep(1.2)  # signed auth_time has one-second resolution
+        try:
+            browser_login(metadata, base, user, password)
+        except RuntimeError as error:
+            require('invalid_credentials' in str(error), 'Old password failure was not invalid credentials')
+        else:
+            raise RuntimeError('Old password accepted after provider recovery')
+        _, _, recovered = browser_login(metadata, base, user, replacement_password)
+        complete_probe('complete', recovered['access_token'], recovered['id_token'])
+        require(state() == '1|1|1|0', 'Completion failed or reused the completing token')
+        time.sleep(1.2)
+        _, _, fresh = browser_login(metadata, base, user, replacement_password)
+        complete_probe('fresh', fresh['access_token'], fresh['id_token'])
+        require(state() == '1|1|1|1', 'Fresh login failed after recovery')
+        print('PASS: actual recovery action link password replacement, old password denial and fresh sign-in', flush=True)
+
+
+def redeem_action(base, body, password):
+    realm_path = '/realms/business/login-actions/'
+    def allowed(url):
+        parsed = urllib.parse.urlsplit(url)
+        origin = urllib.parse.urlsplit(base)
+        return parsed.scheme == origin.scheme and parsed.netloc == origin.netloc and not parsed.fragment and (
+            parsed.path == realm_path + 'action-token' or parsed.path == realm_path + 'required-action')
+    links = [html.unescape(x) for x in re.findall(r'https?://[^\s<>"]+', body)]
+    links = list(dict.fromkeys(x for x in links if allowed(x) and urllib.parse.urlsplit(x).path.endswith('/action-token')))
+    require(len(links) == 1, 'Expected exactly one provider recovery action link')
+    cookies = http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(secure_protocols=('https', 'wss', 'http')))
+    browser = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                         urllib.request.HTTPCookieProcessor(cookies))
+    class Links(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.items = []
+        def handle_starttag(self, tag, attrs):
+            if tag == 'a' and dict(attrs).get('href'):
+                value = urllib.parse.urljoin(base, dict(attrs)['href'])
+                if allowed(value):
+                    self.items.append(value)
+
+    def visit(url, fields=None):
+        require(allowed(url), 'Unexpected provider action origin')
+        data = urllib.parse.urlencode(fields).encode('ascii') if fields is not None else None
+        try:
+            response = browser.open(urllib.request.Request(url, data=data,
+                headers={'Origin': base} if data is not None else {}), timeout=15)
+        except urllib.error.HTTPError as error:
+            response = error
+        except (urllib.error.URLError, OSError, ValueError):
+            raise RuntimeError('Provider recovery action transport failed') from None
+        with response:
+            payload = response.read(262145)
+            require(len(payload) <= 262144, 'Provider recovery action response too large')
+            return response.status, payload, response.headers
+
+    url = links[0]
+    for _ in range(6):
+        status, page, headers = visit(url)
+        if status in (302, 303):
+            url = urllib.parse.urljoin(base, headers.get('Location', ''))
+            continue
+        require(status == 200, 'Provider recovery action page unavailable: HTTP ' + str(status))
+        form = LoginForm('kc-passwd-update-form')
+        form.feed(page.decode('utf-8'))
+        if form.action:
+            status, _, _ = visit(urllib.parse.urljoin(base, form.action),
+                dict(form.hidden, **{'password-new': password, 'password-confirm': password}))
+            require(status in (200, 302, 303), 'Provider password update failed: HTTP ' + str(status))
+            return
+        proceed = Links()
+        proceed.feed(page.decode('utf-8'))
+        options = list(dict.fromkeys(x for x in proceed.items if x != url))
+        require(len(options) == 1, 'Provider recovery confirmation link unavailable')
+        url = options[0]
+    raise RuntimeError('Provider recovery action exceeded expected steps')
