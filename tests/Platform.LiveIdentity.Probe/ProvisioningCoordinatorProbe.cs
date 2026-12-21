@@ -201,10 +201,18 @@ internal static class ProvisioningCoordinatorProbe
                 {
                     if (issued is null || recipientChallenge is not null)
                         throw new InvalidOperationException("Unexpected handoff challenge.");
-                    // Disposable simulation only: copy to a distinct recipient
-                    // buffer and dispose of the issuing buffer. No real channel
-                    // or proof of a human recipient's identity is implemented.
-                    recipientChallenge = new CredentialSetupTicket(issued.Bytes.ToArray());
+                    // Actual SMTP transfer to a disposable, independently
+                    // read recipient mailbox. No human identity claim.
+                    var mail = new SecurityMailTransport("127.0.0.1", int.Parse(Required("PROBE_MAIL_PORT")),
+                        "security@example.invalid", null, null, disposableLoopback: true);
+                    if (!await mail.SendHandoffAsync("recipient@example.invalid", issued, context.RequestAborted))
+                        return Results.StatusCode(503);
+                    using var recipient = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+                        { Timeout = TimeSpan.FromSeconds(10) };
+                    var proof = await recipient.GetStringAsync("http://127.0.0.1:" + int.Parse(Required("PROBE_RECIPIENT_PORT")) + "/handoff",
+                        context.RequestAborted);
+                    if (proof.Length != 64) throw new InvalidOperationException("Invalid captured handoff code.");
+                    recipientChallenge = new CredentialSetupTicket(Convert.FromHexString(proof));
                 }
                 else if (issued is not null) throw new InvalidOperationException("Challenge returned on denial.");
                 return CredentialResult(result.Outcome);
@@ -429,7 +437,7 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/handoff-confirm", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
                     await Expect("/handoff-confirm", actorToken, HttpStatusCode.NoContent);
                     await Expect("/handoff-confirm", actorToken, HttpStatusCode.Forbidden);
-                    Console.WriteLine("PASS: simulated supervised handoff challenge confirmed once under exact credential and current MFA; no recipient identity claim");
+                    Console.WriteLine("PASS: actual SMTP supervised handoff challenge received and confirmed once under exact credential and current MFA; no human identity claim");
                     break;
                 case "credential-retry":
                     await Expect("/credential-issue", actorToken, HttpStatusCode.Conflict);

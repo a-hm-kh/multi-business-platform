@@ -339,6 +339,8 @@ def main():
             from owner_identity_fixture import verify_owner_identity
             verify_owner_identity(base, ROOT, business, owner_user, owner_password, owner_subject, owner_otp,
                                   username, password, introspection_secret)
+            from notification_identity_fixture import verify_security_notification
+            verify_security_notification(base, ROOT, business, username, password, subject)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')

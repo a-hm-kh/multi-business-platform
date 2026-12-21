@@ -193,14 +193,20 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                          enrollment_low_actor_token=low['access_token'],
                          with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None, recipient_input=None):
-            result = subprocess.run(
-                ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
-                 '-c', 'Release', '--no-build', '--no-restore', '--', 'provision-coordinator'],
-                cwd=root, env=dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
-                                   PROBE_PROVISIONING_SECRET=secret, PROBE_INTROSPECTION_SECRET=introspection_secret,
-                                   PROBE_ACCESS_TOKEN=high['access_token'], PROBE_LOW_ACTOR_TOKEN=low['access_token'],
-                                   PROBE_COORDINATOR_STAGE=stage, **config),
-                input=recipient_input if recipient_input is not None else b'', capture_output=True, timeout=120)
+            from security_mail_capture import mail_capture
+            # Actual SMTP transfer and separate recipient-side read for the
+            # supervised handoff; no real recipient or external mailbox.
+            with mail_capture() as (mail_port, recipient_port, messages, _):
+                result = subprocess.run(
+                    ['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                     '-c', 'Release', '--no-build', '--no-restore', '--', 'provision-coordinator'],
+                    cwd=root, env=dict(os.environ, PROBE_AUTHORITY=metadata['issuer'],
+                                       PROBE_PROVISIONING_SECRET=secret, PROBE_INTROSPECTION_SECRET=introspection_secret,
+                                       PROBE_ACCESS_TOKEN=high['access_token'], PROBE_LOW_ACTOR_TOKEN=low['access_token'],
+                                       PROBE_COORDINATOR_STAGE=stage, PROBE_MAIL_PORT=str(mail_port),
+                                       PROBE_RECIPIENT_PORT=str(recipient_port), **config),
+                    input=recipient_input if recipient_input is not None else b'', capture_output=True, timeout=120)
+                require(messages.empty(), 'Unconsumed supervised handoff message')
             stdout = result.stdout.decode('utf-8', errors='replace')
             stderr = result.stderr.decode('utf-8', errors='replace')
             if result.returncode:
@@ -280,7 +286,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 'Staging retry changed durable account or audit evidence')
         probe('credential', 'PASS: verified single-use credential setup authorization issued and claimed without password, delivery or target activation',
               'PASS: actual initial temporary password written once and observed on exact disabled account; no delivery or activation',
-              'PASS: simulated supervised handoff challenge confirmed once under exact credential and current MFA; no recipient identity claim')
+              'PASS: actual SMTP supervised handoff challenge received and confirmed once under exact credential and current MFA; no human identity claim')
         authorization = credential_state()
         initial_write = initial_write_state()
         handoff = handoff_state()

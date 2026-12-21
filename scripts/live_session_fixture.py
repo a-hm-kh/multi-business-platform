@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -108,6 +108,35 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if notification_test:
+                seed()
+                notification_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_notification_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{notification_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_notification_runtime;
+GRANT USAGE ON SCHEMA control TO platform_notification_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_identity_security_notification(),control.ack_identity_security_notification(uuid,uuid) TO platform_notification_runtime;
+COMMIT;""")
+                config['PROBE_NOTIFICATION_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_notification_runtime;Password={notification_password};SSL Mode=Disable')
+                # Preverified address and security event are trusted fixture evidence.
+                # This does not claim actual provider event ingestion or contact verification.
+                if sql("""SELECT control.record_initial_verified_security_contact(:'issuer',:'subject','recipient@example.invalid',gen_random_uuid());
+SELECT control.apply_verified_identity_security_event(:'issuer',:'subject','fixture-password-change','password_changed');""") != 't\nt':
+                    raise RuntimeError('Security notification setup failed')
+                def state():
+                    return sql("""SELECT count(*),coalesce(sum(attempts),0),count(delivered_at),count(lease_id)
+ FROM control.identity_security_notifications;""")
+                def expire_lease():
+                    # Advance only the disposable lease timestamp instead of waiting two minutes.
+                    sql("UPDATE control.identity_security_notifications SET lease_until=clock_timestamp()-interval '1 second' WHERE delivered_at IS NULL AND lease_id IS NOT NULL;")
+                yield config, state, expire_lease
+                if state() != '1|2|1|0':
+                    raise RuntimeError('Notification final audit state mismatch')
+                print('PASS: actual SMTP refusal preserved retry obligation; acceptance committed exact notification lease acknowledgement', flush=True)
+                return
             if owner_mfa:
                 seed()
                 owner_password = secrets.token_hex(32)

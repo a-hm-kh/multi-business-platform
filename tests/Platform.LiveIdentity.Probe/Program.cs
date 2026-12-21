@@ -9,6 +9,17 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["security-notification"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing notification fixture configuration.");
+    var mail = new SecurityMailTransport("127.0.0.1", int.Parse(Required("PROBE_MAIL_PORT")),
+        "security@example.invalid", null, null, disposableLoopback: true);
+    var worker = new IdentityNotificationWorker(Required("PROBE_NOTIFICATION_CONNECTION"), mail);
+    Console.WriteLine(await worker.RunOnceAsync(CancellationToken.None));
+    return;
+}
+
 if (args is ["native-refresh"])
 {
     await Platform.LiveIdentity.Probe.NativeRefreshProbe.RunAsync();
