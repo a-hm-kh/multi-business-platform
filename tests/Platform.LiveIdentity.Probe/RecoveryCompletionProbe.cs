@@ -30,17 +30,17 @@ internal static class RecoveryCompletionProbe
         app.UseAuthorization();
         static IResult Result(CredentialSetupOutcome outcome) => Results.StatusCode(outcome switch
         { CredentialSetupOutcome.Claimed => 204, CredentialSetupOutcome.Unavailable => 503, _ => 403 });
-        app.MapPost("/complete", async (HttpContext context) =>
-            Result(await completion.CompleteAsync(context, recovery, context.RequestAborted)))
+        app.MapPost("/complete", (Func<HttpContext, Task<IResult>>)(async context =>
+            Result(await completion.CompleteAsync(context, recovery, context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
-        app.MapPost("/wrong-case", async (HttpContext context) =>
-            Result(await completion.CompleteAsync(context, Guid.NewGuid(), context.RequestAborted)))
+        app.MapPost("/wrong-case", (Func<HttpContext, Task<IResult>>)(async context =>
+            Result(await completion.CompleteAsync(context, Guid.NewGuid(), context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
-        app.MapPost("/issue", async (HttpContext context) =>
-            Result((await management.IssueAsync(context, organization, context.RequestAborted)).Outcome))
+        app.MapPost("/issue", (Func<HttpContext, Task<IResult>>)(async context =>
+            Result((await management.IssueAsync(context, organization, context.RequestAborted)).Outcome)))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
-        app.MapPost("/wrong-org", async (HttpContext context) =>
-            Result((await management.IssueAsync(context, Guid.Parse(Required("PROBE_OTHER_ORGANIZATION")), context.RequestAborted)).Outcome))
+        app.MapPost("/wrong-org", (Func<HttpContext, Task<IResult>>)(async context =>
+            Result((await management.IssueAsync(context, Guid.Parse(Required("PROBE_OTHER_ORGANIZATION")), context.RequestAborted)).Outcome)))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
