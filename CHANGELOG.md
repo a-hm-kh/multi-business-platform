@@ -113,3 +113,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Added separate opt-in development maintenance process for four leased workers, bounded polling and CLI regression tests. No production service or authorization changes; new CI pending.
 
 - Added migration 0041 and automatic realm-scoped recovery dispatch selection for the separate development maintenance process. Pending uncertain cases are not resent. Actual recovery fixture now invokes the process without a case ID; acceptance pending.
+
+- Added migration 0042 and leased automatic suspension reconciliation with isolated credentials, outage/restart retry and no caller-selected request. Development-only; new acceptance pending.

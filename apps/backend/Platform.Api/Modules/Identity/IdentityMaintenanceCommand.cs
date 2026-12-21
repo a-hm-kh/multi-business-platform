@@ -88,6 +88,17 @@ internal static class IdentityMaintenanceCommand
                         _ => MaintenanceStep.Pending
                     });
                 }
+                case "queued-suspension":
+                {
+                    using var provider = new ProviderEnrollmentProvisioner(Required("AUTHORITY"), Required("PROVIDER_SECRET"));
+                    var worker = new QueuedSuspensionReconciler(connection, provider);
+                    return await Execute(async ct => (await worker.RunOnceAsync(ct)) switch
+                    {
+                        SuspensionWorkOutcome.Empty => MaintenanceStep.Empty,
+                        SuspensionWorkOutcome.DisabledObserved => MaintenanceStep.Completed,
+                        _ => MaintenanceStep.Pending
+                    });
+                }
                 case "recovery-dispatch":
                 {
                     using var provider = new ProviderRecoveryDispatcher(Required("AUTHORITY"), Required("PROVIDER_SECRET"));

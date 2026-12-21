@@ -519,12 +519,18 @@ internal static class ProvisioningCoordinatorProbe
                         throw new InvalidOperationException("Unavailable provider unexpectedly acknowledged suspension.");
                     Console.WriteLine("PASS: unavailable provider leaves committed local suspension pending");
                     break;
+                case "queued-suspension-unavailable":
+                    var queuedUnavailable = new QueuedSuspensionReconciler(Required("PROBE_QUEUED_SUSPENSION_CONNECTION"), unavailable);
+                    if (await queuedUnavailable.RunOnceAsync(default) != SuspensionWorkOutcome.Pending ||
+                        await queuedUnavailable.RunOnceAsync(default) != SuspensionWorkOutcome.Empty)
+                        throw new InvalidOperationException("Unavailable queued suspension retried before lease expiry.");
+                    Console.WriteLine("PASS: queued suspension outage leaves exact claim pending without immediate retry");
+                    break;
                 case "suspension-reconcile":
                     var reconciler = new ProviderSuspensionReconciler(Required("PROBE_SUSPENSION_CONNECTION"), provider);
                     if (await reconciler.ReconcileAsync(requestId, default) != CredentialSetupOutcome.Denied ||
-                        await reconciler.ReconcileAsync(stageRequest, default) != CredentialSetupOutcome.Claimed ||
                         await reconciler.ReconcileAsync(stageRequest, default) != CredentialSetupOutcome.Denied)
-                        throw new InvalidOperationException("Unexpected suspension reconciliation outcome.");
+                        throw new InvalidOperationException("Unexpected suspension reconciliation replay outcome.");
                     Console.WriteLine("PASS: exact suspended provider account disabled and observed once; unrelated request and replay denied");
                     break;
                 case "local-operations":

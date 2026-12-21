@@ -13,6 +13,10 @@ CREATE ROLE platform_suspension_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATER
 GRANT USAGE ON SCHEMA control TO platform_suspension_fixture;
 GRANT EXECUTE ON FUNCTION control.resolve_pending_provider_suspension(uuid),
  control.observe_provider_suspension(uuid,uuid,uuid,uuid,uuid) TO platform_suspension_fixture;
+CREATE ROLE platform_queued_suspension_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA control TO platform_queued_suspension_fixture;
+GRANT EXECUTE ON FUNCTION control.claim_provider_suspension(text),
+ control.observe_claimed_provider_suspension(uuid,uuid,text,uuid,uuid,uuid,uuid) TO platform_queued_suspension_fixture;
 DO $test$
 DECLARE
  org uuid:=gen_random_uuid(); actor uuid:=gen_random_uuid(); req uuid:=gen_random_uuid(); stranded uuid:=gen_random_uuid();
@@ -20,7 +24,7 @@ DECLARE
  v_credential uuid:=gen_random_uuid(); v_credential2 uuid:=gen_random_uuid(); v_session uuid; v_account uuid;
  digest bytea:=sha256(convert_to(gen_random_uuid()::text,'UTF8'));
  digest2 bytea:=sha256(convert_to(gen_random_uuid()::text,'UTF8'));
- verifier uuid:=gen_random_uuid(); verifier_session uuid; evidence_time timestamptz; started_time timestamptz; target_auth timestamptz; activation_at timestamptz; second_session uuid; third_session uuid; other_org uuid:=gen_random_uuid(); other_account uuid:=gen_random_uuid(); other_session uuid; own_list jsonb; suspension_observed timestamptz; iss text:='https://initial-write.invalid';
+ verifier uuid:=gen_random_uuid(); verifier_session uuid; evidence_time timestamptz; started_time timestamptz; target_auth timestamptz; activation_at timestamptz; second_session uuid; third_session uuid; other_org uuid:=gen_random_uuid(); other_account uuid:=gen_random_uuid(); other_session uuid; own_list jsonb; suspension_observed timestamptz; claimed record; old_lease uuid; iss text:='https://initial-write.invalid/realms/business';
 BEGIN
  INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
  VALUES(org,'Initial credential fixture','restaurant','active','USD','UTC','en');
@@ -223,8 +227,39 @@ BEGIN
  OR control.observe_provider_suspension(req,org,nonce2,v_subject,v_credential)
  OR control.observe_provider_suspension(req,org,nonce,v_subject2,v_credential)
  OR control.observe_provider_suspension(req,org,nonce,v_subject,v_credential2)
- OR NOT control.observe_provider_suspension(req,org,nonce,v_subject,v_credential)
  THEN RAISE EXCEPTION 'Suspension observation boundary failed'; END IF;
+ RESET ROLE;
+ IF has_function_privilege('platform_runtime','control.claim_provider_suspension(text)','EXECUTE')
+ OR has_function_privilege('platform_queued_suspension_fixture','control.observe_provider_suspension(uuid,uuid,uuid,uuid,uuid)','EXECUTE')
+ OR has_table_privilege('platform_queued_suspension_fixture','control.provider_suspension_reconciliation','UPDATE')
+ THEN RAISE EXCEPTION 'Queued suspension capability not isolated'; END IF;
+ SET LOCAL ROLE platform_queued_suspension_fixture;
+ IF EXISTS(SELECT 1 FROM control.claim_provider_suspension(replace(iss,'business','platform-admin')))
+ OR EXISTS(SELECT 1 FROM control.claim_provider_suspension('https://unrelated.invalid/realms/business'))
+ THEN RAISE EXCEPTION 'Wrong realm suspension claim'; END IF;
+ SELECT * INTO claimed FROM control.claim_provider_suspension(iss);
+ IF claimed.request_id IS DISTINCT FROM req OR claimed.organization_id IS DISTINCT FROM org
+ OR claimed.ownership_nonce IS DISTINCT FROM nonce OR claimed.provider_subject IS DISTINCT FROM v_subject
+ OR claimed.credential_id IS DISTINCT FROM v_credential
+ OR EXISTS(SELECT 1 FROM control.claim_provider_suspension(iss))
+ OR control.observe_claimed_provider_suspension(req,gen_random_uuid(),iss,org,nonce,v_subject,v_credential)
+ OR control.observe_claimed_provider_suspension(req,claimed.lease_id,iss,other_org,nonce,v_subject,v_credential)
+ THEN RAISE EXCEPTION 'Exact suspension claim or scope failed'; END IF;
+ old_lease:=claimed.lease_id;
+ RESET ROLE;
+ SET LOCAL ROLE platform_suspension_fixture;
+ IF control.observe_provider_suspension(req,org,nonce,v_subject,v_credential)
+ THEN RAISE EXCEPTION 'Legacy observation bypassed lease'; END IF;
+ RESET ROLE;
+ UPDATE control.provider_suspension_reconciliation SET lease_until=clock_timestamp()-interval '1 second' WHERE request_id=req;
+ SET LOCAL ROLE platform_queued_suspension_fixture;
+ SELECT * INTO claimed FROM control.claim_provider_suspension(iss);
+ IF claimed.request_id IS DISTINCT FROM req OR claimed.lease_id IS NOT DISTINCT FROM old_lease
+ OR control.observe_claimed_provider_suspension(req,old_lease,iss,org,nonce,v_subject,v_credential)
+ OR NOT control.observe_claimed_provider_suspension(req,claimed.lease_id,iss,org,nonce,v_subject,v_credential)
+ THEN RAISE EXCEPTION 'Suspension lease retry failed'; END IF;
+ IF EXISTS(SELECT 1 FROM control.claim_provider_suspension(iss))
+ THEN RAISE EXCEPTION 'Observed suspension reclaimed'; END IF;
  RESET ROLE;
  SELECT observed_at INTO suspension_observed FROM control.provider_suspension_reconciliation WHERE request_id=req;
  SET LOCAL ROLE platform_suspension_fixture;
@@ -233,7 +268,7 @@ BEGIN
  THEN RAISE EXCEPTION 'Suspension observation replay accepted'; END IF;
  RESET ROLE;
  IF suspension_observed IS NULL OR NOT EXISTS(SELECT 1 FROM control.provider_suspension_reconciliation
- WHERE request_id=req AND observed_at=suspension_observed)
+ WHERE request_id=req AND observed_at=suspension_observed AND attempts=2 AND lease_id IS NULL)
  THEN RAISE EXCEPTION 'Suspension audit missing'; END IF;
 END
 $test$;

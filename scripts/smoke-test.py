@@ -424,10 +424,11 @@ def verified_identity_operations_checks():
     for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Verified identity operations fixture rollback failed'
-    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_local_activation_fixture','platform_account_management_fixture','platform_suspension_fixture')")
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_local_activation_fixture','platform_account_management_fixture','platform_suspension_fixture','platform_queued_suspension_fixture')")
     assert result.returncode == 0 and result.stdout.strip() == '0', 'Verified identity operations fixture role survived rollback'
     print('PASS: atomic provider-backed activation, ordinary session management, isolated scope and actor audit')
     print('PASS: durable suspension reconciliation intent, exact identity evidence and replay/privilege denial')
+    print('PASS: automatic suspension claim, lease expiry and exact acknowledgement; legacy bypass denied')
 
 
 def administrator_session_checks():
@@ -457,6 +458,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'abandoned_reservation_observation'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=41")
     assert result.returncode == 0 and result.stdout.strip() == 'recovery_dispatch_queue'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=42")
+    assert result.returncode == 0 and result.stdout.strip() == 'suspension_dispatch_queue'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',

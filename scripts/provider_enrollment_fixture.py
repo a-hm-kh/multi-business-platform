@@ -424,8 +424,28 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         restart()
         require(enablement_state() == enabled_evidence and operations_state() == operations
                 and suspension_state() == pending_suspension, 'Pending suspension or previous evidence changed after restart')
+        probe('queued-suspension-unavailable', 'PASS: queued suspension outage leaves exact claim pending without immediate retry')
+        leased = suspension_state()
+        require(leased['observed_at'] is None and leased['attempts'] == 1 and leased['leased']
+                and operations_state() == operations, 'Outage changed local denial or lost lease')
+        restart()
+        require(suspension_state() == leased, 'Suspension lease lost after restart')
+        suspension_state(expire_lease=True)
+        def run_suspension(expected):
+            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'apps/backend/Platform.Api'),
+                '-c', 'Release', '--no-build', '--no-restore', '--no-launch-profile', '--', '--identity-maintenance-once'],
+                cwd=root, env=dict(os.environ, DOTNET_ENVIRONMENT='Development', ASPNETCORE_ENVIRONMENT='Development',
+                    SHIFT_IDENTITY_MAINTENANCE_ENABLED='1', SHIFT_IDENTITY_MAINTENANCE_KIND='queued-suspension',
+                    SHIFT_IDENTITY_MAINTENANCE_CONNECTION=config['PROBE_QUEUED_SUSPENSION_CONNECTION'],
+                    SHIFT_IDENTITY_MAINTENANCE_AUTHORITY=metadata['issuer'],
+                    SHIFT_IDENTITY_MAINTENANCE_PROVIDER_SECRET=secret), capture_output=True, text=True, timeout=90)
+            require(result.returncode == 0 and result.stdout.strip() == expected, 'Queued suspension maintenance outcome mismatch')
+        run_suspension('maintenance completed=1 pending=0 limit=0')
+        run_suspension('maintenance completed=0 pending=0 limit=0')
         probe('suspension-reconcile', 'PASS: exact suspended provider account disabled and observed once; unrelated request and replay denied')
         reconciled = suspension_state()
+        require(reconciled['attempts'] == 2 and not reconciled['leased'], 'Suspension retry evidence mismatch')
+        print('PASS: actual queued suspension maintenance resumed after outage, durable lease and restart without caller-selected request', flush=True)
         require(reconciled['observed_at'] is not None
                 and all(reconciled[k] == pending_suspension[k] for k in ('request','audit','queued_at'))
                 and operations_state() == operations, 'Suspension observation or local state mismatch')

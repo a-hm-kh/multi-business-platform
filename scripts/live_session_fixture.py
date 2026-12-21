@@ -455,6 +455,7 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin
                 activation_password = secrets.token_hex(32)
                 management_password = secrets.token_hex(32)
                 abandoned_password = secrets.token_hex(32)
+                queued_suspension_password = secrets.token_hex(32)
                 reconciliation_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
@@ -502,6 +503,11 @@ CREATE ROLE platform_abandoned_reservation_runtime LOGIN NOSUPERUSER NOCREATEDB 
 GRANT CONNECT ON DATABASE platform_control TO platform_abandoned_reservation_runtime;
 GRANT USAGE ON SCHEMA control TO platform_abandoned_reservation_runtime;
 GRANT EXECUTE ON FUNCTION control.claim_abandoned_reservation(text),control.observe_abandoned_reservation(uuid,uuid,text,uuid,uuid,text,uuid) TO platform_abandoned_reservation_runtime;
+CREATE ROLE platform_queued_suspension_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{queued_suspension_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_queued_suspension_runtime;
+GRANT USAGE ON SCHEMA control TO platform_queued_suspension_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_provider_suspension(text),
+ control.observe_claimed_provider_suspension(uuid,uuid,text,uuid,uuid,uuid,uuid) TO platform_queued_suspension_runtime;
 CREATE ROLE platform_suspension_reconciliation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reconciliation_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_suspension_reconciliation_runtime;
 GRANT USAGE ON SCHEMA control TO platform_suspension_reconciliation_runtime;
@@ -577,6 +583,8 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_account_management_runtime;Password={management_password};SSL Mode=Disable')
                     config['PROBE_ABANDONED_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_abandoned_reservation_runtime;Password={abandoned_password};SSL Mode=Disable')
+                    config['PROBE_QUEUED_SUSPENSION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_queued_suspension_runtime;Password={queued_suspension_password};SSL Mode=Disable')
                     config['PROBE_SUSPENSION_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_suspension_reconciliation_runtime;Password={reconciliation_password};SSL Mode=Disable')
                 set_connection(port)
@@ -777,9 +785,12 @@ COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witne
                     if not value:
                         raise RuntimeError('Local activation evidence missing')
                     return json.loads(value)
-                def suspension_state():
+                def suspension_state(expire_lease=False):
+                    if expire_lease:
+                        sql("UPDATE control.provider_suspension_reconciliation SET lease_until=clock_timestamp()-interval '1 second' WHERE request_id=:'stage_request' AND lease_id IS NOT NULL AND observed_at IS NULL;",
+                            '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
                     value = sql("""SELECT json_build_object('request',q.request_id,'audit',q.audit_id,
- 'queued_at',q.queued_at,'observed_at',q.observed_at) FROM control.provider_suspension_reconciliation q
+ 'queued_at',q.queued_at,'observed_at',q.observed_at,'attempts',q.attempts,'leased',q.lease_id IS NOT NULL) FROM control.provider_suspension_reconciliation q
  JOIN control.account_management_audit h ON h.id=q.audit_id
  WHERE q.request_id=:'stage_request' AND h.action='account_suspended'
  AND (SELECT count(*) FROM control.provider_suspension_reconciliation)=1;""",

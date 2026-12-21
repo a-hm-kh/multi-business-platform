@@ -181,3 +181,5 @@ Exact 524833c530e353261a208029411c79cec622ab3c builds passed 289/44, zero failed
 Verified both 2b807964 workflows (286/43/174) and both 524833c workflows (289/44/174), including actual administrator reconciliation and complete ordinary recovery with fresh session. Both aa33070b2d0a55ee99a52df2884da6807cac2b16 builds passed 289/44; its added live acceptance still running. Submitted development-only separate bounded maintenance runner and command opt-in tests, actual one-shot command in abandoned fixture; new CI pending.
 
 Exact c2fe719725c874e75fd4096786bd945c10de24bd builds passed 301/44; live pending at preparation. Both aa33070b runs passed 289/44/176. Submitted 0041 exact-realm one-shot queue claim and actual recovery maintenance CLI integration with no caller ID, no redispatch and dedicated ACL. New CI pending.
+
+Verified both c2fe719 workflows (301/44/177); 8700b257 run 50802785728 passed 301/45/178 and second build passed 301/45. Submitted 0042 automatic suspension lease/ACL/legacy bypass regression and actual provider disable through separate maintenance process after outage/restart. New CI pending.
