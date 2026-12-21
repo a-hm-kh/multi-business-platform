@@ -441,6 +441,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'administrator_revocation_reconciliation'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=34")
     assert result.returncode == 0 and result.stdout.strip() == 'organization_owner_mfa'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=35")
+    assert result.returncode == 0 and result.stdout.strip() == 'identity_recovery_and_notifications'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -487,6 +489,15 @@ def administrator_session_checks():
     result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_owner_mfa_fixture'")
     assert result.returncode == 0 and result.stdout.strip() == '0'
     print('PASS: mandatory owner MFA session issuance boundary, old session revocation and ordinary isolation')
+    fixture = (ROOT / 'database/platform/tests/identity_recovery_and_notifications.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Identity recovery fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_recovery_fixture','platform_notification_fixture')")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: scoped administrative recovery, credential cutoff, immutable contact, security audit and notification lease')
 
 
 def main():
