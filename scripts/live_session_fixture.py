@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -108,6 +108,46 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if owner_mfa:
+                seed()
+                owner_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_owner_session_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{owner_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_owner_session_runtime;
+GRANT USAGE ON SCHEMA control TO platform_owner_session_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_owner_customer_session(text,text,text,uuid,timestamptz) TO platform_owner_session_runtime;
+COMMIT;""")
+                config['PROBE_OWNER_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_owner_session_runtime;Password={owner_password};SSL Mode=Disable')
+                def designate():
+                    sql("UPDATE control.identity_accounts SET owner_mfa_required_since=clock_timestamp() WHERE id=:'account';")
+                    if sql("""SELECT
+ (SELECT count(*) FROM control.customer_sessions WHERE id=:'session' AND revoked_at IS NOT NULL AND NOT owner_mfa_verified),
+ (SELECT count(*) FROM control.session_lifecycle_audit WHERE session_id=:'session' AND event_type='revoked');""") != '1|1':
+                        raise RuntimeError('Owner designation failed to revoke original session')
+                def assert_no_owner_session():
+                    if sql("SELECT count(*) FROM control.customer_sessions WHERE owner_mfa_verified;") != '0':
+                        raise RuntimeError('Owner session created without fresh MFA')
+                def revoke_owner():
+                    result = sql("SELECT control.revoke_customer_session(:'issuer',:'subject',b.provider_session_id) FROM control.customer_session_bindings b JOIN control.customer_sessions s ON s.id=b.session_id WHERE s.owner_mfa_verified AND s.account_id=:'account';")
+                    if result != 't':
+                        raise RuntimeError('Fixture owner local revocation failed')
+                yield config, designate, assert_no_owner_session, revoke_owner
+                counts = sql("""SELECT
+ (SELECT count(*) FROM control.customer_sessions),
+ (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.customer_sessions s JOIN control.identity_accounts a ON a.id=s.account_id
+   WHERE s.owner_mfa_verified AND s.authenticated_at>a.owner_mfa_required_since
+   AND s.expires_at=s.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.platform_administrator_sessions);""")
+                if counts != '2|2|1|1|2|0':
+                    raise RuntimeError('Owner MFA exact persisted session evidence mismatch')
+                print('PASS: actual owner MFA session preserved original deadline and exact revocation audit without administrator session', flush=True)
+                return
             if admin_grant is not None:
                 admin_issuer, admin_subject = admin_grant
                 admin_writer_password = secrets.token_hex(32)

@@ -9,6 +9,12 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["owner-identity"])
+{
+    await Platform.LiveIdentity.Probe.OwnerIdentityProbe.RunAsync();
+    return;
+}
+
 if (args is ["administrator-identity"])
 {
     await Platform.LiveIdentity.Probe.AdministratorIdentityProbe.RunAsync();

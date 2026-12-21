@@ -163,6 +163,14 @@ def main():
                              credentials=[{'type': 'password', 'value': witness_password, 'temporary': False}])
         witness_otp = add_fixture_otp(witness_actor)
         fixture['users'].append(witness_actor)
+        owner_subject = str(uuid.uuid4())
+        owner_user = 'owner-fixture-' + uuid.uuid4().hex[:12]
+        owner_password = secrets.token_hex(32)
+        owner_actor = dict(fixture['users'][0], id=owner_subject, username=owner_user,
+                           email=owner_user + '@example.invalid',
+                           credentials=[{'type': 'password', 'value': owner_password, 'temporary': False}])
+        owner_otp = add_fixture_otp(owner_actor)
+        fixture['users'].append(owner_actor)
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
         # Actual admin realm, disposable import only. Keep the native client
         # disabled until the existing disabled-client assertion has passed.
@@ -223,7 +231,7 @@ def main():
             if check and result.returncode:
                 error = result.stderr
                 for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret,
-                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp, admin_introspection_secret]:
+                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp, admin_introspection_secret, owner_password, owner_otp]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -328,6 +336,9 @@ def main():
             verify_admin_identity(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT, admin, business,
                                   admin_user, admin_password, admin_subject, admin_otp, username, password, admin_introspection_secret,
                                   'http://' + address)
+            from owner_identity_fixture import verify_owner_identity
+            verify_owner_identity(base, ROOT, business, owner_user, owner_password, owner_subject, owner_otp,
+                                  username, password, introspection_secret)
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
