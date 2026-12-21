@@ -9,6 +9,16 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["admin-reconciliation"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing admin reconciliation fixture configuration.");
+    using var provider = new AdministratorProviderSessionTerminator(Required("PROBE_AUTHORITY"), Required("PROBE_ADMIN_RECONCILIATION_SECRET"));
+    var worker = new AdministratorRevocationWorker(Required("PROBE_ADMIN_RECONCILIATION_CONNECTION"), provider);
+    Console.WriteLine(await worker.RunOnceAsync(CancellationToken.None));
+    return;
+}
+
 if (args is ["recovery-completion"])
 {
     await Platform.LiveIdentity.Probe.RecoveryCompletionProbe.RunAsync();

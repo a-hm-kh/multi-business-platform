@@ -1,10 +1,11 @@
 BEGIN;
 CREATE ROLE platform_admin_reconciliation_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 GRANT USAGE ON SCHEMA control TO platform_admin_reconciliation_fixture;
-GRANT EXECUTE ON FUNCTION control.resolve_pending_administrator_revocation(uuid) TO platform_admin_reconciliation_fixture;
+GRANT EXECUTE ON FUNCTION control.resolve_pending_administrator_revocation(uuid),control.claim_administrator_revocation(text),
+ control.observe_administrator_provider_absence(uuid,uuid,text,text,text) TO platform_admin_reconciliation_fixture;
 DO $test$
 DECLARE iss text:='http://127.0.0.1:5081/realms/platform-admin'; auth timestamptz:=date_trunc('second',clock_timestamp())-interval '1 hour';
- actor uuid; device uuid; other uuid; upstream uuid;
+ actor uuid; device uuid; other uuid; upstream uuid; claimed record;
 BEGIN
  INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(iss,'allowed',true),(iss,'other',true);
  actor:=control.issue_platform_administrator_session(iss,'allowed','actor',auth);
@@ -45,6 +46,25 @@ BEGIN
  THEN RAISE EXCEPTION 'Self revocation failed'; END IF;
  IF NOT EXISTS(SELECT 1 FROM control.resolve_pending_administrator_revocation(actor))
  THEN RAISE EXCEPTION 'Self revocation obligation missing'; END IF;
+ SET LOCAL ROLE platform_admin_reconciliation_fixture;
+ IF EXISTS(SELECT 1 FROM control.claim_administrator_revocation(replace(iss,'platform-admin','business')))
+ THEN RAISE EXCEPTION 'Wrong realm claim accepted'; END IF;
+ SELECT * INTO claimed FROM control.claim_administrator_revocation(iss);
+ IF claimed.session_id IS DISTINCT FROM actor OR claimed.subject IS DISTINCT FROM 'allowed' OR claimed.provider_session_id IS DISTINCT FROM 'actor'
+ OR EXISTS(SELECT 1 FROM control.claim_administrator_revocation(iss))
+ OR control.observe_administrator_provider_absence(actor,gen_random_uuid(),iss,'allowed','actor')
+ OR control.observe_administrator_provider_absence(actor,claimed.lease_id,iss,'other','actor')
+ OR NOT control.observe_administrator_provider_absence(actor,claimed.lease_id,iss,'allowed','actor')
+ OR EXISTS(SELECT 1 FROM control.claim_administrator_revocation(iss))
+ THEN RAISE EXCEPTION 'Exact administrative worker lease failed'; END IF;
+ RESET ROLE;
+ IF NOT EXISTS(SELECT 1 FROM control.platform_administrator_revocation_reconciliation WHERE session_id=actor
+ AND provider_absence_observed_at IS NOT NULL AND observed_at IS NULL AND observation_event_id IS NULL AND attempts=1)
+ THEN RAISE EXCEPTION 'Absence evidence confused with signed receipt'; END IF;
+ IF NOT control.apply_platform_administrator_logout(iss,'allowed','actor','late-actor-receipt')
+ OR NOT EXISTS(SELECT 1 FROM control.platform_administrator_revocation_reconciliation WHERE session_id=actor
+ AND provider_absence_observed_at IS NOT NULL AND observation_event_id='late-actor-receipt')
+ THEN RAISE EXCEPTION 'Late callback failed'; END IF;
  UPDATE control.platform_administrator_grants SET is_active=false WHERE issuer=iss AND subject='other';
  IF NOT EXISTS(SELECT 1 FROM control.resolve_pending_administrator_revocation(other))
  THEN RAISE EXCEPTION 'Grant disable obligation missing'; END IF;

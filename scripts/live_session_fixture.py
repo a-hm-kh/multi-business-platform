@@ -271,10 +271,15 @@ GRANT EXECUTE ON FUNCTION control.list_own_platform_administrator_sessions(text,
 COMMIT;""")
                     config['PROBE_ADMIN_MANAGEMENT_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_management_runtime;Password={management_password};SSL Mode=Disable')
+                    reconciliation_password = secrets.token_hex(32)
                     logout_password = secrets.token_hex(32)
                     run('exec', '-T', 'postgres', 'sh', '-ec',
                         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
                         input_text=f"""BEGIN;
+CREATE ROLE platform_admin_reconciliation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reconciliation_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_reconciliation_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_reconciliation_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_administrator_revocation(text),control.observe_administrator_provider_absence(uuid,uuid,text,text,text) TO platform_admin_reconciliation_runtime;
 CREATE ROLE platform_admin_logout_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{logout_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_admin_logout_runtime;
 GRANT USAGE ON SCHEMA control TO platform_admin_logout_runtime;
@@ -282,6 +287,8 @@ GRANT EXECUTE ON FUNCTION control.apply_platform_administrator_logout(text,text,
 COMMIT;""")
                     config['PROBE_LOGOUT_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_logout_runtime;Password={logout_password};SSL Mode=Disable')
+                    config['PROBE_ADMIN_RECONCILIATION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_reconciliation_runtime;Password={reconciliation_password};SSL Mode=Disable')
                     def pending_target():
                         # Disposable maintenance fixture only; a deployed worker
                         # must have its own narrowly scoped provider capability.
@@ -309,7 +316,8 @@ COMMIT;""")
   JOIN control.platform_administrator_grants g ON g.id=s.grant_id
   JOIN control.platform_administrator_logout_receipts r ON r.issuer=g.issuer AND r.subject=g.subject
    AND r.provider_session_id=s.provider_session_id AND r.event_id=q.observation_event_id
-  WHERE q.observed_at IS NOT NULL AND q.queued_at=m.occurred_at),
+  WHERE q.observed_at IS NOT NULL AND q.queued_at=m.occurred_at
+  AND q.provider_absence_observed_at IS NOT NULL AND q.attempts=1 AND q.lease_id IS NULL),
  (SELECT count(*) FROM control.platform_administrator_revocation_reconciliation),
  (SELECT count(*) FROM control.customer_sessions);""")
                     if counts != '2|1|2|1|1|1|1|1|0':

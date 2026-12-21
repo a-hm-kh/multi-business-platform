@@ -447,6 +447,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'verified_recovery_completion'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=37")
     assert result.returncode == 0 and result.stdout.strip() == 'recovery_start_boundary'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=38")
+    assert result.returncode == 0 and result.stdout.strip() == 'administrator_revocation_worker'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -484,6 +486,7 @@ def administrator_session_checks():
     result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_admin_reconciliation_fixture'")
     assert result.returncode == 0 and result.stdout.strip() == '0'
     print('PASS: durable administrator revocation obligation and exact signed receipt reconciliation')
+    print('PASS: exact administrator reconciliation worker lease and independent absence evidence; late signed receipt preserved')
     fixture = (ROOT / 'database/platform/tests/organization_owner_mfa.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',

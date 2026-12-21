@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import secrets
 import subprocess
 import time
 import urllib.parse
@@ -160,8 +161,44 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
             return {row['id'] for row in rows}
         before = provider_sessions()
         require(target[2] in before and original['sid'] in before, 'Expected both provider sessions before targeted logout')
-        status, _ = request('DELETE', '/admin/realms/platform-admin/sessions/' + urllib.parse.quote(target[2], safe=''), maintenance)
-        require(status == 204, 'Targeted provider logout failed (HTTP ' + str(status) + ')')
+        # Actual worker uses a separate confidential realm client, not the
+        # disposable master bootstrap. manage-users is still fixture-only.
+        realm = '/admin/realms/platform-admin'
+        worker_secret = secrets.token_hex(32)
+        worker_name = 'platform-admin-reconciliation'
+        require(request('POST', realm + '/clients', maintenance, {
+            'clientId': worker_name, 'protocol': 'openid-connect', 'enabled': True,
+            'publicClient': False, 'clientAuthenticatorType': 'client-secret', 'secret': worker_secret,
+            'standardFlowEnabled': False, 'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,
+            'serviceAccountsEnabled': True, 'fullScopeAllowed': True, 'redirectUris': [], 'webOrigins': []})[0] == 201,
+            'Disposable admin reconciliation client creation failed')
+        def read_admin(path):
+            status, payload = request('GET', realm + path, maintenance)
+            require(status == 200, 'Disposable reconciliation configuration lookup failed')
+            return json.loads(payload)
+        def client_uuid(name):
+            rows = read_admin('/clients?' + urllib.parse.urlencode({'clientId': name}))
+            require(len(rows) == 1 and rows[0]['clientId'] == name, 'Unexpected reconciliation client lookup')
+            return rows[0]['id']
+        worker_client = client_uuid(worker_name)
+        manager = client_uuid('realm-management')
+        service = read_admin('/clients/' + worker_client + '/service-account-user')['id']
+        role = read_admin('/clients/' + manager + '/roles/manage-users')
+        require(request('POST', realm + '/users/' + service + '/role-mappings/clients/' + manager,
+                        maintenance, [role])[0] == 204, 'Reconciliation role grant failed')
+        scopes = [s for s in read_admin('/client-scopes') if s.get('name') == 'kc-admin-api']
+        require(len(scopes) == 1 and request('PUT', realm + '/clients/' + worker_client + '/optional-client-scopes/' + scopes[0]['id'],
+                maintenance)[0] == 204, 'Reconciliation Admin API scope grant failed')
+        def run_worker(expected):
+            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                '-c', 'Release', '--no-build', '--no-restore', '--', 'admin-reconciliation'],
+                cwd=root, env=dict(os.environ, **config, PROBE_AUTHORITY=admin['issuer'],
+                PROBE_ADMIN_RECONCILIATION_SECRET=worker_secret), capture_output=True, text=True, timeout=90)
+            require(result.returncode == 0 and result.stdout.strip() == expected,
+                    'Administrative reconciliation worker expected ' + expected)
+        run_worker('Observed')
+        run_worker('Empty')
+        print('PASS: actual dedicated administrative reconciliation worker committed provider absence before signed callback application', flush=True)
         after = provider_sessions()
         require(after == before - {target[2]}, 'Targeted provider logout changed unrelated sessions')
         logout_token, _ = take_admin(target[2])
