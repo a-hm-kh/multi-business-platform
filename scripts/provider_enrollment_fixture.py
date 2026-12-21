@@ -498,8 +498,28 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         require(status == 201, 'Disposable delayed create simulation failed')
         late_subject = provider_account(rows[missing_request], missing_request, read_token=final_read_token)
         abandoned_state(recheck_missing=True)
-        observe_abandoned('Observed')
+        # Exercise the actual separate maintenance entry point, not just
+        # the test probe. One bounded cycle drains the scheduled claim.
+        maintenance_env = dict(os.environ, DOTNET_ENVIRONMENT='Development', ASPNETCORE_ENVIRONMENT='Development',
+            SHIFT_IDENTITY_MAINTENANCE_ENABLED='1', SHIFT_IDENTITY_MAINTENANCE_KIND='abandoned-reservation',
+            SHIFT_IDENTITY_MAINTENANCE_CONNECTION=config['PROBE_ABANDONED_CONNECTION'],
+            SHIFT_IDENTITY_MAINTENANCE_AUTHORITY=metadata['issuer'],
+            SHIFT_IDENTITY_MAINTENANCE_PROVIDER_SECRET=secret)
+        def maintenance_once(env, expected_code, expected_message):
+            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'apps/backend/Platform.Api'),
+                '-c', 'Release', '--no-build', '--no-restore', '--no-launch-profile', '--', '--identity-maintenance-once'],
+                cwd=root, env=env, capture_output=True, text=True, timeout=90)
+            actual = result.stdout.strip() if expected_code == 0 else result.stderr.strip()
+            require(result.returncode == expected_code and actual == expected_message,
+                    'Separate identity maintenance process outcome mismatch')
+        maintenance_once(dict(maintenance_env, SHIFT_IDENTITY_MAINTENANCE_ENABLED='0'), 2,
+                         'Identity maintenance is disabled.')
+        maintenance_once(dict(maintenance_env, DOTNET_ENVIRONMENT='Production'), 2,
+                         'Identity maintenance is disabled.')
+        maintenance_once(maintenance_env, 0, 'maintenance completed=1 pending=0 limit=0')
+        maintenance_once(maintenance_env, 0, 'maintenance completed=0 pending=0 limit=0')
         observe_abandoned('Empty')
+        print('PASS: actual separate development maintenance command drains scheduled lease; disabled and production modes refused', flush=True)
         updated = {r['request']: r for r in abandoned_state()}
         require(updated[missing_request]['attempts'] == 2 and updated[missing_request]['result'] == 'disabled'
                 and updated[missing_request]['subject'] == late_subject and not updated[missing_request]['leased']

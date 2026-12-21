@@ -4,6 +4,14 @@ using Platform.Api.Modules.Authentication;
 using Platform.Api.Modules.Identity;
 using Platform.Api.Infrastructure;
 
+// Maintenance runs as an explicitly opted-in separate process, never
+// as an HTTP endpoint or with the API's database login.
+if (IdentityMaintenanceCommand.IsCommand(args))
+{
+    Environment.ExitCode = await IdentityMaintenanceCommand.RunAsync(args);
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 // Development only; no production TLS, account enrollment or business authorization yet.
 if (!builder.Environment.IsDevelopment())

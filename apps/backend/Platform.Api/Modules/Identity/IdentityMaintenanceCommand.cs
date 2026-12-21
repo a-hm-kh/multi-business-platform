@@ -1,0 +1,118 @@
+using System.Runtime.InteropServices;
+
+namespace Platform.Api.Modules.Identity;
+
+// Explicit separate development process. No HTTP routes or implicit service
+// registration. Exactly one worker credential per process, environment only.
+// Deployment, secret distribution, real provider ACL and monitoring remain
+// separate acceptance gates. Existing API startup is unchanged.
+internal static class IdentityMaintenanceCommand
+{
+    internal static bool IsCommand(string[] args) =>
+        args is ["--identity-maintenance"] or ["--identity-maintenance-once"];
+
+    internal static bool IsAllowed(Func<string, string?> env) =>
+        env("SHIFT_IDENTITY_MAINTENANCE_ENABLED") == "1" &&
+        env("DOTNET_ENVIRONMENT") == "Development" &&
+        env("ASPNETCORE_ENVIRONMENT") is null or "Development";
+
+    internal static async Task<int> RunAsync(string[] args)
+    {
+        if (!IsCommand(args) || !IsAllowed(Environment.GetEnvironmentVariable))
+        {
+            Console.Error.WriteLine("Identity maintenance is disabled.");
+            return 2;
+        }
+        using var stop = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; stop.Cancel(); };
+        Console.CancelKeyPress += handler;
+        using var terminate = OperatingSystem.IsWindows() ? null :
+            PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+            { context.Cancel = true; stop.Cancel(); });
+        try
+        {
+            string Required(string name) =>
+                Environment.GetEnvironmentVariable("SHIFT_IDENTITY_MAINTENANCE_" + name) is { Length: > 0 } value
+                    ? value : throw new InvalidOperationException("Missing identity maintenance configuration.");
+
+            var kind = Required("KIND");
+            var connection = Required("CONNECTION");
+            var once = args[0] == "--identity-maintenance-once";
+            async Task<int> Execute(Func<CancellationToken, Task<MaintenanceStep>> step)
+            {
+                var runner = new IdentityMaintenanceRunner(step);
+                static void Report(MaintenanceCycle cycle) =>
+                    Console.WriteLine($"maintenance completed={cycle.Completed} pending={(cycle.Pending ? 1 : 0)} limit={(cycle.LimitReached ? 1 : 0)}");
+                if (!once)
+                {
+                    await runner.RunAsync(Report, stop.Token);
+                    return 0;
+                }
+                var result = await runner.RunCycleAsync(stop.Token);
+                Report(result);
+                return result.Pending ? 1 : 0;
+            }
+
+            switch (kind)
+            {
+                case "abandoned-reservation":
+                {
+                    using var provider = new ProviderEnrollmentProvisioner(Required("AUTHORITY"), Required("PROVIDER_SECRET"));
+                    var worker = new AbandonedReservationObserver(connection, provider);
+                    return await Execute(async ct => (await worker.RunOnceAsync(ct)) switch
+                    {
+                        AbandonedReservationWorkOutcome.Empty => MaintenanceStep.Empty,
+                        AbandonedReservationWorkOutcome.Observed => MaintenanceStep.Completed,
+                        _ => MaintenanceStep.Pending
+                    });
+                }
+                case "expired-enablement":
+                {
+                    using var provider = new ProviderEnrollmentProvisioner(Required("AUTHORITY"), Required("PROVIDER_SECRET"));
+                    var worker = new ExpiredEnablementReconciler(connection, provider);
+                    return await Execute(async ct => (await worker.RunOnceAsync(ct)) switch
+                    {
+                        ExpiredEnablementWorkOutcome.Empty => MaintenanceStep.Empty,
+                        ExpiredEnablementWorkOutcome.DisabledObserved => MaintenanceStep.Completed,
+                        _ => MaintenanceStep.Pending
+                    });
+                }
+                case "administrator-revocation":
+                {
+                    using var provider = new AdministratorProviderSessionTerminator(Required("AUTHORITY"), Required("PROVIDER_SECRET"));
+                    var worker = new AdministratorRevocationWorker(connection, provider);
+                    return await Execute(async ct => (await worker.RunOnceAsync(ct)) switch
+                    {
+                        AdministratorRevocationWorkOutcome.Empty => MaintenanceStep.Empty,
+                        AdministratorRevocationWorkOutcome.Observed => MaintenanceStep.Completed,
+                        _ => MaintenanceStep.Pending
+                    });
+                }
+                case "security-notification":
+                {
+                    if (!int.TryParse(Required("SMTP_PORT"), out var port))
+                        throw new InvalidOperationException("Invalid SMTP port.");
+                    var mail = new SecurityMailTransport(Required("SMTP_HOST"), port, Required("SMTP_FROM"),
+                        Required("SMTP_USERNAME"), Required("SMTP_PASSWORD"));
+                    var worker = new IdentityNotificationWorker(connection, mail);
+                    return await Execute(async ct => (await worker.RunOnceAsync(ct)) switch
+                    {
+                        NotificationWorkOutcome.Empty => MaintenanceStep.Empty,
+                        NotificationWorkOutcome.Delivered => MaintenanceStep.Completed,
+                        _ => MaintenanceStep.Pending
+                    });
+                }
+                default: throw new InvalidOperationException("Unsupported maintenance worker.");
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 0; }
+        catch (Exception)
+        {
+            // Fixed diagnostic only: exceptions may contain credentials,
+            // connection details, recipient metadata or provider responses.
+            Console.Error.WriteLine("Identity maintenance stopped: configuration or worker failure.");
+            return 2;
+        }
+        finally { Console.CancelKeyPress -= handler; }
+    }
+}

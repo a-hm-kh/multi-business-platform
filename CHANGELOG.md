@@ -107,3 +107,7 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #26: verified independent PostgreSQL recovery after actual disposable source loss; merged.
 - PR #27: authenticated encrypted backup recovery and negative integrity checks submitted; CI pending. No production format or key management enabled.
+
+## Phase 1B — maintenance execution (21 December 2026, draft)
+- Both 524833c exact-head workflows passed (289 unit, 44 smoke, 174 live markers); actual administrator reconciliation and ordinary recovery fresh-login acceptance verified.
+- Added separate opt-in development maintenance process for four leased workers, bounded polling and CLI regression tests. No production service or authorization changes; new CI pending.
