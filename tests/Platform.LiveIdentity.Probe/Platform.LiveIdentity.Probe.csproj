@@ -4,5 +4,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../apps/backend/Platform.Api/Platform.Api.csproj" />
+    <ProjectReference Include="../../apps/shared/Platform.NativeAuth/Platform.NativeAuth.csproj" />
   </ItemGroup>
 </Project>

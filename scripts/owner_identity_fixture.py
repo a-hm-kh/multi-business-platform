@@ -48,10 +48,20 @@ def verify_owner_identity(base, root, business, user, password, subject, otp,
                 and original['acr'] == 'enrollment-mfa' and original['exp'] - original['iat'] <= 300,
                 'Fresh owner MFA claim mismatch')
         probe('fresh', 'PASS: actual owner password plus OTP issued exact scoped session; wrong scope and outage denied', high)
-        status, payload, _ = high_request(business['token_endpoint'], {
-            'grant_type': 'refresh_token', 'client_id': 'business-native', 'refresh_token': high['refresh_token']})
-        require(status == 200, 'Owner rotating refresh failed')
-        refreshed = json.loads(payload)
+        # Exercise the shared native coordinator and actual OIDC exchange.
+        # Token output is a private captured pipe; never print it or stderr.
+        rotation = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+            '-c', 'Release', '--no-build', '--no-restore', '--', 'native-refresh'],
+            cwd=root, env=dict(os.environ, PROBE_AUTHORITY=business['issuer'],
+                PROBE_NATIVE_ACCESS=high['access_token'], PROBE_NATIVE_REFRESH=high['refresh_token']),
+            capture_output=True, text=True, timeout=90)
+        require(rotation.returncode == 0, 'Actual native rotating refresh failed')
+        try:
+            refreshed = json.loads(rotation.stdout)
+        except ValueError:
+            raise RuntimeError('Invalid native fixture private response') from None
+        refreshed['id_token'] = high['id_token']
+        print('PASS: shared native refresh coordinator used actual Keycloak endpoint and verified discovery keys', flush=True)
         current = claims(refreshed['access_token'])
         require(current['sub'] == subject and current['sid'] == original['sid']
                 and current['auth_time'] == original['auth_time'] and current['acr'] == original['acr']
