@@ -142,13 +142,44 @@ def verify_admin_identity(base, bootstrap_password, root, admin, business,
     # Reuse the two independently authenticated, still-live provider sessions
     # in a separate disposable control DB. Neither has a local session yet here.
     with control_fixture(root, business['issuer'], claims(customer['access_token'])['sub'],
-                         customer['access_token'], admin_grant=(admin['issuer'], subject), admin_management=True) as config:
+                         customer['access_token'], admin_grant=(admin['issuer'], subject), admin_management=True) as (config, pending_target):
         probe(config, 'multi-device', 'PASS: actual two independently authenticated administrator devices, scoped list and targeted local revocation',
               second_access=fresh['access_token'])
-    status, _, _ = fresh_request(admin['end_session_endpoint'], {
-        'client_id': 'platform-admin-native', 'refresh_token': fresh['refresh_token']})
-    require(status == 204, 'Fresh administrative provider logout failed')
-    take_admin(fresh_claims['sid'])
+        target = pending_target()
+        require(target == [admin['issuer'], subject, fresh_claims['sid']], 'Pending target binding mismatch')
+        # Test-only master bootstrap credential. No such broad capability is
+        # granted to an application service or the checked-in realm.
+        maintenance = bootstrap_token()
+        session_path = '/admin/realms/platform-admin/users/' + urllib.parse.quote(subject, safe='') + '/sessions'
+        def provider_sessions():
+            status, payload = request('GET', session_path, maintenance)
+            require(status == 200, 'Admin provider session lookup failed (HTTP ' + str(status) + ')')
+            rows = json.loads(payload)
+            require(isinstance(rows, list) and all(isinstance(row.get('id'), str) and row.get('userId') == subject for row in rows),
+                    'Admin provider session ownership mismatch')
+            return {row['id'] for row in rows}
+        before = provider_sessions()
+        require(target[2] in before and original['sid'] in before, 'Expected both provider sessions before targeted logout')
+        status, _ = request('DELETE', '/admin/realms/platform-admin/sessions/' + urllib.parse.quote(target[2], safe=''), maintenance)
+        require(status == 204, 'Targeted provider logout failed (HTTP ' + str(status) + ')')
+        after = provider_sessions()
+        require(after == before - {target[2]}, 'Targeted provider logout changed unrelated sessions')
+        logout_token, _ = take_admin(target[2])
+        result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+            '-c', 'Release', '--no-build', '--no-restore', '--', 'administrator-logout'],
+            cwd=root, env=dict(os.environ, **config, PROBE_AUTHORITY=admin['issuer'],
+                PROBE_EXPECTED_SUBJECT=subject, PROBE_EXPECTED_SID=target[2],
+                PROBE_LOGOUT_TOKEN=logout_token, PROBE_ACCESS_TOKEN=fresh['access_token'],
+                PROBE_ID_TOKEN=fresh['id_token'], PROBE_CUSTOMER_ACCESS=customer['access_token']),
+            capture_output=True, text=True, timeout=90)
+        require(result.returncode == 0 and 'PASS: actual verified logout applied by scoped writer with concurrent and repeated delivery' in result.stdout,
+                'Targeted admin logout signed receipt failed')
+        probe(config, 'multi-device-after-provider', 'PASS: actual targeted upstream administrator logout denied only the revoked device',
+              second_access=fresh['access_token'])
+        status, payload, _ = fresh_request(admin['token_endpoint'], {
+            'grant_type': 'refresh_token', 'client_id': 'platform-admin-native', 'refresh_token': fresh['refresh_token']})
+        require(status == 400 and json.loads(payload).get('error') == 'invalid_grant', 'Revoked target refresh was accepted')
+        print('PASS: actual targeted admin provider refresh denied; actor provider session preserved', flush=True)
 
     # Separate disposable databases preserve the previous local revocation test
     # and independently prove external logout denial before any local revocation.

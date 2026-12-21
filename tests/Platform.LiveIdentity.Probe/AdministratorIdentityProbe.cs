@@ -113,6 +113,19 @@ internal static class AdministratorIdentityProbe
             }
             var admin = Required("PROBE_ADMIN_ACCESS");
             var customer = Required("PROBE_CUSTOMER_ACCESS");
+            if (Required("PROBE_ADMIN_STAGE") == "multi-device-after-provider")
+            {
+                var second = Required("PROBE_ADMIN_SECOND_ACCESS");
+                await Expect("/admin-provider-state", admin, HttpStatusCode.NoContent);
+                await Expect("/admin-session", admin, HttpStatusCode.NoContent);
+                await Expect("/admin-management-list", admin, HttpStatusCode.OK);
+                await Expect("/admin-provider-state", second, HttpStatusCode.Forbidden);
+                await Expect("/admin-session", second, HttpStatusCode.Forbidden);
+                await Expect("/admin-session-issue", second, HttpStatusCode.Forbidden, HttpMethod.Post);
+                await Expect("/admin-management-list", second, HttpStatusCode.Forbidden);
+                Console.WriteLine("PASS: actual targeted upstream administrator logout denied only the revoked device");
+                return;
+            }
             if (Required("PROBE_ADMIN_STAGE") == "multi-device")
             {
                 var second = Required("PROBE_ADMIN_SECOND_ACCESS");

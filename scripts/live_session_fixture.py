@@ -138,7 +138,26 @@ GRANT EXECUTE ON FUNCTION control.list_own_platform_administrator_sessions(text,
 COMMIT;""")
                     config['PROBE_ADMIN_MANAGEMENT_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_management_runtime;Password={management_password};SSL Mode=Disable')
-                    yield config
+                    logout_password = secrets.token_hex(32)
+                    run('exec', '-T', 'postgres', 'sh', '-ec',
+                        'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                        input_text=f"""BEGIN;
+CREATE ROLE platform_admin_logout_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{logout_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_logout_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_logout_runtime;
+GRANT EXECUTE ON FUNCTION control.apply_platform_administrator_logout(text,text,text,text) TO platform_admin_logout_runtime;
+COMMIT;""")
+                    config['PROBE_LOGOUT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_logout_runtime;Password={logout_password};SSL Mode=Disable')
+                    def pending_target():
+                        # Disposable maintenance fixture only; a deployed worker
+                        # must have its own narrowly scoped provider capability.
+                        target = sql("SELECT session_id FROM control.platform_administrator_revocation_reconciliation WHERE observed_at IS NULL;")
+                        if not target:
+                            raise RuntimeError('No pending administrator revocation')
+                        return sql("SELECT * FROM control.resolve_pending_administrator_revocation(:'target'::uuid);",
+                                   '-v', 'target=' + str(uuid.UUID(target))).split('|')
+                    yield config, pending_target
                     counts = sql("""SELECT
  (SELECT count(*) FROM control.platform_administrator_sessions),
  (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NOT NULL),
@@ -151,10 +170,19 @@ COMMIT;""")
    AND t.revoked_at=m.occurred_at AND a.expires_at=a.authenticated_at+interval '12 hours'
    AND t.expires_at=t.authenticated_at+interval '12 hours'),
  (SELECT count(*) FROM control.platform_administrator_session_management_audit),
+ (SELECT count(*) FROM control.platform_administrator_revocation_reconciliation q
+  JOIN control.platform_administrator_session_management_audit m ON m.target_session_id=q.session_id
+  JOIN control.platform_administrator_sessions s ON s.id=q.session_id
+  JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+  JOIN control.platform_administrator_logout_receipts r ON r.issuer=g.issuer AND r.subject=g.subject
+   AND r.provider_session_id=s.provider_session_id AND r.event_id=q.observation_event_id
+  WHERE q.observed_at IS NOT NULL AND q.queued_at=m.occurred_at),
+ (SELECT count(*) FROM control.platform_administrator_revocation_reconciliation),
  (SELECT count(*) FROM control.customer_sessions);""")
-                    if counts != '2|1|2|1|1|1|0':
+                    if counts != '2|1|2|1|1|1|1|1|0':
                         raise RuntimeError('Administrative multi-device management audit mismatch')
                     print('PASS: actual two administrator sessions and exact distinct actor-target audit persisted without customer effects', flush=True)
+                    print('PASS: actual targeted provider logout reconciled exact local obligation with signed receipt', flush=True)
                     return
                 if admin_logout:
                     logout_password = secrets.token_hex(32)
