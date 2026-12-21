@@ -9,6 +9,16 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["abandoned-reservation"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing abandoned reservation fixture configuration.");
+    using var provider = new ProviderEnrollmentProvisioner(Required("PROBE_AUTHORITY"), Required("PROBE_PROVISIONING_SECRET"));
+    var worker = new AbandonedReservationObserver(Required("PROBE_ABANDONED_CONNECTION"), provider);
+    Console.WriteLine(await worker.RunOnceAsync(CancellationToken.None));
+    return;
+}
+
 if (args is ["admin-reconciliation"])
 {
     string Required(string name) => Environment.GetEnvironmentVariable(name)

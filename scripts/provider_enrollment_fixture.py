@@ -195,7 +195,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state, abandoned_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None, recipient_input=None):
             from security_mail_capture import mail_capture
             # Actual SMTP transfer and separate recipient-side read for the
@@ -460,3 +460,51 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         print('PASS: exact provider enablement audit survives restart and logout; real target login verified, internal business access remains denied', flush=True)
         print('PASS: exact live target login receipt survives restart and logout; suspended target and revoked local session remain denied', flush=True)
         print('PASS: actual provider disablement follows durable local suspension, outage recovery and restart; independent final disabled readback', flush=True)
+
+        # Separate maintenance acceptance after the original enrollment flow.
+        # The worker selects only committed abandoned requests; no user input
+        # and no provider mutation by the worker.
+        def observe_abandoned(expected):
+            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                '-c', 'Release', '--no-build', '--no-restore', '--', 'abandoned-reservation'],
+                cwd=root, env=dict(os.environ, **config, PROBE_AUTHORITY=metadata['issuer'],
+                    PROBE_PROVISIONING_SECRET=secret), capture_output=True, text=True, timeout=90)
+            require(result.returncode == 0 and result.stdout.strip() == expected,
+                    'Abandoned reservation worker expected ' + expected)
+        require(abandoned_state() == [], 'Unexpected initial observation state')
+        for _ in range(3):
+            observe_abandoned('Observed')
+        observe_abandoned('Empty')
+        observations = {r['request']: r for r in abandoned_state()}
+        require(set(observations) == {missing_request, orphan_request, config['PROBE_RESERVATION_REQUEST']}
+                and all(r['attempts'] == 1 and not r['leased'] and r['observed_at'] for r in observations.values())
+                and observations[missing_request]['result'] == 'missing' and observations[missing_request]['subject'] is None
+                and observations[orphan_request]['result'] == 'disabled' and observations[orphan_request]['subject'] == orphan_subject
+                and observations[config['PROBE_RESERVATION_REQUEST']]['result'] == 'disabled'
+                and observations[config['PROBE_RESERVATION_REQUEST']]['subject'] == provider_subject,
+                'Actual abandonment observation scope or evidence mismatch')
+        restart()
+        require({r['request']: r for r in abandoned_state()} == observations, 'Abandoned observation lost after restart')
+        print('PASS: actual missing and exact disabled abandoned provider reservations observed once and preserved after database restart', flush=True)
+
+        # Simulate the delayed arrival of an earlier provider create using the
+        # disposable setup service. The observer cannot perform this write.
+        # The local reservation remains permanently cancelled.
+        final_read_token = scoped_fixture_token()
+        status, _ = request('POST', realm + '/users', final_read_token, {
+            'username': reservation_username(missing_request), 'enabled': False,
+            'attributes': {'platformEnrollmentOwner': [rows[missing_request]['nonce'].replace('-', '')],
+                           'platformEnrollmentOrganization': [config['PROBE_EXPECTED_ORGANIZATION'].replace('-', '')]}})
+        require(status == 201, 'Disposable delayed create simulation failed')
+        late_subject = provider_account(rows[missing_request], missing_request, read_token=final_read_token)
+        abandoned_state(recheck_missing=True)
+        observe_abandoned('Observed')
+        observe_abandoned('Empty')
+        updated = {r['request']: r for r in abandoned_state()}
+        require(updated[missing_request]['attempts'] == 2 and updated[missing_request]['result'] == 'disabled'
+                and updated[missing_request]['subject'] == late_subject and not updated[missing_request]['leased']
+                and all(updated[k] == observations[k] for k in observations if k != missing_request)
+                and cancellation_state(staged=True, witnessed=True) == cancelled and operations_state() == operations
+                and len(reserved_users(final_read_token)) == 7,
+                'Delayed provider creation observation adopted or changed local identity')
+        print('PASS: actual delayed disabled provider creation observed without adoption, binding, activation or local session', flush=True)

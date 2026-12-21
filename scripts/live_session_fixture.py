@@ -454,6 +454,7 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin
                 credential_password = secrets.token_hex(32)
                 activation_password = secrets.token_hex(32)
                 management_password = secrets.token_hex(32)
+                abandoned_password = secrets.token_hex(32)
                 reconciliation_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
@@ -497,6 +498,10 @@ GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text
  control.list_own_customer_sessions(uuid,text,text,text,timestamptz),control.revoke_own_customer_session(uuid,text,text,text,timestamptz,uuid),
  control.list_managed_customer_sessions(uuid,text,text,text,timestamptz,uuid),control.revoke_managed_customer_session(uuid,text,text,text,timestamptz,uuid),
  control.suspend_ordinary_account(uuid,text,text,text,timestamptz,uuid) TO platform_account_management_runtime;
+CREATE ROLE platform_abandoned_reservation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{abandoned_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_abandoned_reservation_runtime;
+GRANT USAGE ON SCHEMA control TO platform_abandoned_reservation_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_abandoned_reservation(text),control.observe_abandoned_reservation(uuid,uuid,text,uuid,uuid,text,uuid) TO platform_abandoned_reservation_runtime;
 CREATE ROLE platform_suspension_reconciliation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reconciliation_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_suspension_reconciliation_runtime;
 GRANT USAGE ON SCHEMA control TO platform_suspension_reconciliation_runtime;
@@ -570,6 +575,8 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_local_activation_runtime;Password={activation_password};SSL Mode=Disable')
                     config['PROBE_ACCOUNT_MANAGEMENT_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_account_management_runtime;Password={management_password};SSL Mode=Disable')
+                    config['PROBE_ABANDONED_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_abandoned_reservation_runtime;Password={abandoned_password};SSL Mode=Disable')
                     config['PROBE_SUSPENSION_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_suspension_reconciliation_runtime;Password={reconciliation_password};SSL Mode=Disable')
                 set_connection(port)
@@ -780,7 +787,17 @@ COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witne
                     if not value:
                         raise RuntimeError('Suspension reconciliation evidence missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state
+                def abandoned_state(recheck_missing=False):
+                    if recheck_missing:
+                        # Fixture advances only the scheduled recheck, never the
+                        # cancellation/expiry evidence or a production clock.
+                        sql("UPDATE control.abandoned_reservation_observations SET next_check_at=clock_timestamp()-interval '1 second' WHERE request_id=:'missing';",
+                            '-v', 'missing=' + config['PROBE_CANCEL_MISSING_REQUEST'])
+                    return json.loads(sql("""SELECT coalesce(json_agg(json_build_object(
+ 'request',q.request_id,'attempts',q.attempts,'result',q.last_result,'subject',q.observed_subject,
+ 'leased',q.lease_id IS NOT NULL,'observed_at',q.last_observed_at,'next_check_at',q.next_check_at)
+ ORDER BY q.request_id),'[]'::json) FROM control.abandoned_reservation_observations q;"""))
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state, abandoned_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
