@@ -8,6 +8,7 @@ namespace Platform.Api.Modules.Identity;
 internal enum RecoveryDispatchOutcome { Denied, Unavailable, Accepted }
 
 internal sealed record RecoveryDispatchTarget(string Issuer, string Subject, string Email, Guid BaselineCredential);
+internal sealed record RecoveryCredentialEvidence(string Email, Guid CredentialId, DateTimeOffset CreatedAt);
 
 // Dedicated confidential recovery service, not the general enrollment client.
 // Local development only until provider fine-grained permissions are accepted.
@@ -97,6 +98,56 @@ internal sealed class ProviderRecoveryDispatcher : IDisposable
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException)
         { return RecoveryDispatchOutcome.Unavailable; }
+    }
+
+    // Readback only. No mutation, password access or event assertion. The
+    // database binds this observation to a previously committed recovery.
+    internal async Task<RecoveryCredentialEvidence?> InspectCredentialAsync(string issuer, string subject, CancellationToken ct)
+    {
+        if (issuer != Authority || !Guid.TryParseExact(subject, "D", out var id) || id == Guid.Empty) return null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            using var login = new HttpRequestMessage(HttpMethod.Post, Authority + "/protocol/openid-connect/token");
+            login.Headers.Authorization = authorization;
+            login.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            { ["grant_type"] = "client_credentials", ["scope"] = "kc-admin-api" });
+            using var response = await http.SendAsync(login, timeout.Token);
+            if (response.StatusCode != HttpStatusCode.OK) return null;
+            using var token = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(timeout.Token));
+            if (!Read(token.RootElement, "access_token", out var bearer) || bearer.Length > 16384 ||
+                !Read(token.RootElement, "token_type", out var type) || type != "Bearer") return null;
+            var path = origin + "/admin/realms/" + realm + "/users/" + id.ToString("D");
+            async Task<JsonDocument?> ReadDocument(string url)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                using var result = await http.SendAsync(request, timeout.Token);
+                return result.StatusCode == HttpStatusCode.OK
+                    ? JsonDocument.Parse(await result.Content.ReadAsByteArrayAsync(timeout.Token)) : null;
+            }
+            using var user = await ReadDocument(path);
+            if (user is null || !Read(user.RootElement, "id", out var actual) || actual != subject ||
+                !Read(user.RootElement, "email", out var email) || email.Length > 254 ||
+                !Single(user.RootElement, "emailVerified", out var verified) || verified.ValueKind != JsonValueKind.True ||
+                !Single(user.RootElement, "enabled", out var enabled) || enabled.ValueKind != JsonValueKind.True ||
+                !Single(user.RootElement, "requiredActions", out var actions) || actions.ValueKind != JsonValueKind.Array ||
+                actions.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String || a.GetString() == "UPDATE_PASSWORD"))
+                return null;
+            using var credentials = await ReadDocument(path + "/credentials");
+            if (credentials is null || credentials.RootElement.ValueKind != JsonValueKind.Array) return null;
+            var passwords = credentials.RootElement.EnumerateArray()
+                .Where(row => Read(row, "type", out var kind) && kind == "password").ToArray();
+            if (passwords.Length != 1 || !Read(passwords[0], "id", out var credential) ||
+                !Guid.TryParseExact(credential, "D", out var credentialId) || credentialId == Guid.Empty ||
+                !Single(passwords[0], "createdDate", out var created) || created.ValueKind != JsonValueKind.Number ||
+                !created.TryGetInt64(out var millis) || millis <= 0 || millis > 253402300799999L)
+                return null;
+            return new(email, credentialId, DateTimeOffset.FromUnixTimeMilliseconds(millis));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException)
+        { return null; }
     }
 
     private static bool Single(JsonElement obj, string name, out JsonElement value)

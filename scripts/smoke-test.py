@@ -443,6 +443,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'organization_owner_mfa'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=35")
     assert result.returncode == 0 and result.stdout.strip() == 'identity_recovery_and_notifications'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=36")
+    assert result.returncode == 0 and result.stdout.strip() == 'verified_recovery_completion'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',

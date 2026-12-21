@@ -52,6 +52,14 @@ internal sealed class ProviderTokenIntrospection : IDisposable
         => administrative ? Task.FromResult(ProviderTokenState.Inactive)
             : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId, null, cancellationToken);
 
+    // Recovery requires the exact original authentication even for an
+    // ordinary account; MFA assurance is checked separately when present.
+    internal Task<ProviderTokenState> CheckRecoveryAsync(string token, VerifiedExternalIdentity identity, bool mfa,
+        CancellationToken cancellationToken)
+        => administrative ? Task.FromResult(ProviderTokenState.Inactive)
+            : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId,
+                identity.AuthenticatedAt, cancellationToken, requireMfa: mfa);
+
     internal Task<ProviderTokenState> CheckOwnerAsync(string token, VerifiedExternalIdentity identity,
         CancellationToken cancellationToken)
         => administrative ? Task.FromResult(ProviderTokenState.Inactive)
@@ -63,7 +71,7 @@ internal sealed class ProviderTokenIntrospection : IDisposable
             : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId, identity.AuthenticatedAt, cancellationToken);
 
     private async Task<ProviderTokenState> CheckCoreAsync(string token, string expectedIssuer, string subject, string sid,
-        DateTimeOffset? originalAuth, CancellationToken cancellationToken)
+        DateTimeOffset? originalAuth, CancellationToken cancellationToken, bool requireMfa = true)
     {
         if (expectedIssuer != issuer || string.IsNullOrWhiteSpace(token) || token.Length > 16384)
             return ProviderTokenState.Inactive;
@@ -107,7 +115,7 @@ internal sealed class ProviderTokenIntrospection : IDisposable
                 (originalAuth is { } auth &&
                     (!payload.TryGetProperty("auth_time", out var instant) || instant.ValueKind != JsonValueKind.Number ||
                      !instant.TryGetInt64(out var seconds) || seconds != auth.ToUnixTimeSeconds() ||
-                     !Matches("acr", administrative ? PlatformAdministratorAuthentication.MfaAcr : CustomerBearerAuthentication.EnrollmentMfaAcr))))
+                     (requireMfa && !Matches("acr", administrative ? PlatformAdministratorAuthentication.MfaAcr : CustomerBearerAuthentication.EnrollmentMfaAcr)))))
                 return ProviderTokenState.Unavailable;
             return ProviderTokenState.Active;
 

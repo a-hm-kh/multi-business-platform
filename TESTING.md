@@ -153,3 +153,5 @@ Exact head 270b50220e4253f0abc969dba98669897a024c3b: both 50781551123 and 507815
 Submitted actual Keycloak recovery action-email dispatch with dedicated worker and fixture client, exact profile/credential checks, one-shot claim, captured mail and no replay. Scoped actor/contact setup is trusted fixture SQL, not live actor or actual human identity. Full link redemption, credential transition and fresh-login completion still required. New CI pending.
 
 Intermediate SMTP head dfa30d8e1e18589b08d4f53222e96c718a7a5923: both runs 50783583402/50783572231 passed. Recovery-dispatch head c0b3bd94fb0e7adbb17af3e40ca78ceb7ba5e4d2: build passed 267/40; live job 156717365440 failed HTTP 401 during fixture profile setup before recovery dispatch. Actual SMTP handoff marker passed. Fresh bootstrap acquisition added at setup boundary; suspected expiry, no lifetime changes. Re-run pending.
+
+Migration 0036 and completion adapter submitted with same-UUID password update timestamp regression; no credential timestamp synthesized for old records. Actual provider readback/live target token and full link redemption not yet verified.

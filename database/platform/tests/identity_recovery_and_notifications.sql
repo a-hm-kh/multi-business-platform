@@ -58,11 +58,15 @@ BEGIN
  IF control.issue_customer_session(business,'recover-target','pending',org,fresh) IS NOT NULL
  THEN RAISE EXCEPTION 'Pending recovery allowed new session'; END IF;
  IF control.complete_identity_recovery(recovery,business,'recover-target',fresh,false,'attacker@example.invalid',replacement,created)
- OR control.complete_identity_recovery(recovery,business,'recover-target',fresh,false,'recipient@example.invalid',baseline,created)
+ OR control.complete_identity_recovery(recovery,business,'recover-target',fresh,false,'recipient@example.invalid',baseline,auth)
  OR control.complete_identity_recovery(recovery,business,'recover-other',fresh,false,'recipient@example.invalid',replacement,created)
- OR NOT control.complete_identity_recovery(recovery,business,'recover-target',fresh,false,'recipient@example.invalid',replacement,created)
- OR NOT control.complete_identity_recovery(recovery,business,'recover-target',fresh,false,'recipient@example.invalid',replacement,created)
+ OR NOT control.complete_identity_recovery(recovery,business,'recover-target',fresh,false,'recipient@example.invalid',baseline,created)
+ OR NOT control.complete_identity_recovery(recovery,business,'recover-target',fresh,false,'recipient@example.invalid',baseline,created)
+ OR control.complete_identity_recovery(recovery,business,'recover-target',fresh,false,'recipient@example.invalid',baseline,created+interval '1 millisecond')
  THEN RAISE EXCEPTION 'Recovery completion evidence failed'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM control.identity_recovery_cases WHERE id=recovery
+  AND baseline_credential=replacement_credential AND credential_observed_created_at=created)
+ THEN RAISE EXCEPTION 'Same-id credential update timestamp not persisted'; END IF;
  IF control.issue_customer_session(business,'recover-target','completion-token',org,fresh) IS NOT NULL
  THEN RAISE EXCEPTION 'Completion token not forced to reauthenticate'; END IF;
  PERFORM pg_sleep(1.1);
