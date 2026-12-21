@@ -45,11 +45,15 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
 
     # Master bootstrap is solely for setup in the fresh disposable stack.
     # The actual adapter receives only a separate confidential business client.
-    status, payload = request('POST', '/realms/master/protocol/openid-connect/token', fields={
-        'grant_type': 'password', 'client_id': 'admin-cli',
-        'username': 'local-bootstrap', 'password': bootstrap_password}, form=True)
-    require(status == 200, 'Fixture bootstrap authentication failed')
-    admin = json.loads(payload)['access_token']
+    def bootstrap_token():
+        status, payload = request('POST', '/realms/master/protocol/openid-connect/token', fields={
+            'grant_type': 'password', 'client_id': 'admin-cli',
+            'username': 'local-bootstrap', 'password': bootstrap_password}, form=True)
+        require(status == 200, 'Fixture bootstrap authentication failed (HTTP ' + str(status) + ')')
+        access = json.loads(payload).get('access_token')
+        require(isinstance(access, str) and access, 'Fixture bootstrap token missing')
+        return access
+    admin = bootstrap_token()
     realm = '/admin/realms/business'
 
     # DEC-028: verify the actual imported realm policy, not only the JSON file.
@@ -332,6 +336,9 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
         # or recipient identity verification process. Preserve ownership attributes.
         # The reserved username has 72 characters; using it as an email local
         # part exceeds the 64-octet limit. Use a short synthetic address.
+        # Earlier real SMTP/DB restart checks can outlive bootstrap access.
+        # Refresh only the disposable setup credential, not an application token.
+        admin = bootstrap_token()
         target_profile = admin_json('/users/' + staged['subject'])
         put('/users/' + staged['subject'], {
             'username': target_profile['username'], 'enabled': False,
