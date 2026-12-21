@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Platform.Api.Modules.Authentication;
@@ -71,6 +72,28 @@ internal static class AdministratorIdentityProbe
         app.MapPost("/admin-session-revoke", async (HttpContext context) =>
             await sessions.RevokeAsync(context, context.RequestAborted) is not null ? Results.NoContent() : Results.StatusCode(403))
             .RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+        if (Environment.GetEnvironmentVariable("PROBE_ADMIN_MANAGEMENT_CONNECTION") is { } managementConnection)
+        {
+            var management = new PlatformAdministratorSessionManagement(managementConnection, provider);
+            var unavailableManagement = new PlatformAdministratorSessionManagement(managementConnection, unavailableProvider);
+            app.MapGet("/admin-management-list", async (HttpContext context) =>
+            {
+                var result = await management.ListAsync(context, context.RequestAborted);
+                return result.Outcome == CredentialSetupOutcome.Claimed && result.Sessions is { } data
+                    ? Results.Json(data) : Results.StatusCode(result.Outcome == CredentialSetupOutcome.Unavailable ? 503 : 403);
+            }).RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+            app.MapPost("/admin-management-revoke/{target:guid}", async (HttpContext context, Guid target) =>
+            {
+                var result = await management.RevokeAsync(context, target, context.RequestAborted);
+                return result.Outcome == CredentialSetupOutcome.Claimed && result.SessionId == target
+                    ? Results.NoContent() : Results.StatusCode(result.Outcome == CredentialSetupOutcome.Unavailable ? 503 : 403);
+            }).RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+            app.MapGet("/admin-management-unavailable", async (HttpContext context) =>
+            {
+                var result = await unavailableManagement.ListAsync(context, context.RequestAborted);
+                return Results.StatusCode(result.Outcome == CredentialSetupOutcome.Unavailable ? 503 : 403);
+            }).RequireAuthorization(PlatformAdministratorAuthentication.IdentityOnlyPolicy);
+        }
         app.MapGet("/unclassified", () => Results.NoContent());
         await app.StartAsync();
         try
@@ -90,6 +113,49 @@ internal static class AdministratorIdentityProbe
             }
             var admin = Required("PROBE_ADMIN_ACCESS");
             var customer = Required("PROBE_CUSTOMER_ACCESS");
+            if (Required("PROBE_ADMIN_STAGE") == "multi-device")
+            {
+                var second = Required("PROBE_ADMIN_SECOND_ACCESS");
+                async Task<Guid[]> List(string bearer, int count)
+                {
+                    using var message = new HttpRequestMessage(HttpMethod.Get, "/admin-management-list");
+                    message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                    using var response = await client.SendAsync(message);
+                    if (response.StatusCode != HttpStatusCode.OK)
+                        throw new InvalidOperationException($"Admin identity probe /admin-management-list HTTP {(int)response.StatusCode} expected 200");
+                    using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                    var rows = doc.RootElement.EnumerateArray().ToArray();
+                    if (rows.Length != count || rows.Count(r => r.GetProperty("current").GetBoolean()) != 1 ||
+                        rows.Any(r => r.EnumerateObject().Count() != 5 ||
+                            r.GetProperty("expiresAt").GetDateTimeOffset() - r.GetProperty("authenticatedAt").GetDateTimeOffset() != TimeSpan.FromHours(12)))
+                        throw new InvalidOperationException("Unexpected administrator session list shape or deadline.");
+                    return rows.OrderByDescending(r => r.GetProperty("current").GetBoolean())
+                        .Select(r => r.GetProperty("id").GetGuid()).ToArray();
+                }
+                await Expect("/admin-management-list", admin, HttpStatusCode.Forbidden);
+                await Expect("/admin-management-list", customer, HttpStatusCode.Unauthorized);
+                await Expect("/admin-management-list", Required("PROBE_ADMIN_LOW"), HttpStatusCode.Unauthorized);
+                await Expect("/admin-session-issue", admin, HttpStatusCode.NoContent, HttpMethod.Post);
+                await Expect("/admin-session-issue", second, HttpStatusCode.NoContent, HttpMethod.Post);
+                var own = await List(admin, 2);
+                var peer = await List(second, 2);
+                if (own[0] == own[1] || own[0] != peer[1] || own[1] != peer[0])
+                    throw new InvalidOperationException("Independent administrator device bindings did not match.");
+                await Expect("/admin-management-unavailable", admin, HttpStatusCode.ServiceUnavailable);
+                await Expect("/admin-management-revoke/" + Guid.Empty, admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+                await Expect("/admin-management-revoke/" + own[1], customer, HttpStatusCode.Unauthorized, HttpMethod.Post);
+                await Expect("/admin-management-revoke/" + own[1], admin, HttpStatusCode.NoContent, HttpMethod.Post);
+                await Expect("/admin-management-revoke/" + own[1], admin, HttpStatusCode.Forbidden, HttpMethod.Post);
+                await Expect("/admin-provider-state", second, HttpStatusCode.NoContent);
+                await Expect("/admin-session", second, HttpStatusCode.Forbidden);
+                await Expect("/admin-session-issue", second, HttpStatusCode.Forbidden, HttpMethod.Post);
+                await Expect("/admin-management-list", second, HttpStatusCode.Forbidden);
+                await Expect("/admin-session", admin, HttpStatusCode.NoContent);
+                if ((await List(admin, 1))[0] != own[0])
+                    throw new InvalidOperationException("Actor device was not preserved.");
+                Console.WriteLine("PASS: actual two independently authenticated administrator devices, scoped list and targeted local revocation");
+                return;
+            }
             if (Required("PROBE_ADMIN_STAGE") == "reactivated-old")
             {
                 await Expect("/admin-identity", admin, HttpStatusCode.NoContent);

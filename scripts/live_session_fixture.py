@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -125,6 +125,37 @@ COMMIT;""")
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_session_runtime;Password={admin_writer_password};SSL Mode=Disable')
                 sql("INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'admin_issuer',:'admin_subject',true);",
                     '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject)
+                if admin_management:
+                    management_password = secrets.token_hex(32)
+                    run('exec', '-T', 'postgres', 'sh', '-ec',
+                        'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                        input_text=f"""BEGIN;
+CREATE ROLE platform_admin_management_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{management_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_management_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_management_runtime;
+GRANT EXECUTE ON FUNCTION control.list_own_platform_administrator_sessions(text,text,text,timestamptz),
+ control.revoke_own_platform_administrator_session(text,text,text,timestamptz,uuid) TO platform_admin_management_runtime;
+COMMIT;""")
+                    config['PROBE_ADMIN_MANAGEMENT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_management_runtime;Password={management_password};SSL Mode=Disable')
+                    yield config
+                    counts = sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_sessions),
+ (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.platform_administrator_session_management_audit m
+   JOIN control.platform_administrator_sessions a ON a.id=m.actor_session_id
+   JOIN control.platform_administrator_sessions t ON t.id=m.target_session_id
+   WHERE a.grant_id=t.grant_id AND a.id<>t.id AND a.revoked_at IS NULL
+   AND t.revoked_at=m.occurred_at AND a.expires_at=a.authenticated_at+interval '12 hours'
+   AND t.expires_at=t.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.platform_administrator_session_management_audit),
+ (SELECT count(*) FROM control.customer_sessions);""")
+                    if counts != '2|1|2|1|1|1|0':
+                        raise RuntimeError('Administrative multi-device management audit mismatch')
+                    print('PASS: actual two administrator sessions and exact distinct actor-target audit persisted without customer effects', flush=True)
+                    return
                 if admin_logout:
                     logout_password = secrets.token_hex(32)
                     run('exec', '-T', 'postgres', 'sh', '-ec',
