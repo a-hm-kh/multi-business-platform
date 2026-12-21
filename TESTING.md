@@ -169,3 +169,5 @@ Submitted 0038 administrator revocation lease and actual dedicated provider term
 Both ed5e50 live jobs passed pending and complete recovery stages after explicit HTTP result fix, failed fresh ordinary issuance (403). Recovery fixture lacked required activated enrollment/reservation, now seeded synthetic historical evidence with separate revoked approver session; no application authorization relaxed. 7a6c5ee build verified 271/41 including privileged SQL. New CI pending.
 
 Exact head 9da79c31c7e85902cca56b43d9dec312261dd269: both workflows failed; SQL late callback and actual reconciliation worker. Split callback/readback statements and add sanitized diagnostics; actual provider failure cause not confirmed. New CI pending.
+
+Exact head 0143ee304dfcf66b39948bc354a9ed8a077d0171 build job 156762960059 passed 278/42 including late callback readback; live runs pending at preparation. Submitted 0039 expired enablement lease and periodic disabled readback prerequisite, with scope/ACL/lease/recheck SQL and credential unit tests. Actual provider execution not yet tested. New CI pending.

@@ -2,6 +2,10 @@
 BEGIN;
 CREATE ROLE platform_enablement_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 GRANT USAGE ON SCHEMA control TO platform_enablement_fixture;
+CREATE ROLE platform_expired_enablement_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA control TO platform_expired_enablement_fixture;
+GRANT EXECUTE ON FUNCTION control.claim_expired_enablement(text),
+ control.observe_expired_enablement_disabled(uuid,uuid,text,uuid,uuid,uuid,uuid) TO platform_expired_enablement_fixture;
 GRANT EXECUTE ON FUNCTION control.resolve_provider_enablement_nonce(uuid,uuid,text,text,text),
  control.begin_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid),
  control.observe_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid) TO platform_enablement_fixture;
@@ -12,7 +16,7 @@ DECLARE
  v_credential uuid:=gen_random_uuid(); v_credential2 uuid:=gen_random_uuid(); v_session uuid; v_account uuid;
  digest bytea:=sha256(convert_to(gen_random_uuid()::text,'UTF8'));
  digest2 bytea:=sha256(convert_to(gen_random_uuid()::text,'UTF8'));
- verifier uuid:=gen_random_uuid(); verifier_session uuid; evidence_time timestamptz; started_time timestamptz; iss text:='https://initial-write.invalid';
+ verifier uuid:=gen_random_uuid(); verifier_session uuid; evidence_time timestamptz; started_time timestamptz; iss text:='https://initial-write.invalid/realms/business'; claimed record;
 BEGIN
  INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
  VALUES(org,'Initial credential fixture','restaurant','active','USD','UTC','en');
@@ -111,6 +115,46 @@ BEGIN
  IF control.resolve_provider_enablement_nonce(req,org,iss,'verifier','device') IS NOT NULL
  THEN RAISE EXCEPTION 'Revoked activation grant accepted'; END IF;
  RESET ROLE;
+ IF has_table_privilege('platform_expired_enablement_fixture','control.expired_enablement_targets','SELECT')
+ OR has_function_privilege('platform_expired_enablement_fixture','control.begin_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid)','EXECUTE')
+ OR has_function_privilege('platform_runtime','control.claim_expired_enablement(text)','EXECUTE')
+ THEN RAISE EXCEPTION 'Expired enrollment capability not isolated'; END IF;
+ SET LOCAL ROLE platform_expired_enablement_fixture;
+ IF EXISTS(SELECT 1 FROM control.claim_expired_enablement(iss))
+ THEN RAISE EXCEPTION 'Unexpired enablement claimed'; END IF;
+ RESET ROLE;
+ -- Advance only the disposable handoff timestamps. Preserve its duration and
+ -- confirmation order; the real service never rewrites those timestamps.
+ UPDATE control.recipient_handoff_challenges SET issued_at=issued_at-interval '1 hour',
+ expires_at=expires_at-interval '1 hour',confirmed_at=confirmed_at-interval '1 hour' WHERE request_id=req;
+ SET LOCAL ROLE platform_expired_enablement_fixture;
+ IF EXISTS(SELECT 1 FROM control.claim_expired_enablement(replace(iss,'business','platform-admin')))
+ THEN RAISE EXCEPTION 'Cross-realm expired enrollment claim'; END IF;
+ SELECT * INTO claimed FROM control.claim_expired_enablement(iss);
+ IF claimed.request_id IS DISTINCT FROM req OR claimed.organization_id IS DISTINCT FROM org
+ OR claimed.ownership_nonce IS DISTINCT FROM nonce OR claimed.provider_subject IS DISTINCT FROM v_subject
+ OR claimed.credential_id IS DISTINCT FROM v_credential
+ OR EXISTS(SELECT 1 FROM control.claim_expired_enablement(iss))
+ OR control.observe_expired_enablement_disabled(req,gen_random_uuid(),iss,org,nonce,v_subject,v_credential)
+ OR control.observe_expired_enablement_disabled(req,claimed.lease_id,iss,org,nonce,v_subject2,v_credential)
+ THEN RAISE EXCEPTION 'Expired enrollment claim or lease mismatch'; END IF;
+ IF NOT control.observe_expired_enablement_disabled(req,claimed.lease_id,iss,org,nonce,v_subject,v_credential)
+ THEN RAISE EXCEPTION 'Exact disabled observation rejected'; END IF;
+ IF EXISTS(SELECT 1 FROM control.claim_expired_enablement(iss))
+ THEN RAISE EXCEPTION 'Immediate duplicate expired enrollment claim'; END IF;
+ RESET ROLE;
+ IF NOT EXISTS(SELECT 1 FROM control.expired_enablement_reconciliation WHERE request_id=req
+ AND attempts=1 AND last_disabled_at IS NOT NULL AND lease_id IS NULL AND next_check_at>last_disabled_at)
+ OR EXISTS(SELECT 1 FROM control.expired_enablement_reconciliation WHERE request_id=stranded)
+ THEN RAISE EXCEPTION 'Expired enrollment observation or scope failed'; END IF;
+ UPDATE control.expired_enablement_reconciliation SET next_check_at=clock_timestamp()-interval '1 second' WHERE request_id=req;
+ SET LOCAL ROLE platform_expired_enablement_fixture;
+ SELECT * INTO claimed FROM control.claim_expired_enablement(iss);
+ IF claimed.request_id IS DISTINCT FROM req
+ THEN RAISE EXCEPTION 'Delayed-write recheck not scheduled'; END IF;
+ RESET ROLE;
+ IF control.issue_customer_session(iss,v_subject::text,'late-provider-device',org,date_trunc('second',transaction_timestamp())) IS NOT NULL
+ THEN RAISE EXCEPTION 'Expired enrollment gained a local session'; END IF;
 END
 $test$;
 ROLLBACK;

@@ -380,9 +380,10 @@ def provider_enablement_checks():
     for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Provider enablement fixture rollback failed'
-    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_enablement_fixture'")
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_enablement_fixture','platform_expired_enablement_fixture')")
     assert result.returncode == 0 and result.stdout.strip() == '0', 'Provider enablement fixture role survived rollback'
     print('PASS: one-shot provider enablement, explicit activation grant, exact credential and local activation denial')
+    print('PASS: expired never-activated enablement scoped lease, disabled evidence and delayed-write recheck')
 
 
 def verified_target_login_checks():
@@ -449,6 +450,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'recovery_start_boundary'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=38")
     assert result.returncode == 0 and result.stdout.strip() == 'administrator_revocation_worker'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=39")
+    assert result.returncode == 0 and result.stdout.strip() == 'expired_enablement_reconciliation'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
