@@ -261,9 +261,10 @@ def provider_reservation_cancellation_checks():
     for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Cancellation fixture rollback failed'
-    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_cancel_reservation_fixture'")
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_cancel_reservation_fixture','platform_abandoned_fixture')")
     assert result.returncode == 0 and result.stdout.strip() == '0', 'Cancellation fixture role survived rollback'
     print('PASS: irreversible unbound and bound reservation cancellation, exact audit retry, expired/staged boundaries and scoped privileges')
+    print('PASS: abandoned reservation observation leases, exact scope and delayed create without adoption')
 
 
 def verified_provider_staging_checks():
@@ -452,6 +453,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'administrator_revocation_worker'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=39")
     assert result.returncode == 0 and result.stdout.strip() == 'expired_enablement_reconciliation'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=40")
+    assert result.returncode == 0 and result.stdout.strip() == 'abandoned_reservation_observation'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
