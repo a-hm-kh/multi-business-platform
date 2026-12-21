@@ -52,6 +52,11 @@ internal sealed class ProviderTokenIntrospection : IDisposable
         => administrative ? Task.FromResult(ProviderTokenState.Inactive)
             : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId, null, cancellationToken);
 
+    internal Task<ProviderTokenState> CheckOwnerAsync(string token, VerifiedExternalIdentity identity,
+        CancellationToken cancellationToken)
+        => administrative ? Task.FromResult(ProviderTokenState.Inactive)
+            : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId, identity.AuthenticatedAt, cancellationToken);
+
     internal Task<ProviderTokenState> CheckAdministratorAsync(string token, VerifiedPlatformAdministratorIdentity identity,
         CancellationToken cancellationToken)
         => !administrative ? Task.FromResult(ProviderTokenState.Inactive)
@@ -102,7 +107,7 @@ internal sealed class ProviderTokenIntrospection : IDisposable
                 (originalAuth is { } auth &&
                     (!payload.TryGetProperty("auth_time", out var instant) || instant.ValueKind != JsonValueKind.Number ||
                      !instant.TryGetInt64(out var seconds) || seconds != auth.ToUnixTimeSeconds() ||
-                     !Matches("acr", PlatformAdministratorAuthentication.MfaAcr))))
+                     !Matches("acr", administrative ? PlatformAdministratorAuthentication.MfaAcr : CustomerBearerAuthentication.EnrollmentMfaAcr))))
                 return ProviderTokenState.Unavailable;
             return ProviderTokenState.Active;
 

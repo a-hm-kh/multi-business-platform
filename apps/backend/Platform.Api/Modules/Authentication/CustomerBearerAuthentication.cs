@@ -108,6 +108,17 @@ public static class CustomerBearerAuthentication
         return new(issuer, subject, session, authenticatedAt);
     }
 
+    // Mandatory owner sign-in assurance lasts only within the original
+    // authentication window. Recent enrollment step-up remains separate.
+    internal static bool HasOwnerMfa(ClaimsPrincipal principal, DateTimeOffset now)
+    {
+        var identity = GetVerifiedIdentity(principal);
+        return identity is not null &&
+            TryRead(principal, "acr", out var acr) &&
+            string.Equals(acr, EnrollmentMfaAcr, StringComparison.Ordinal) &&
+            CustomerAuthenticationWindow.AllowsSession(identity.AuthenticatedAt, now);
+    }
+
     // A signed assurance claim is not an organization grant. This development
     // gate also bounds the age of the original authentication, not token refresh.
     internal static bool HasEnrollmentMfa(ClaimsPrincipal principal, DateTimeOffset now)

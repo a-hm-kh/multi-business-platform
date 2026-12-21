@@ -51,6 +51,10 @@ internal sealed class CustomerSessionResolver(ControlDbContext db, TimeProvider 
         var s = context.session;
         var m = context.membership;
         var o = context.organization;
+        if (a.OwnerMfaRequiredSince is { } ownerSince &&
+            (!s.OwnerMfaVerified || external.AuthenticatedAt <= ownerSince ||
+             !CustomerBearerAuthentication.HasOwnerMfa(principal, clock.GetUtcNow())))
+            return null;
         if (!CustomerAccessPolicy.AllowsOrganization(
                 new(a.Id, a.IsActive),
                 new(s.Id, s.AccountId, s.OrganizationId, SessionAudience.Customer, s.IssuedAt, s.ExpiresAt, s.RevokedAt),
