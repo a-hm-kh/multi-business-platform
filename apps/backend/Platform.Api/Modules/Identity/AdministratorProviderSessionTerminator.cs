@@ -35,9 +35,12 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
 
     internal async Task<bool> TerminateAsync(AdministratorRevocationTarget target, CancellationToken ct)
     {
-        LastOutcome = "invalid-target";
-        if (target.Issuer != Authority || !Guid.TryParseExact(target.Subject, "D", out var subject) || subject == Guid.Empty ||
-            !Guid.TryParseExact(target.SessionId, "D", out var sid) || sid == Guid.Empty) return false;
+        LastOutcome = "invalid-issuer";
+        if (target.Issuer != Authority) return false;
+        LastOutcome = "invalid-subject";
+        if (!Guid.TryParseExact(target.Subject, "D", out var subject) || subject == Guid.Empty) return false;
+        LastOutcome = "invalid-session-id";
+        if (!SafeSessionId(target.SessionId)) return false;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
         try
@@ -75,7 +78,7 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
                 var ids = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var row in doc.RootElement.EnumerateArray())
                 {
-                    if (!Read(row, "id", out var id) || !Guid.TryParseExact(id, "D", out _) ||
+                    if (!Read(row, "id", out var id) || !SafeSessionId(id) ||
                         !Read(row, "userId", out var owner) || owner != target.Subject || !ids.Add(id))
                         return null;
                 }
@@ -85,7 +88,7 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
             if (before is null) return false;
             if (!before.Contains(target.SessionId)) { LastOutcome = "already-absent"; return true; }
             LastOutcome = "delete-request";
-            using var terminate = Request(HttpMethod.Delete, "/sessions/" + sid.ToString("D"));
+            using var terminate = Request(HttpMethod.Delete, "/sessions/" + Uri.EscapeDataString(target.SessionId));
             using var deleted = await http.SendAsync(terminate, timeout.Token);
             LastOutcome = "delete-http-" + (int)deleted.StatusCode;
             if (deleted.StatusCode is not (HttpStatusCode.NoContent or HttpStatusCode.NotFound)) return false;
@@ -97,6 +100,14 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException)
         { return false; }
     }
+
+    // OIDC sid is an opaque string, not a UUID. Keycloak may use compact
+    // URL-safe session IDs. Preserve the exact case and value; prohibit
+    // separators, percent escapes, control characters and dot segments.
+    private static bool SafeSessionId(string value) =>
+        value.Length is >= 1 and <= 512 &&
+        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') &&
+        (!Guid.TryParseExact(value, "D", out var uuid) || uuid != Guid.Empty);
 
     private static bool Read(JsonElement row, string key, out string value)
     {

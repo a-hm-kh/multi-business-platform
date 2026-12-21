@@ -19,6 +19,10 @@ public sealed class AdministratorProviderSessionTerminatorTests
 
     [Theory]
     [InlineData("matching", true, 4)]
+    [InlineData("opaque-session", true, 4)]
+    [InlineData("unsafe-session", false, 0)]
+    [InlineData("encoded-session", false, 0)]
+    [InlineData("unsafe-list-id", false, 2)]
     [InlineData("already-absent", true, 2)]
     [InlineData("wrong-realm", false, 0)]
     [InlineData("wrong-owner", false, 2)]
@@ -28,8 +32,14 @@ public sealed class AdministratorProviderSessionTerminatorTests
     public async Task OnlyExactTargetIsTerminatedAndAbsenceReadBack(string variant, bool expected, int calls)
     {
         var subject = Guid.NewGuid().ToString("D");
-        var sid = Guid.NewGuid().ToString("D");
-        var peer = Guid.NewGuid().ToString("D");
+        var sid = variant switch
+        {
+            "opaque-session" => "AbC_9-Xyz0123456789",
+            "unsafe-session" => "../other",
+            "encoded-session" => "abc%2Fother",
+            _ => Guid.NewGuid().ToString("D")
+        };
+        var peer = variant == "unsafe-list-id" ? "bad/id" : "Another_Opaque-Session";
         var count = 0;
         using var provider = new AdministratorProviderSessionTerminator(Issuer, new string('a',64), new Handler(request =>
         {
