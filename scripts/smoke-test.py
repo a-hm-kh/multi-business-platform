@@ -502,6 +502,7 @@ def administrator_session_checks():
     result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_recovery_fixture','platform_notification_fixture','platform_recovery_start_fixture')")
     assert result.returncode == 0 and result.stdout.strip() == '0'
     print('PASS: scoped administrative recovery, credential cutoff, immutable contact, security audit and notification lease')
+    print('PASS: privileged recovery blocks missing MFA, completing tokens and ordinary owner issuance; fresh deadline and audit')
 
 
 def main():

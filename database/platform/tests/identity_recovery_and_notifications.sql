@@ -115,4 +115,84 @@ BEGIN
  THEN RAISE EXCEPTION 'Notification delivery audit failed'; END IF;
 END
 $test$;
+
+-- Separate privileged recovery cases: no MFA downgrade, same deadline, no
+-- self-recovery through the scoped operator capability. Synthetic SQL evidence
+-- is not a substitute for real provider MFA/action-link acceptance.
+DO $privileged$
+DECLARE business text:='http://127.0.0.1:5081/realms/business';
+ admin text:='http://127.0.0.1:5081/realms/platform-admin';
+ org uuid:=gen_random_uuid(); owner_id uuid:=gen_random_uuid();
+ operator_grant uuid; target_grant uuid; operator_session uuid; owner_session uuid; admin_session uuid;
+ owner_case uuid:=gen_random_uuid(); admin_case uuid:=gen_random_uuid();
+ owner_credential uuid:=gen_random_uuid(); admin_credential uuid:=gen_random_uuid();
+ auth timestamptz; created timestamptz; fresh timestamptz;
+BEGIN
+ INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
+ VALUES(org,'Privileged recovery fixture','restaurant','active','EUR','UTC','en');
+ INSERT INTO control.identity_accounts(id,organization_id,is_active,owner_mfa_required_since)
+ VALUES(owner_id,org,true,clock_timestamp());
+ INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(owner_id,org,true);
+ INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(business,'recover-privileged-owner',owner_id,true);
+ INSERT INTO control.platform_administrator_grants(issuer,subject,is_active)
+ VALUES(admin,'recover-privileged-operator',true) RETURNING id INTO operator_grant;
+ INSERT INTO control.platform_administrator_grants(issuer,subject,is_active)
+ VALUES(admin,'recover-privileged-admin',true) RETURNING id INTO target_grant;
+ INSERT INTO control.platform_recovery_operator_grants(grant_id,scope_id)
+ VALUES(operator_grant,org),(operator_grant,'00000000-0000-0000-0000-000000000000');
+ PERFORM pg_sleep(1.1);
+ auth:=date_trunc('second',clock_timestamp());
+ operator_session:=control.issue_platform_administrator_session(admin,'recover-privileged-operator','operator',auth);
+ admin_session:=control.issue_platform_administrator_session(admin,'recover-privileged-admin','old',auth);
+ owner_session:=control.issue_owner_customer_session(business,'recover-privileged-owner','old',org,auth);
+ IF operator_session IS NULL OR admin_session IS NULL OR owner_session IS NULL
+ THEN RAISE EXCEPTION 'Privileged recovery session setup failed'; END IF;
+ IF NOT control.record_initial_verified_security_contact(business,'recover-privileged-owner','owner@example.invalid',gen_random_uuid())
+ OR NOT control.record_initial_verified_security_contact(admin,'recover-privileged-admin','admin@example.invalid',gen_random_uuid())
+ OR NOT control.record_initial_verified_security_contact(admin,'recover-privileged-operator','operator@example.invalid',gen_random_uuid())
+ THEN RAISE EXCEPTION 'Privileged contact setup failed'; END IF;
+ SET LOCAL ROLE platform_recovery_start_fixture;
+ IF control.begin_verified_identity_recovery(gen_random_uuid(),admin,'recover-privileged-operator','operator',auth,admin,'recover-privileged-operator','operator@example.invalid',gen_random_uuid())
+ OR NOT control.begin_verified_identity_recovery(owner_case,admin,'recover-privileged-operator','operator',auth,business,'recover-privileged-owner','owner@example.invalid',owner_credential)
+ OR NOT control.begin_verified_identity_recovery(admin_case,admin,'recover-privileged-operator','operator',auth,admin,'recover-privileged-admin','admin@example.invalid',admin_credential)
+ THEN RAISE EXCEPTION 'Privileged recovery scope or self-recovery denial failed'; END IF;
+ RESET ROLE;
+ IF NOT EXISTS(SELECT 1 FROM control.customer_sessions WHERE id=owner_session AND revoked_at IS NOT NULL)
+ OR NOT EXISTS(SELECT 1 FROM control.platform_administrator_sessions WHERE id=admin_session AND revoked_at IS NOT NULL)
+ OR control.resolve_platform_administrator_session(admin,'recover-privileged-operator','operator',auth) IS DISTINCT FROM operator_session
+ THEN RAISE EXCEPTION 'Privileged revocation or operator preservation failed'; END IF;
+ PERFORM 1 FROM control.claim_identity_recovery_dispatch(owner_case);
+ IF NOT FOUND THEN RAISE EXCEPTION 'Owner dispatch claim failed'; END IF;
+ PERFORM 1 FROM control.claim_identity_recovery_dispatch(admin_case);
+ IF NOT FOUND THEN RAISE EXCEPTION 'Admin dispatch claim failed'; END IF;
+ created:=clock_timestamp();
+ PERFORM pg_sleep(1.1);
+ fresh:=date_trunc('second',clock_timestamp());
+ IF control.issue_owner_customer_session(business,'recover-privileged-owner','pending',org,fresh) IS NOT NULL
+ OR control.issue_platform_administrator_session(admin,'recover-privileged-admin','pending',fresh) IS NOT NULL
+ THEN RAISE EXCEPTION 'Pending privileged recovery permitted session'; END IF;
+ IF control.complete_identity_recovery(owner_case,business,'recover-privileged-owner',fresh,false,'owner@example.invalid',owner_credential,created)
+ OR control.complete_identity_recovery(admin_case,admin,'recover-privileged-admin',fresh,false,'admin@example.invalid',admin_credential,created)
+ OR control.complete_identity_recovery(owner_case,business,'recover-privileged-owner',fresh,NULL,'owner@example.invalid',owner_credential,created)
+ OR control.complete_identity_recovery(admin_case,admin,'recover-privileged-admin',fresh,NULL,'admin@example.invalid',admin_credential,created)
+ THEN RAISE EXCEPTION 'Privileged recovery bypassed mandatory MFA'; END IF;
+ IF NOT control.complete_identity_recovery(owner_case,business,'recover-privileged-owner',fresh,true,'owner@example.invalid',owner_credential,created)
+ OR NOT control.complete_identity_recovery(admin_case,admin,'recover-privileged-admin',fresh,true,'admin@example.invalid',admin_credential,created)
+ THEN RAISE EXCEPTION 'Privileged MFA completion failed'; END IF;
+ IF control.issue_owner_customer_session(business,'recover-privileged-owner','completion',org,fresh) IS NOT NULL
+ OR control.issue_platform_administrator_session(admin,'recover-privileged-admin','completion',fresh) IS NOT NULL
+ THEN RAISE EXCEPTION 'Completing privileged token permitted session'; END IF;
+ PERFORM pg_sleep(1.1);
+ fresh:=date_trunc('second',clock_timestamp());
+ IF control.issue_customer_session(business,'recover-privileged-owner','ordinary-bypass',org,fresh) IS NOT NULL
+ THEN RAISE EXCEPTION 'Recovered owner allowed ordinary issuance'; END IF;
+ owner_session:=control.issue_owner_customer_session(business,'recover-privileged-owner','fresh',org,fresh);
+ admin_session:=control.issue_platform_administrator_session(admin,'recover-privileged-admin','fresh',fresh);
+ IF owner_session IS NULL OR admin_session IS NULL
+ OR NOT EXISTS(SELECT 1 FROM control.customer_sessions WHERE id=owner_session AND owner_mfa_verified AND expires_at=authenticated_at+interval '12 hours')
+ OR NOT EXISTS(SELECT 1 FROM control.platform_administrator_sessions WHERE id=admin_session AND expires_at=authenticated_at+interval '12 hours')
+ OR (SELECT count(*) FROM control.identity_security_audit WHERE subject IN ('recover-privileged-owner','recover-privileged-admin') AND kind IN ('recovery_started','recovery_completed'))<>4
+ THEN RAISE EXCEPTION 'Privileged recovery fresh session or audit evidence failed'; END IF;
+END
+$privileged$;
 ROLLBACK;

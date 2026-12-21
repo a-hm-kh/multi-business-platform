@@ -161,3 +161,5 @@ Full actual recovery link redemption and fresh-login acceptance submitted with r
 Bootstrap fix and 0036 schema accepted by both CI runs for each exact head; 267 unit cases and 40 smoke markers. Job 156721315403 confirms 169 live markers including actual recovery email and SMTP failure/retry. Submitted 0037 scoped recovery start preflight/commit boundary, separate runtime and regression tests; full redemption head live runs still pending. No new test pass claim for 0037.
 
 Full redemption head 7502e7fb923e263096568f2f6702038b9e67f5b6 failed both live jobs at /wrong-org HTTP 200 expected 403 before redemption. Explicit async route result delegates added; unchanged negative expectations and exact state assertions retained. CI pending.
+
+Submitted privileged recovery SQL regression for both owner/admin, including explicit false/null MFA denial, reauthentication cutoff and exact deadline. Not actual provider recovery; new CI pending.
