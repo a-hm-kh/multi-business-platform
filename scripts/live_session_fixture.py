@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None, recovery_owner=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None, recovery_owner=False, recovery_admin=None):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -108,6 +108,84 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if recovery_admin is not None:
+                email, operator_subject = recovery_admin
+                if not issuer.endswith('/realms/platform-admin') or subject == operator_subject:
+                    raise RuntimeError('Invalid administrator recovery fixture scope')
+                recovery = str(uuid.uuid4())
+                roles = {
+                    'platform_admin_session_runtime': (
+                        'PROBE_ADMIN_SESSION_CONNECTION',
+                        'control.issue_platform_administrator_session(text,text,text,timestamptz),'
+                        'control.resolve_platform_administrator_session(text,text,text,timestamptz)'),
+                    'platform_recovery_start_runtime': (
+                        'PROBE_RECOVERY_START_CONNECTION',
+                        'control.resolve_recovery_start_target(text,text,text,timestamptz,text,text),'
+                        'control.begin_verified_identity_recovery(uuid,text,text,text,timestamptz,text,text,text,uuid)'),
+                    'platform_recovery_dispatch_runtime': (
+                        'PROBE_RECOVERY_DISPATCH_CONNECTION',
+                        'control.claim_next_identity_recovery_dispatch(text),control.observe_identity_recovery_dispatch(uuid,text,text)'),
+                    'platform_recovery_completion_runtime': (
+                        'PROBE_RECOVERY_COMPLETION_CONNECTION',
+                        'control.complete_identity_recovery(uuid,text,text,timestamptz,boolean,text,uuid,timestamptz)'),
+                }
+                statements = ['BEGIN;']
+                for role, (key, functions) in roles.items():
+                    secret = secrets.token_hex(32)
+                    statements.extend([
+                        f"CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{secret}';",
+                        f'GRANT CONNECT ON DATABASE platform_control TO {role};',
+                        f'GRANT USAGE ON SCHEMA control TO {role};',
+                        f'GRANT EXECUTE ON FUNCTION {functions} TO {role};'])
+                    config[key] = (f'Host=127.0.0.1;Port={port};Database=platform_control;'
+                                   f'Username={role};Password={secret};SSL Mode=Disable')
+                statements.append('COMMIT;')
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text='\n'.join(statements))
+                # Trusted fixture grant/contact only. Both real local MFA
+                # sessions and recovery start must use verified HTTP adapters.
+                evidence = sql("""BEGIN;
+INSERT INTO control.platform_administrator_grants(issuer,subject,is_active)
+ VALUES(:'issuer',:'subject',true),(:'issuer',:'operator',true);
+INSERT INTO control.platform_recovery_operator_grants(grant_id,scope_id)
+ SELECT id,'00000000-0000-0000-0000-000000000000'::uuid FROM control.platform_administrator_grants
+ WHERE issuer=:'issuer' AND subject=:'operator';
+SELECT control.record_initial_verified_security_contact(:'issuer',:'subject',:'email',gen_random_uuid());
+COMMIT;""", '-v', 'operator=' + operator_subject, '-v', 'email=' + email)
+                if evidence != 't':
+                    raise RuntimeError('Administrator recovery grant or contact fixture failed')
+                config['PROBE_RECOVERY_ID'] = recovery
+                config['PROBE_RECOVERY_SUBJECT'] = subject
+                config['PROBE_OPERATOR_SUBJECT'] = operator_subject
+                def state():
+                    return sql("""SELECT
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_started_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_observed_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE completed_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions s JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+ WHERE g.issuer=:'issuer' AND g.subject=:'subject' AND s.revoked_at IS NULL);""")
+                yield config, state
+                if state() != '1|1|1|1':
+                    raise RuntimeError('Administrator recovery final state mismatch')
+                exact = sql("""SELECT
+ (SELECT count(*) FROM control.identity_recovery_cases r JOIN control.platform_administrator_sessions actor ON actor.id=r.actor_session_id
+ JOIN control.platform_administrator_grants g ON g.id=actor.grant_id
+ WHERE r.id=:'recovery' AND r.issuer=:'issuer' AND r.subject=:'subject' AND g.subject=:'operator'
+ AND r.scope_id='00000000-0000-0000-0000-000000000000' AND actor.revoked_at IS NULL
+ AND r.credential_observed_created_at>r.dispatch_started_at AND r.credential_observed_created_at<r.completion_auth),
+ (SELECT count(*) FROM control.platform_administrator_sessions s JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+ WHERE g.issuer=:'issuer' AND g.subject=:'subject' AND s.revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions s JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+ WHERE g.issuer=:'issuer' AND g.subject=:'subject' AND s.revoked_at IS NULL
+ AND s.authenticated_at>g.credential_reauthenticate_after AND s.expires_at=s.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.identity_security_audit WHERE issuer=:'issuer' AND subject=:'subject'),
+ (SELECT count(*) FROM control.identity_security_notifications),
+ (SELECT count(*) FROM control.customer_sessions);""", '-v', 'recovery=' + recovery, '-v', 'operator=' + operator_subject)
+                if exact != '1|1|1|2|2|0':
+                    raise RuntimeError('Administrator recovery exact actor, cutoff, audit or realm isolation mismatch')
+                print('PASS: actual administrator recovery preserves independent operator, revokes prior target session and issues only fresh MFA session with exact deadline and notices', flush=True)
+                return
             if recovery_dispatch is not None:
                 baseline, email = recovery_dispatch
                 seed()

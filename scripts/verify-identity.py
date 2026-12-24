@@ -183,7 +183,14 @@ def main():
                            email=admin_user + '@example.invalid',
                            credentials=[{'type': 'password', 'value': admin_password, 'temporary': False}])
         admin_otp = configure_mfa_fixture(admin_fixture, admin_actor)
-        admin_fixture['users'] = [admin_actor]
+        recovery_admin_subject = str(uuid.uuid4())
+        recovery_admin_user = 'recover-admin-fixture-' + uuid.uuid4().hex[:12]
+        recovery_admin_password = secrets.token_hex(32)
+        recovery_admin_actor = dict(fixture['users'][0], id=recovery_admin_subject, username=recovery_admin_user,
+                                    email=recovery_admin_user + '@example.invalid',
+                                    credentials=[{'type': 'password', 'value': recovery_admin_password, 'temporary': False}])
+        recovery_admin_otp = add_fixture_otp(recovery_admin_actor)
+        admin_fixture['users'] = [admin_actor, recovery_admin_actor]
         admin_native = admin_fixture['clients'][0]
         require(admin_native['enabled'] is False, 'Checked-in admin client must remain disabled')
         admin_native['attributes']['backchannel.logout.url'] = 'http://logout-receiver:8080/admin-backchannel'
@@ -244,7 +251,7 @@ def main():
             if check and result.returncode:
                 error = result.stderr
                 for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret,
-                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp, admin_introspection_secret, owner_password, owner_otp]:
+                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp, admin_introspection_secret, owner_password, owner_otp, recovery_admin_password, recovery_admin_otp]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -362,6 +369,11 @@ def main():
             verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
                                      owner_user, owner_password, owner_subject, 'http://' + mail_address, introspection_secret,
                                      owner_otp=owner_otp, existing_secret=recovery_secret)
+            from administrator_recovery_fixture import verify_administrator_recovery
+            verify_administrator_recovery(base, ROOT, admin, passwords['IDENTITY_ADMIN_PASSWORD'],
+                                          recovery_admin_user, recovery_admin_password, recovery_admin_subject, recovery_admin_otp,
+                                          'http://' + mail_address, admin_introspection_secret,
+                                          (admin_user, admin_password, admin_subject, admin_otp))
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')

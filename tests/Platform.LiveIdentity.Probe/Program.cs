@@ -31,6 +31,12 @@ if (args is ["admin-reconciliation"])
     return;
 }
 
+if (args is ["administrator-recovery"])
+{
+    await Platform.LiveIdentity.Probe.AdministratorRecoveryProbe.RunAsync();
+    return;
+}
+
 if (args is ["recovery-completion"])
 {
     await Platform.LiveIdentity.Probe.RecoveryCompletionProbe.RunAsync();

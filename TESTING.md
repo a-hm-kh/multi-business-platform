@@ -185,3 +185,5 @@ Exact c2fe719725c874e75fd4096786bd945c10de24bd builds passed 301/44; live pendin
 Verified both c2fe719 workflows (301/44/177); 8700b257 run 50802785728 passed 301/45/178 and second build passed 301/45. Submitted 0042 automatic suspension lease/ACL/legacy bypass regression and actual provider disable through separate maintenance process after outage/restart. New CI pending.
 
 24 December: exact e3d72250e9c6b3d7d7a92d755be4cab2cd89d658 both runs verified 305/46/180. Submitted actual owner recovery including prior MFA issuance and revocation, provider action link, missing MFA denial, ordinary issuance denial, new fresh MFA session and exact deadline/notices. Synthetic recovery operator/contact seed remains. New CI pending.
+
+24 December: 8769c86b5da882e6f4a8d1aba835d80dcf8f6ea7 both builds verified 305/46; owner live pending at preparation. Submitted actual separate admin recovery target and independent MFA operator, verified HTTP start, scoped grants, SMTP redemption, old password denial, minimum MFA and fresh session/audit checks; new CI pending.
