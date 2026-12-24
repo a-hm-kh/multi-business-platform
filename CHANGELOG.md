@@ -125,3 +125,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Added initial recovery contact proof prerequisite (0043): preapproved destination, one-shot SMTP challenge, exact fresh local session and required MFA; no contact replacement or production route. New tests pending.
 
 - Submitted live initial contact proof acceptance with actual SMTP, exact signed session and independent same-email subject isolation; candidate approval remains fixture-only.
+
+- Added separate development-only initial contact approval boundary (0044) with explicit scoped grant, actor-session evidence, exact provider profile readback and replay isolation. No production authorization; live acceptance pending.
