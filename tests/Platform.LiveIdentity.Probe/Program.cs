@@ -9,6 +9,85 @@ using Platform.Api.Infrastructure;
 using Platform.Api.Foundation;
 using Microsoft.EntityFrameworkCore;
 
+if (args is ["abandoned-reservation"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing abandoned reservation fixture configuration.");
+    using var provider = new ProviderEnrollmentProvisioner(Required("PROBE_AUTHORITY"), Required("PROBE_PROVISIONING_SECRET"));
+    var worker = new AbandonedReservationObserver(Required("PROBE_ABANDONED_CONNECTION"), provider);
+    Console.WriteLine(await worker.RunOnceAsync(CancellationToken.None));
+    return;
+}
+
+if (args is ["admin-reconciliation"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing admin reconciliation fixture configuration.");
+    using var provider = new AdministratorProviderSessionTerminator(Required("PROBE_AUTHORITY"), Required("PROBE_ADMIN_RECONCILIATION_SECRET"));
+    var worker = new AdministratorRevocationWorker(Required("PROBE_ADMIN_RECONCILIATION_CONNECTION"), provider);
+    var outcome = await worker.RunOnceAsync(CancellationToken.None);
+    Console.WriteLine(outcome);
+    if (outcome == AdministratorRevocationWorkOutcome.Pending) Console.Error.WriteLine("ADMIN_RECONCILIATION_STAGE:" + worker.LastOutcome);
+    return;
+}
+
+if (args is ["administrator-recovery"])
+{
+    await Platform.LiveIdentity.Probe.AdministratorRecoveryProbe.RunAsync();
+    return;
+}
+
+if (args is ["recovery-completion"])
+{
+    await Platform.LiveIdentity.Probe.RecoveryCompletionProbe.RunAsync();
+    return;
+}
+
+if (args is ["recovery-dispatch"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing recovery fixture configuration.");
+    using var provider = new ProviderRecoveryDispatcher(Required("PROBE_AUTHORITY"), Required("PROBE_RECOVERY_PROVIDER_SECRET"));
+    var worker = new IdentityRecoveryDispatchWorker(Required("PROBE_RECOVERY_DISPATCH_CONNECTION"), provider);
+    Console.WriteLine(await worker.RunOnceAsync(Guid.Parse(Required("PROBE_RECOVERY_ID")), CancellationToken.None));
+    return;
+}
+
+if (args is ["initial-contact-proof"])
+{
+    await Platform.LiveIdentity.Probe.InitialContactProofProbe.RunAsync();
+    return;
+}
+
+if (args is ["security-notification"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing notification fixture configuration.");
+    var mail = new SecurityMailTransport("127.0.0.1", int.Parse(Required("PROBE_MAIL_PORT")),
+        "security@example.invalid", null, null, disposableLoopback: true);
+    var worker = new IdentityNotificationWorker(Required("PROBE_NOTIFICATION_CONNECTION"), mail);
+    Console.WriteLine(await worker.RunOnceAsync(CancellationToken.None));
+    return;
+}
+
+if (args is ["native-refresh"])
+{
+    await Platform.LiveIdentity.Probe.NativeRefreshProbe.RunAsync();
+    return;
+}
+
+if (args is ["owner-identity"])
+{
+    await Platform.LiveIdentity.Probe.OwnerIdentityProbe.RunAsync();
+    return;
+}
+
+if (args is ["administrator-identity"])
+{
+    await Platform.LiveIdentity.Probe.AdministratorIdentityProbe.RunAsync();
+    return;
+}
+
 if (args is ["provision-coordinator"])
 {
     await Platform.LiveIdentity.Probe.ProvisioningCoordinatorProbe.RunAsync();
@@ -30,6 +109,12 @@ if (args is ["enrollment"])
 if (args is ["backup-encrypt"] or ["backup-decrypt"])
 {
     await Platform.LiveIdentity.Probe.BackupEnvelopeProbe.RunAsync(args[0] == "backup-encrypt");
+    return;
+}
+
+if (args is ["administrator-logout"] or ["administrator-logout-unavailable"])
+{
+    await Platform.LiveIdentity.Probe.LogoutProbe.RunAsync(args[0] == "administrator-logout-unavailable", administrator: true);
     return;
 }
 

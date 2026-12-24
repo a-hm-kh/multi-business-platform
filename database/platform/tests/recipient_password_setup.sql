@@ -21,8 +21,8 @@ BEGIN
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'actor',actor,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,org);
  INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES(actor,org);
- v_session:=control.issue_customer_session(iss,'actor','device',org);
- IF v_session IS NULL OR control.issue_customer_session(iss,'actor','other-device',org) IS NULL
+ v_session:=control.issue_customer_session(iss,'actor','device',org, date_trunc('second',transaction_timestamp()));
+ IF v_session IS NULL OR control.issue_customer_session(iss,'actor','other-device',org, date_trunc('second',transaction_timestamp())) IS NULL
  THEN RAISE EXCEPTION 'Missing actor sessions'; END IF;
  nonce:=control.reserve_provider_enrollment(req,org,iss,'actor','device');
  nonce2:=control.reserve_provider_enrollment(stranded,org,iss,'actor','device');
@@ -48,10 +48,10 @@ BEGIN
  INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(verifier,org,true);
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'verifier',verifier,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(verifier,org);
- verifier_session:=control.issue_customer_session(iss,'verifier','device',org);
+ verifier_session:=control.issue_customer_session(iss,'verifier','device',org, date_trunc('second',transaction_timestamp()));
  IF verifier_session IS NULL THEN RAISE EXCEPTION 'Missing verifier session'; END IF;
  INSERT INTO control.enrollment_handoff_verifier_grants(account_id,organization_id) VALUES(verifier,org),(actor,org);
- IF control.issue_customer_session(iss,'verifier','second-device',org) IS NULL THEN RAISE EXCEPTION 'Missing second verifier session'; END IF;
+ IF control.issue_customer_session(iss,'verifier','second-device',org, date_trunc('second',transaction_timestamp())) IS NULL THEN RAISE EXCEPTION 'Missing second verifier session'; END IF;
  IF control.resolve_recipient_password_nonce(req,org,iss,'verifier','device') IS NOT NULL
  OR control.begin_recipient_password_setup(req,org,iss,'verifier','device',nonce,v_subject,v_credential)
  THEN RAISE EXCEPTION 'Unattested recipient setup accepted'; END IF;
@@ -91,7 +91,7 @@ BEGIN
  WHERE request_id=req AND started_at=started_time AND observed_at=evidence_time AND started_session_id=verifier_session
  AND provider_credential_id=v_credential)
  OR control.activate_customer_enrollment(req,org,iss,'actor','device')
- OR control.issue_customer_session(iss,v_subject::text,'target-device',org) IS NOT NULL
+ OR control.issue_customer_session(iss,v_subject::text,'target-device',org, date_trunc('second',transaction_timestamp())) IS NOT NULL
  OR EXISTS(SELECT 1 FROM control.identity_accounts WHERE id=v_account AND is_active)
  THEN RAISE EXCEPTION 'Recipient setup audit or inactive boundary failed'; END IF;
  DELETE FROM control.enrollment_handoff_verifier_grants WHERE account_id=verifier AND organization_id=org;

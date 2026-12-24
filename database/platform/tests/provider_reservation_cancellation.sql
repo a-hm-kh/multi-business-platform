@@ -2,6 +2,10 @@
 BEGIN;
 CREATE ROLE platform_cancel_reservation_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 GRANT USAGE ON SCHEMA control TO platform_cancel_reservation_fixture;
+CREATE ROLE platform_abandoned_fixture NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA control TO platform_abandoned_fixture;
+GRANT EXECUTE ON FUNCTION control.claim_abandoned_reservation(text),
+ control.observe_abandoned_reservation(uuid,uuid,text,uuid,uuid,text,uuid) TO platform_abandoned_fixture;
 GRANT EXECUTE ON FUNCTION control.cancel_provider_enrollment(uuid,uuid,text,text,text) TO platform_cancel_reservation_fixture;
 DO $test$
 DECLARE
@@ -11,7 +15,8 @@ DECLARE
  expired uuid:=gen_random_uuid(); legacy uuid:=gen_random_uuid();
  nonce uuid; bound_nonce uuid; staged_nonce uuid; expired_nonce uuid:=gen_random_uuid();
  actor_session uuid; second_session uuid; v_bound_subject uuid:=gen_random_uuid(); staged_subject uuid:=gen_random_uuid();
- cancelled_time timestamptz; iss text:='https://cancel-reservation.invalid';
+ cancelled_time timestamptz; iss text:='https://cancel-reservation.invalid/realms/business';
+ claimed record; late_subject uuid:=gen_random_uuid();
 BEGIN
  INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
  VALUES(org,'Cancel fixture','restaurant','active','USD','UTC','en'),
@@ -20,8 +25,8 @@ BEGIN
  INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(actor,org,true),(other_actor,org,true);
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'actor',actor,true),(iss,'other',other_actor,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,org),(other_actor,org);
- actor_session:=control.issue_customer_session(iss,'actor','device',org);
- second_session:=control.issue_customer_session(iss,'other','device',org);
+ actor_session:=control.issue_customer_session(iss,'actor','device',org, date_trunc('second',transaction_timestamp()));
+ second_session:=control.issue_customer_session(iss,'other','device',org, date_trunc('second',transaction_timestamp()));
  IF actor_session IS NULL OR second_session IS NULL THEN RAISE EXCEPTION 'Missing fixture actor session'; END IF;
  nonce:=control.reserve_provider_enrollment(req,org,iss,'actor','device');
  bound_nonce:=control.reserve_provider_enrollment(bound_req,org,iss,'actor','device');
@@ -89,6 +94,49 @@ BEGIN
  IF control.cancel_provider_enrollment(req,org,iss,'other','device') IS NOT NULL
  THEN RAISE EXCEPTION 'Revoked session accepted on cancellation retry'; END IF;
  RESET ROLE;
+ IF has_table_privilege('platform_abandoned_fixture','control.abandoned_reservation_targets','SELECT')
+ OR has_function_privilege('platform_abandoned_fixture','control.bind_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE')
+ OR has_function_privilege('platform_runtime','control.claim_abandoned_reservation(text)','EXECUTE')
+ THEN RAISE EXCEPTION 'Abandoned reservation privilege boundary failed'; END IF;
+ SET LOCAL ROLE platform_abandoned_fixture;
+ IF EXISTS(SELECT 1 FROM control.claim_abandoned_reservation(replace(iss,'business','platform-admin')))
+ THEN RAISE EXCEPTION 'Wrong realm abandonment claim'; END IF;
+ FOR n IN 1..3 LOOP
+  SELECT * INTO claimed FROM control.claim_abandoned_reservation(iss);
+  IF claimed.request_id IS NULL OR claimed.request_id NOT IN (expired,req,bound_req)
+  OR claimed.organization_id IS DISTINCT FROM org THEN RAISE EXCEPTION 'Unexpected abandonment claim'; END IF;
+  IF control.observe_abandoned_reservation(claimed.request_id,gen_random_uuid(),iss,org,claimed.ownership_nonce,'missing',NULL)
+  OR control.observe_abandoned_reservation(claimed.request_id,claimed.lease_id,iss,other_org,claimed.ownership_nonce,'missing',NULL)
+  THEN RAISE EXCEPTION 'Wrong abandonment lease or scope accepted'; END IF;
+  IF claimed.request_id=bound_req THEN
+   IF claimed.provider_subject IS DISTINCT FROM v_bound_subject
+   OR control.observe_abandoned_reservation(claimed.request_id,claimed.lease_id,iss,org,claimed.ownership_nonce,'disabled',late_subject)
+   THEN RAISE EXCEPTION 'Wrong bound subject accepted'; END IF;
+   IF NOT control.observe_abandoned_reservation(claimed.request_id,claimed.lease_id,iss,org,claimed.ownership_nonce,'disabled',v_bound_subject)
+   THEN RAISE EXCEPTION 'Bound disabled observation failed'; END IF;
+  ELSE
+   IF claimed.provider_subject IS NOT NULL OR NOT control.observe_abandoned_reservation(claimed.request_id,claimed.lease_id,iss,org,claimed.ownership_nonce,'missing',NULL)
+   THEN RAISE EXCEPTION 'Unbound missing observation failed'; END IF;
+  END IF;
+ END LOOP;
+ IF EXISTS(SELECT 1 FROM control.claim_abandoned_reservation(iss))
+ THEN RAISE EXCEPTION 'Duplicate or staged abandonment claim'; END IF;
+ RESET ROLE;
+ IF (SELECT count(*) FROM control.abandoned_reservation_observations WHERE attempts=1 AND last_observed_at IS NOT NULL AND lease_id IS NULL)<>3
+ OR EXISTS(SELECT 1 FROM control.abandoned_reservation_observations WHERE request_id=staged_req)
+ THEN RAISE EXCEPTION 'Abandoned reservation observations missing'; END IF;
+ -- Simulate delayed creation after earlier absence. Never bind or activate it.
+ UPDATE control.abandoned_reservation_observations SET next_check_at=clock_timestamp()-interval '1 second' WHERE request_id=req;
+ SET LOCAL ROLE platform_abandoned_fixture;
+ SELECT * INTO claimed FROM control.claim_abandoned_reservation(iss);
+ IF claimed.request_id IS DISTINCT FROM req OR NOT control.observe_abandoned_reservation(req,claimed.lease_id,iss,org,nonce,'disabled',late_subject)
+ THEN RAISE EXCEPTION 'Delayed creation observation failed'; END IF;
+ RESET ROLE;
+ IF NOT EXISTS(SELECT 1 FROM control.abandoned_reservation_observations WHERE request_id=req AND attempts=2
+ AND last_result='disabled' AND observed_subject=late_subject)
+ OR EXISTS(SELECT 1 FROM control.approved_enrollments WHERE request_id=req)
+ OR EXISTS(SELECT 1 FROM control.provider_enrollment_reservations WHERE request_id=req AND provider_subject IS NOT NULL)
+ THEN RAISE EXCEPTION 'Observation incorrectly adopted late subject'; END IF;
 END
 $test$;
 ROLLBACK;

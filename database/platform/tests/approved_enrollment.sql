@@ -17,9 +17,9 @@ BEGIN
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,oa),(actor_b,ob);
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES
  (iss,'actor',actor,true),(iss,'actor_b',actor_b,true),(iss,'other_actor',other_actor,true);
- actor_session:=control.issue_customer_session(iss,'actor','approver-device',oa);
- actor_b_session:=control.issue_customer_session(iss,'actor_b','approver-device',ob);
- ungranted_session:=control.issue_customer_session(iss,'other_actor','approver-device',oa);
+ actor_session:=control.issue_customer_session(iss,'actor','approver-device',oa, date_trunc('second',transaction_timestamp()));
+ actor_b_session:=control.issue_customer_session(iss,'actor_b','approver-device',ob, date_trunc('second',transaction_timestamp()));
+ ungranted_session:=control.issue_customer_session(iss,'other_actor','approver-device',oa, date_trunc('second',transaction_timestamp()));
  IF actor_session IS NULL OR actor_b_session IS NULL OR ungranted_session IS NULL THEN RAISE EXCEPTION 'Approver session fixture failed'; END IF;
  INSERT INTO control.approved_enrollments(request_id,organization_id,approved_by,approved_at,expires_at,target_issuer,target_subject)
  VALUES(legacy_bound,oa,actor,clock_timestamp(),clock_timestamp()+interval '1 day',iss,'legacy-bound');
@@ -38,7 +38,7 @@ BEGIN
  OR has_table_privilege('platform_enrollment_writer','control.approved_enrollments','SELECT')
  OR has_table_privilege('platform_enrollment_writer','control.identity_accounts','INSERT')
  OR has_table_privilege('platform_enrollment_writer','control.external_identities','UPDATE')
- OR has_function_privilege('platform_enrollment_writer','control.issue_customer_session(text,text,text,uuid)','EXECUTE')
+ OR has_function_privilege('platform_enrollment_writer','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE')
  OR NOT has_function_privilege('platform_enrollment_writer','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE')
  THEN RAISE EXCEPTION 'Enrollment privilege isolation failed'; END IF;
  SET LOCAL ROLE platform_enrollment_writer;
@@ -115,10 +115,10 @@ BEGIN
  OR EXISTS (SELECT 1 FROM control.approved_enrollments WHERE request_id IN (duplicate_req,revoked_grant,suspended_req) AND account_id IS NOT NULL)
  OR NOT EXISTS (SELECT 1 FROM control.approved_enrollments WHERE request_id=cancelled AND cancelled_by=actor AND cancelled_session_id=actor_session AND cancelled_at IS NOT NULL)
  THEN RAISE EXCEPTION 'Inactive account or approval audit mismatch'; END IF;
- IF control.issue_customer_session(iss,'person-A','device',oa) IS NOT NULL
+ IF control.issue_customer_session(iss,'person-A','device',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL
  THEN RAISE EXCEPTION 'Staged account obtained a session'; END IF;
  -- Simulated elapsed time solely for the expiration boundary.
- actor_session:=control.issue_customer_session(iss,'actor','new-approver-device',oa);
+ actor_session:=control.issue_customer_session(iss,'actor','new-approver-device',oa, date_trunc('second',transaction_timestamp()));
  IF actor_session IS NULL THEN RAISE EXCEPTION 'New approver session missing'; END IF;
  INSERT INTO control.approved_enrollments(request_id,organization_id,approved_by,approved_at,expires_at,target_issuer,target_subject,approved_session_id)
  VALUES(expired,oa,actor,clock_timestamp()-interval '2 days',clock_timestamp()-interval '1 day',iss,'person-E',actor_session);

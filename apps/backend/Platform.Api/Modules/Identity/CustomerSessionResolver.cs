@@ -45,10 +45,16 @@ internal sealed class CustomerSessionResolver(ControlDbContext db, TimeProvider 
                              select new { account, session, membership, organization })
                             .SingleOrDefaultAsync(cancellationToken);
         if (context is null) return null;
+        if (context.session.AuthenticatedAt != external.AuthenticatedAt ||
+            !CustomerAuthenticationWindow.AllowsSession(external.AuthenticatedAt, clock.GetUtcNow())) return null;
         var a = context.account;
         var s = context.session;
         var m = context.membership;
         var o = context.organization;
+        if (a.OwnerMfaRequiredSince is { } ownerSince &&
+            (!s.OwnerMfaVerified || external.AuthenticatedAt <= ownerSince ||
+             !CustomerBearerAuthentication.HasOwnerMfa(principal, clock.GetUtcNow())))
+            return null;
         if (!CustomerAccessPolicy.AllowsOrganization(
                 new(a.Id, a.IsActive),
                 new(s.Id, s.AccountId, s.OrganizationId, SessionAudience.Customer, s.IssuedAt, s.ExpiresAt, s.RevokedAt),

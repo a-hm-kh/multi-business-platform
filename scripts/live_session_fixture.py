@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None, recovery_owner=False, recovery_admin=None, contact_proof=None):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -23,6 +23,9 @@ def control_fixture(root, issuer, subject, token, with_receipt_writer=False, wit
     if claims.get('iss') != issuer or claims.get('sub') != subject:
         raise RuntimeError('Unexpected fixture token identity')
     sid = claims.get('sid')
+    auth = claims.get('auth_time')
+    if type(auth) is not int or auth <= 0:
+        raise RuntimeError('Missing signed fixture authentication instant')
     if not isinstance(sid, str) or not sid or len(sid) > 512:
         raise RuntimeError('Missing fixture provider session')
     account, org, session, other_org = (str(uuid.uuid4()) for _ in range(4))
@@ -69,7 +72,7 @@ def control_fixture(root, issuer, subject, token, with_receipt_writer=False, wit
                 'export PGPASSWORD="$PLATFORM_MIGRATOR_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_migrator -d platform_control -v ON_ERROR_STOP=1 -Atq "$@"',
                 'sh', '-v', 'issuer=' + issuer, '-v', 'subject=' + subject, '-v', 'sid=' + sid,
                 '-v', 'account=' + account, '-v', 'org=' + org, '-v', 'session=' + session,
-                '-v', 'other_org=' + other_org, *values, input_text=statement)
+                '-v', 'other_org=' + other_org, '-v', 'auth=' + str(auth), *values, input_text=statement)
 
         def seed():
             sql("""
@@ -80,8 +83,8 @@ VALUES (:'org','Live fixture A','restaurant','active','USD','UTC','en'),
        (:'other_org','Live fixture B','restaurant','active','USD','UTC','en');
 INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES (:'account',:'org',true);
 INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES (:'issuer',:'subject',:'account',true);
-INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at)
-VALUES (:'session',:'account',:'org',now()-interval '1 minute',now()+interval '10 minutes');
+INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,authenticated_at)
+VALUES (:'session',:'account',:'org',clock_timestamp(),to_timestamp(:'auth'::double precision)+interval '12 hours',to_timestamp(:'auth'::double precision));
 INSERT INTO control.customer_session_bindings(issuer,subject,provider_session_id,account_id,session_id)
 VALUES (:'issuer',:'subject',:'sid',:'account',:'session');
 COMMIT;
@@ -105,6 +108,503 @@ COMMIT;
                 'PROBE_EXPECTED_ACCOUNT': account, 'PROBE_EXPECTED_ORGANIZATION': org,
                 'PROBE_EXPECTED_SESSION': session, 'PROBE_OTHER_ORGANIZATION': other_org,
             }
+            if recovery_admin is not None:
+                email, operator_subject = recovery_admin
+                if not issuer.endswith('/realms/platform-admin') or subject == operator_subject:
+                    raise RuntimeError('Invalid administrator recovery fixture scope')
+                recovery = str(uuid.uuid4())
+                roles = {
+                    'platform_admin_session_runtime': (
+                        'PROBE_ADMIN_SESSION_CONNECTION',
+                        'control.issue_platform_administrator_session(text,text,text,timestamptz),'
+                        'control.resolve_platform_administrator_session(text,text,text,timestamptz)'),
+                    'platform_recovery_start_runtime': (
+                        'PROBE_RECOVERY_START_CONNECTION',
+                        'control.resolve_recovery_start_target(text,text,text,timestamptz,text,text),'
+                        'control.begin_verified_identity_recovery(uuid,text,text,text,timestamptz,text,text,text,uuid)'),
+                    'platform_recovery_dispatch_runtime': (
+                        'PROBE_RECOVERY_DISPATCH_CONNECTION',
+                        'control.claim_next_identity_recovery_dispatch(text),control.observe_identity_recovery_dispatch(uuid,text,text)'),
+                    'platform_recovery_completion_runtime': (
+                        'PROBE_RECOVERY_COMPLETION_CONNECTION',
+                        'control.complete_identity_recovery(uuid,text,text,timestamptz,boolean,text,uuid,timestamptz)'),
+                }
+                statements = ['BEGIN;']
+                for role, (key, functions) in roles.items():
+                    secret = secrets.token_hex(32)
+                    statements.extend([
+                        f"CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{secret}';",
+                        f'GRANT CONNECT ON DATABASE platform_control TO {role};',
+                        f'GRANT USAGE ON SCHEMA control TO {role};',
+                        f'GRANT EXECUTE ON FUNCTION {functions} TO {role};'])
+                    config[key] = (f'Host=127.0.0.1;Port={port};Database=platform_control;'
+                                   f'Username={role};Password={secret};SSL Mode=Disable')
+                statements.append('COMMIT;')
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text='\n'.join(statements))
+                # Trusted fixture grant/contact only. Both real local MFA
+                # sessions and recovery start must use verified HTTP adapters.
+                evidence = sql("""BEGIN;
+INSERT INTO control.platform_administrator_grants(issuer,subject,is_active)
+ VALUES(:'issuer',:'subject',true),(:'issuer',:'operator',true);
+INSERT INTO control.platform_recovery_operator_grants(grant_id,scope_id)
+ SELECT id,'00000000-0000-0000-0000-000000000000'::uuid FROM control.platform_administrator_grants
+ WHERE issuer=:'issuer' AND subject=:'operator';
+SELECT control.record_initial_verified_security_contact(:'issuer',:'subject',:'email',gen_random_uuid());
+COMMIT;""", '-v', 'operator=' + operator_subject, '-v', 'email=' + email)
+                if evidence != 't':
+                    raise RuntimeError('Administrator recovery grant or contact fixture failed')
+                config['PROBE_RECOVERY_ID'] = recovery
+                config['PROBE_RECOVERY_SUBJECT'] = subject
+                config['PROBE_OPERATOR_SUBJECT'] = operator_subject
+                def state():
+                    return sql("""SELECT
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_started_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_observed_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE completed_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions s JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+ WHERE g.issuer=:'issuer' AND g.subject=:'subject' AND s.revoked_at IS NULL);""")
+                yield config, state
+                if state() != '1|1|1|1':
+                    raise RuntimeError('Administrator recovery final state mismatch')
+                exact = sql("""SELECT
+ (SELECT count(*) FROM control.identity_recovery_cases r JOIN control.platform_administrator_sessions actor ON actor.id=r.actor_session_id
+ JOIN control.platform_administrator_grants g ON g.id=actor.grant_id
+ WHERE r.id=:'recovery' AND r.issuer=:'issuer' AND r.subject=:'subject' AND g.subject=:'operator'
+ AND r.scope_id='00000000-0000-0000-0000-000000000000' AND actor.revoked_at IS NULL
+ AND r.credential_observed_created_at>r.dispatch_started_at AND r.credential_observed_created_at<r.completion_auth),
+ (SELECT count(*) FROM control.platform_administrator_sessions s JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+ WHERE g.issuer=:'issuer' AND g.subject=:'subject' AND s.revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions s JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+ WHERE g.issuer=:'issuer' AND g.subject=:'subject' AND s.revoked_at IS NULL
+ AND s.authenticated_at>g.credential_reauthenticate_after AND s.expires_at=s.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.identity_security_audit WHERE issuer=:'issuer' AND subject=:'subject'),
+ (SELECT count(*) FROM control.identity_security_notifications),
+ (SELECT count(*) FROM control.customer_sessions);""", '-v', 'recovery=' + recovery, '-v', 'operator=' + operator_subject)
+                if exact != '1|1|1|2|2|0':
+                    raise RuntimeError('Administrator recovery exact actor, cutoff, audit or realm isolation mismatch')
+                print('PASS: actual administrator recovery preserves independent operator, revokes prior target session and issues only fresh MFA session with exact deadline and notices', flush=True)
+                return
+            if recovery_dispatch is not None:
+                baseline, email = recovery_dispatch
+                seed()
+                # Ordinary issuance requires an already activated provider-backed
+                # enrollment. Seed its historical evidence explicitly for this
+                # isolated recovery test; do not broaden the issuance capability.
+                # A distinct historical approver has no active session or grant.
+                sql("""BEGIN;
+SELECT gen_random_uuid() AS historical_actor,gen_random_uuid() AS historical_session,gen_random_uuid() AS historical_request, transaction_timestamp()-interval '2 hours' AS historical_auth \\gset
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(:'historical_actor',:'org',false);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(:'historical_actor',:'org',false);
+INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,authenticated_at,revoked_at)
+VALUES(:'historical_session',:'historical_actor',:'org',:'historical_auth'::timestamptz,
+ :'historical_auth'::timestamptz+interval '12 hours',:'historical_auth'::timestamptz,transaction_timestamp()-interval '1 hour');
+INSERT INTO control.approved_enrollments(request_id,organization_id,approved_by,approved_at,expires_at,
+ target_issuer,target_subject,approved_session_id,staged_at,account_id,issuer,subject,
+ activated_at,activated_by,activated_session_id)
+VALUES(:'historical_request',:'org',:'historical_actor',clock_timestamp()-interval '110 minutes',clock_timestamp()+interval '22 hours',
+ :'issuer',:'subject',:'historical_session',clock_timestamp()-interval '100 minutes',:'account',:'issuer',:'subject',
+ clock_timestamp()-interval '90 minutes',:'historical_actor',:'historical_session');
+INSERT INTO control.provider_enrollment_reservations(request_id,organization_id,ownership_nonce,issuer,reserved_by,
+ reserved_session_id,reserved_at,expires_at,provider_subject,bound_at,bound_session_id,approval_request_id)
+SELECT request_id,organization_id,gen_random_uuid(),issuer,approved_by,approved_session_id,
+ approved_at-interval '1 minute',expires_at,subject::uuid,approved_at,approved_session_id,request_id
+ FROM control.approved_enrollments WHERE request_id=:'historical_request';
+COMMIT;""")
+                dispatch_password = secrets.token_hex(32)
+                owner_writer_password = secrets.token_hex(32)
+                completion_password = secrets.token_hex(32)
+                issuance_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_recovery_dispatch_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{dispatch_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_recovery_dispatch_runtime;
+GRANT USAGE ON SCHEMA control TO platform_recovery_dispatch_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_next_identity_recovery_dispatch(text),control.observe_identity_recovery_dispatch(uuid,text,text) TO platform_recovery_dispatch_runtime;
+CREATE ROLE platform_owner_session_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{owner_writer_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_owner_session_runtime;
+GRANT USAGE ON SCHEMA control TO platform_owner_session_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_owner_customer_session(text,text,text,uuid,timestamptz) TO platform_owner_session_runtime;
+CREATE ROLE platform_recovery_completion_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{completion_password}';
+CREATE ROLE platform_account_management_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{issuance_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_recovery_completion_runtime,platform_account_management_runtime;
+GRANT USAGE ON SCHEMA control TO platform_recovery_completion_runtime,platform_account_management_runtime;
+GRANT EXECUTE ON FUNCTION control.complete_identity_recovery(uuid,text,text,timestamptz,boolean,text,uuid,timestamptz) TO platform_recovery_completion_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz) TO platform_account_management_runtime;
+COMMIT;""")
+                config['PROBE_RECOVERY_DISPATCH_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_recovery_dispatch_runtime;Password={dispatch_password};SSL Mode=Disable')
+                config['PROBE_RECOVERY_COMPLETION_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_recovery_completion_runtime;Password={completion_password};SSL Mode=Disable')
+                config['PROBE_ACCOUNT_MANAGEMENT_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_account_management_runtime;Password={issuance_password};SSL Mode=Disable')
+                recovery = str(uuid.uuid4())
+                admin_issuer = issuer.removesuffix('/business') + '/platform-admin'
+                config['PROBE_RECOVERY_OWNER'] = '1' if recovery_owner else '0'
+                config['PROBE_OWNER_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_owner_session_runtime;Password={owner_writer_password};SSL Mode=Disable')
+                if recovery_owner:
+                    sql("UPDATE control.identity_accounts SET owner_mfa_required_since=clock_timestamp() WHERE id=:'account';")
+                # Scoped actor/session and verified contact are seeded by trusted
+                # fixture SQL only; actual provider dispatch uses its own role.
+                def begin_recovery():
+                    result = sql("""BEGIN;
+INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'admin_issuer','fixture-recovery-operator',true);
+INSERT INTO control.platform_recovery_operator_grants(grant_id,scope_id)
+ SELECT id,:'org'::uuid FROM control.platform_administrator_grants WHERE issuer=:'admin_issuer' AND subject='fixture-recovery-operator';
+SELECT control.issue_platform_administrator_session(:'admin_issuer','fixture-recovery-operator','fixture-recovery-device',date_trunc('second',transaction_timestamp())) IS NOT NULL;
+SELECT control.record_initial_verified_security_contact(:'issuer',:'subject',:'email',gen_random_uuid());
+SELECT control.begin_identity_recovery(:'recovery',:'admin_issuer','fixture-recovery-operator','fixture-recovery-device',
+ date_trunc('second',transaction_timestamp()),:'issuer',:'subject',:'baseline');
+COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
+                        '-v', 'recovery=' + recovery, '-v', 'baseline=' + baseline)
+                    if result != 't\nt\nt':
+                        raise RuntimeError('Scoped recovery fixture setup failed')
+                if not recovery_owner:
+                    begin_recovery()
+                config['PROBE_RECOVERY_ID'] = recovery
+                def state():
+                    return sql("""SELECT
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_started_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_observed_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE completed_at IS NOT NULL),
+ (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""")
+                yield config, state, begin_recovery
+                if state() != '1|1|1|1':
+                    raise RuntimeError('Recovery completion evidence mismatch')
+                exact = sql("""SELECT
+ (SELECT count(*) FROM control.identity_recovery_cases WHERE credential_observed_created_at>dispatch_started_at
+ AND credential_observed_created_at<completion_auth AND completed_at>=completion_auth),
+ (SELECT count(*) FROM control.customer_sessions s JOIN control.identity_accounts a ON a.id=s.account_id
+ WHERE s.revoked_at IS NULL AND s.authenticated_at>a.credential_reauthenticate_after
+ AND s.expires_at=s.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.identity_security_audit WHERE kind IN ('recovery_started','recovery_completed')),
+ (SELECT count(*) FROM control.identity_security_notifications);""")
+                if exact != '1|1|2|2':
+                    raise RuntimeError('Recovery final cutoff, audit or notification evidence mismatch')
+                if recovery_owner:
+                    owner_exact = sql("""SELECT
+ (SELECT count(*) FROM control.customer_sessions s WHERE s.account_id=:'account' AND s.owner_mfa_verified AND s.revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.customer_sessions s JOIN control.identity_accounts a ON a.id=s.account_id
+ WHERE s.account_id=:'account' AND s.owner_mfa_verified AND s.revoked_at IS NULL
+ AND s.authenticated_at>a.owner_mfa_required_since AND s.authenticated_at>a.credential_reauthenticate_after
+ AND s.expires_at=s.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.customer_sessions WHERE account_id=:'account' AND NOT owner_mfa_verified AND revoked_at IS NULL);""")
+                    if owner_exact != '1|1|0':
+                        raise RuntimeError('Owner recovery assurance or prior-session revocation evidence mismatch')
+                    print('PASS: actual owner recovery revoked prior MFA session and issued only fresh MFA session with exact deadline and notices', flush=True)
+                print('PASS: actual provider recovery completion, fresh local session, exact security audit and durable notices', flush=True)
+                return
+            if contact_proof is not None:
+                email, peer_token, other_token = contact_proof
+                seed()
+                def fixture_claims(value):
+                    part = value.split('.')[1]
+                    data = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+                    if data.get('iss') != issuer or not isinstance(data.get('sid'), str) or type(data.get('auth_time')) is not int:
+                        raise RuntimeError('Invalid contact proof fixture token')
+                    return data
+                peer, other = fixture_claims(peer_token), fixture_claims(other_token)
+                if peer.get('sub') != subject or peer['sid'] == sid or other.get('sub') == subject:
+                    raise RuntimeError('Contact proof fixture requires independent sessions and subjects')
+                candidate, other_candidate, other_account = (str(uuid.uuid4()) for _ in range(3))
+                proof_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_contact_proof_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{proof_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_contact_proof_runtime;
+GRANT USAGE ON SCHEMA control TO platform_contact_proof_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_initial_contact_challenge(uuid,text,text,text,timestamptz,boolean,bytea),
+ control.ack_initial_contact_delivery(uuid,text,text,text,timestamptz,boolean,bytea),
+ control.confirm_initial_contact_challenge(uuid,text,text,text,timestamptz,boolean,bytea) TO platform_contact_proof_runtime;
+COMMIT;""")
+                result = sql("""BEGIN;
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(:'other_account',:'other_org',true);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(:'other_account',:'other_org',true);
+INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(:'issuer',:'other_subject',:'other_account',true);
+SELECT control.issue_customer_session(:'issuer',:'subject',:'peer_sid',:'org',to_timestamp(:'peer_auth'::double precision)) IS NOT NULL;
+SELECT control.issue_customer_session(:'issuer',:'other_subject',:'other_sid',:'other_org',to_timestamp(:'other_auth'::double precision)) IS NOT NULL;
+INSERT INTO control.initial_security_contact_candidates(id,issuer,subject,email,approval_evidence)
+ VALUES(:'candidate',:'issuer',:'subject',:'email',gen_random_uuid()),
+ (:'other_candidate',:'issuer',:'other_subject',:'email',gen_random_uuid());
+COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + other['sub'],
+                    '-v', 'peer_sid=' + peer['sid'], '-v', 'peer_auth=' + str(peer['auth_time']),
+                    '-v', 'other_sid=' + other['sid'], '-v', 'other_auth=' + str(other['auth_time']),
+                    '-v', 'candidate=' + candidate, '-v', 'other_candidate=' + other_candidate, '-v', 'email=' + email)
+                if result != 't\nt':
+                    raise RuntimeError('Contact proof fixture setup failed')
+                config['PROBE_CONTACT_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_contact_proof_runtime;Password={proof_password};SSL Mode=Disable')
+                config['PROBE_CONTACT_CANDIDATE'] = candidate
+                config['PROBE_CONTACT_OTHER_CANDIDATE'] = other_candidate
+                def state():
+                    return sql("""SELECT
+ (SELECT count(*) FROM control.initial_security_contact_challenges),
+ (SELECT count(*) FROM control.initial_security_contact_challenges WHERE delivered_at IS NOT NULL),
+ (SELECT count(*) FROM control.initial_security_contact_challenges WHERE confirmed_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_security_contacts);""")
+                yield config, state
+                if state() != '2|1|1|1':
+                    raise RuntimeError('Contact proof final evidence mismatch')
+                exact = sql("""SELECT
+ (SELECT count(*) FROM control.identity_security_contacts c WHERE c.issuer=:'issuer' AND c.subject=:'subject'
+ AND c.email=:'email' AND c.verification_evidence=:'candidate'),
+ (SELECT count(*) FROM control.initial_security_contact_challenges q WHERE q.candidate_id=:'candidate'
+ AND q.session_id=:'session' AND q.confirmed_at IS NOT NULL AND octet_length(q.digest)=32),
+ (SELECT count(*) FROM control.initial_security_contact_challenges q WHERE q.candidate_id=:'other_candidate'
+ AND q.delivered_at IS NULL AND q.confirmed_at IS NULL),
+ (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""",
+                    '-v', 'candidate=' + candidate, '-v', 'other_candidate=' + other_candidate, '-v', 'email=' + email)
+                if exact != '1|1|1|3':
+                    raise RuntimeError('Contact proof exact account, session or failed-delivery isolation mismatch')
+                print('PASS: actual contact proof binds only preapproved exact subject; failed SMTP remains unconfirmed and independent sessions preserved', flush=True)
+                return
+            if notification_test:
+                seed()
+                notification_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_notification_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{notification_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_notification_runtime;
+GRANT USAGE ON SCHEMA control TO platform_notification_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_identity_security_notification(),control.ack_identity_security_notification(uuid,uuid) TO platform_notification_runtime;
+COMMIT;""")
+                config['PROBE_NOTIFICATION_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_notification_runtime;Password={notification_password};SSL Mode=Disable')
+                # Preverified address and security event are trusted fixture evidence.
+                # This does not claim actual provider event ingestion or contact verification.
+                if sql("""SELECT control.record_initial_verified_security_contact(:'issuer',:'subject','recipient@example.invalid',gen_random_uuid());
+SELECT control.apply_verified_identity_security_event(:'issuer',:'subject','fixture-password-change','password_changed');""") != 't\nt':
+                    raise RuntimeError('Security notification setup failed')
+                def state():
+                    return sql("""SELECT count(*),coalesce(sum(attempts),0),count(delivered_at),count(lease_id)
+ FROM control.identity_security_notifications;""")
+                def expire_lease():
+                    # Advance only the disposable lease timestamp instead of waiting two minutes.
+                    sql("UPDATE control.identity_security_notifications SET lease_until=clock_timestamp()-interval '1 second' WHERE delivered_at IS NULL AND lease_id IS NOT NULL;")
+                yield config, state, expire_lease
+                if state() != '1|2|1|0':
+                    raise RuntimeError('Notification final audit state mismatch')
+                print('PASS: actual SMTP refusal preserved retry obligation; acceptance committed exact notification lease acknowledgement', flush=True)
+                return
+            if owner_mfa:
+                seed()
+                owner_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_owner_session_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{owner_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_owner_session_runtime;
+GRANT USAGE ON SCHEMA control TO platform_owner_session_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_owner_customer_session(text,text,text,uuid,timestamptz) TO platform_owner_session_runtime;
+COMMIT;""")
+                config['PROBE_OWNER_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_owner_session_runtime;Password={owner_password};SSL Mode=Disable')
+                def designate():
+                    sql("UPDATE control.identity_accounts SET owner_mfa_required_since=clock_timestamp() WHERE id=:'account';")
+                    if sql("""SELECT
+ (SELECT count(*) FROM control.customer_sessions WHERE id=:'session' AND revoked_at IS NOT NULL AND NOT owner_mfa_verified),
+ (SELECT count(*) FROM control.session_lifecycle_audit WHERE session_id=:'session' AND event_type='revoked');""") != '1|1':
+                        raise RuntimeError('Owner designation failed to revoke original session')
+                def assert_no_owner_session():
+                    if sql("SELECT count(*) FROM control.customer_sessions WHERE owner_mfa_verified;") != '0':
+                        raise RuntimeError('Owner session created without fresh MFA')
+                def revoke_owner():
+                    result = sql("SELECT control.revoke_customer_session(:'issuer',:'subject',b.provider_session_id) FROM control.customer_session_bindings b JOIN control.customer_sessions s ON s.id=b.session_id WHERE s.owner_mfa_verified AND s.account_id=:'account';")
+                    if result != 't':
+                        raise RuntimeError('Fixture owner local revocation failed')
+                yield config, designate, assert_no_owner_session, revoke_owner
+                counts = sql("""SELECT
+ (SELECT count(*) FROM control.customer_sessions),
+ (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.customer_sessions s JOIN control.identity_accounts a ON a.id=s.account_id
+   WHERE s.owner_mfa_verified AND s.authenticated_at>a.owner_mfa_required_since
+   AND s.expires_at=s.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.platform_administrator_sessions);""")
+                if counts != '2|2|1|1|2|0':
+                    raise RuntimeError('Owner MFA exact persisted session evidence mismatch')
+                print('PASS: actual owner MFA session preserved original deadline and exact revocation audit without administrator session', flush=True)
+                return
+            if admin_grant is not None:
+                admin_issuer, admin_subject = admin_grant
+                admin_writer_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_admin_session_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{admin_writer_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_session_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_session_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_platform_administrator_session(text,text,text,timestamptz),
+ control.resolve_platform_administrator_session(text,text,text,timestamptz),
+ control.revoke_platform_administrator_session(text,text,text,timestamptz) TO platform_admin_session_runtime;
+COMMIT;""")
+                config['PROBE_ADMIN_SESSION_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_session_runtime;Password={admin_writer_password};SSL Mode=Disable')
+                sql("INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'admin_issuer',:'admin_subject',true);",
+                    '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject)
+                if admin_management:
+                    management_password = secrets.token_hex(32)
+                    run('exec', '-T', 'postgres', 'sh', '-ec',
+                        'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                        input_text=f"""BEGIN;
+CREATE ROLE platform_admin_management_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{management_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_management_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_management_runtime;
+GRANT EXECUTE ON FUNCTION control.list_own_platform_administrator_sessions(text,text,text,timestamptz),
+ control.revoke_own_platform_administrator_session(text,text,text,timestamptz,uuid) TO platform_admin_management_runtime;
+COMMIT;""")
+                    config['PROBE_ADMIN_MANAGEMENT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_management_runtime;Password={management_password};SSL Mode=Disable')
+                    reconciliation_password = secrets.token_hex(32)
+                    logout_password = secrets.token_hex(32)
+                    run('exec', '-T', 'postgres', 'sh', '-ec',
+                        'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                        input_text=f"""BEGIN;
+CREATE ROLE platform_admin_reconciliation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reconciliation_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_reconciliation_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_reconciliation_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_administrator_revocation(text),control.observe_administrator_provider_absence(uuid,uuid,text,text,text) TO platform_admin_reconciliation_runtime;
+CREATE ROLE platform_admin_logout_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{logout_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_logout_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_logout_runtime;
+GRANT EXECUTE ON FUNCTION control.apply_platform_administrator_logout(text,text,text,text) TO platform_admin_logout_runtime;
+COMMIT;""")
+                    config['PROBE_LOGOUT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_logout_runtime;Password={logout_password};SSL Mode=Disable')
+                    config['PROBE_ADMIN_RECONCILIATION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_reconciliation_runtime;Password={reconciliation_password};SSL Mode=Disable')
+                    def pending_target():
+                        # Disposable maintenance fixture only; a deployed worker
+                        # must have its own narrowly scoped provider capability.
+                        target = sql("SELECT session_id FROM control.platform_administrator_revocation_reconciliation WHERE observed_at IS NULL;")
+                        if not target:
+                            raise RuntimeError('No pending administrator revocation')
+                        return sql("SELECT * FROM control.resolve_pending_administrator_revocation(:'target'::uuid);",
+                                   '-v', 'target=' + str(uuid.UUID(target))).split('|')
+                    yield config, pending_target
+                    counts = sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_sessions),
+ (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.platform_administrator_session_management_audit m
+   JOIN control.platform_administrator_sessions a ON a.id=m.actor_session_id
+   JOIN control.platform_administrator_sessions t ON t.id=m.target_session_id
+   WHERE a.grant_id=t.grant_id AND a.id<>t.id AND a.revoked_at IS NULL
+   AND t.revoked_at=m.occurred_at AND a.expires_at=a.authenticated_at+interval '12 hours'
+   AND t.expires_at=t.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.platform_administrator_session_management_audit),
+ (SELECT count(*) FROM control.platform_administrator_revocation_reconciliation q
+  JOIN control.platform_administrator_session_management_audit m ON m.target_session_id=q.session_id
+  JOIN control.platform_administrator_sessions s ON s.id=q.session_id
+  JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+  JOIN control.platform_administrator_logout_receipts r ON r.issuer=g.issuer AND r.subject=g.subject
+   AND r.provider_session_id=s.provider_session_id AND r.event_id=q.observation_event_id
+  WHERE q.observed_at IS NOT NULL AND q.queued_at=m.occurred_at
+  AND q.provider_absence_observed_at IS NOT NULL AND q.attempts=1 AND q.lease_id IS NULL),
+ (SELECT count(*) FROM control.platform_administrator_revocation_reconciliation),
+ (SELECT count(*) FROM control.customer_sessions);""")
+                    if counts != '2|1|2|1|1|1|1|1|0':
+                        raise RuntimeError('Administrative multi-device management audit mismatch')
+                    print('PASS: actual two administrator sessions and exact distinct actor-target audit persisted without customer effects', flush=True)
+                    print('PASS: actual targeted provider logout reconciled exact local obligation with signed receipt', flush=True)
+                    return
+                if admin_logout:
+                    logout_password = secrets.token_hex(32)
+                    run('exec', '-T', 'postgres', 'sh', '-ec',
+                        'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                        input_text=f"""BEGIN;
+CREATE ROLE platform_admin_logout_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{logout_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_logout_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_logout_runtime;
+GRANT EXECUTE ON FUNCTION control.apply_platform_administrator_logout(text,text,text,text) TO platform_admin_logout_runtime;
+COMMIT;""")
+                    def set_connections(p):
+                        config['PROBE_ADMIN_SESSION_CONNECTION'] = (
+                            f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_admin_session_runtime;Password={admin_writer_password};SSL Mode=Disable')
+                        config['PROBE_LOGOUT_CONNECTION'] = (
+                            f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_admin_logout_runtime;Password={logout_password};SSL Mode=Disable')
+                    set_connections(port)
+                    def restart(available):
+                        if not available:
+                            run('stop', 'postgres')
+                            return
+                        run('up', '-d', '--wait', 'postgres', timeout=300)
+                        host, new_port = run('port', 'postgres', '5432').rsplit(':', 1)
+                        if host != '127.0.0.1' or not new_port.isdecimal():
+                            raise RuntimeError('Unexpected recovered admin database binding')
+                        set_connections(new_port)
+                    def snapshot():
+                        return sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_sessions),
+ (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.platform_administrator_logout_receipts),
+ (SELECT count(*) FROM control.platform_administrator_logout_barriers),
+ (SELECT count(*) FROM control.customer_sessions),
+ (SELECT count(*) FROM control.provider_logout_receipts);""")
+                    def exact_evidence(event, target_sid):
+                        return sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_logout_receipts
+   WHERE issuer=:'admin_issuer' AND subject=:'admin_subject' AND event_id=:'event' AND provider_session_id=:'target_sid'),
+ (SELECT count(*) FROM control.platform_administrator_logout_barriers
+   WHERE issuer=:'admin_issuer' AND subject=:'admin_subject' AND provider_session_id=:'target_sid'),
+ (SELECT count(*) FROM control.platform_administrator_sessions s
+   JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+   JOIN control.platform_administrator_session_audit a ON a.session_id=s.id AND a.event_type='revoked'
+   WHERE g.issuer=:'admin_issuer' AND g.subject=:'admin_subject' AND s.provider_session_id=:'target_sid'
+   AND s.revoked_at=a.occurred_at AND s.expires_at=s.authenticated_at+interval '12 hours');""",
+                            '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject,
+                            '-v', 'event=' + event, '-v', 'target_sid=' + target_sid)
+                    yield config, restart, snapshot, exact_evidence
+                    if snapshot() != '1|1|1|1|1|1|0|0':
+                        raise RuntimeError('Administrative callback final receipt/barrier/audit mismatch')
+                    print('PASS: independent administrative callback durable receipt, barrier and revocation without customer effects', flush=True)
+                    return
+                if admin_reactivated:
+                    sql("""BEGIN;
+UPDATE control.platform_administrator_grants SET is_active=false WHERE issuer=:'admin_issuer' AND subject=:'admin_subject';
+UPDATE control.platform_administrator_grants SET is_active=true WHERE issuer=:'admin_issuer' AND subject=:'admin_subject';
+COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin_subject)
+                    def assert_old_denied():
+                        counts = sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_grants WHERE is_active AND reauthenticate_after IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions),
+ (SELECT count(*) FROM control.platform_administrator_session_audit),
+ (SELECT count(*) FROM control.customer_sessions);""")
+                        if counts != '1|0|0|0':
+                            raise RuntimeError('Previously unseen administrative session was not blocked')
+                        print('PASS: actual pre-reactivation provider identity left no local session or audit', flush=True)
+                    yield config, assert_old_denied
+                    counts = sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_grants WHERE is_active AND reauthenticate_after IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions s JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+  WHERE s.authenticated_at>g.reauthenticate_after AND s.expires_at=s.authenticated_at+interval '12 hours' AND s.revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.customer_sessions);""")
+                    if counts != '1|1|1|1|1|0':
+                        raise RuntimeError('Fresh administrative login after reactivation evidence mismatch')
+                    print('PASS: actual post-reactivation session alone persisted with original 12-hour deadline and exact audit', flush=True)
+                    return
+                yield config
+                counts = sql("""SELECT
+ (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NOT NULL AND expires_at=authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='issued'),
+ (SELECT count(*) FROM control.platform_administrator_session_audit WHERE event_type='revoked'),
+ (SELECT count(*) FROM control.customer_sessions);""")
+                if counts != '1|1|1|0':
+                    raise RuntimeError('Administrative local session evidence mismatch')
+                print('PASS: actual independent administrative session persisted, revoked and audited without customer session', flush=True)
+                return
             if with_reservation_writer:
                 seed()
                 low_part = enrollment_low_actor_token.split('.')[1]
@@ -114,11 +614,17 @@ COMMIT;
                         or not isinstance(low_sid, str) or not low_sid.strip() or len(low_sid) > 512 or low_sid == sid):
                     raise RuntimeError('Invalid coordinator low-assurance session')
                 sql("INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES (:'account',:'org');")
-                if sql("SELECT control.issue_customer_session(:'issuer',:'subject',:'low_sid',:'org') IS NOT NULL;",
-                       '-v', 'low_sid=' + low_sid) != 't':
+                if sql("SELECT control.issue_customer_session(:'issuer',:'subject',:'low_sid',:'org',to_timestamp(:'low_auth'::double precision)) IS NOT NULL;",
+                       '-v', 'low_sid=' + low_sid, '-v', 'low_auth=' + str(low_claims['auth_time'])) != 't':
                     raise RuntimeError('Coordinator low-assurance session failed')
                 reservation_password = secrets.token_hex(32)
                 credential_password = secrets.token_hex(32)
+                activation_password = secrets.token_hex(32)
+                management_password = secrets.token_hex(32)
+                abandoned_password = secrets.token_hex(32)
+                expired_password = secrets.token_hex(32)
+                queued_suspension_password = secrets.token_hex(32)
+                reconciliation_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
                     input_text=f"""BEGIN;
@@ -151,6 +657,35 @@ GRANT EXECUTE ON FUNCTION control.resolve_independent_handoff_nonce(uuid,uuid,te
  control.observe_provider_enablement(uuid,uuid,text,text,text,uuid,uuid,uuid),
  control.resolve_verified_target_nonce(uuid,uuid,text,text,text,timestamptz),
  control.record_verified_target_login(uuid,uuid,text,text,text,timestamptz,uuid,uuid) TO platform_credential_setup_runtime;
+CREATE ROLE platform_local_activation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{activation_password}';
+CREATE ROLE platform_account_management_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{management_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_local_activation_runtime,platform_account_management_runtime;
+GRANT USAGE ON SCHEMA control TO platform_local_activation_runtime,platform_account_management_runtime;
+GRANT EXECUTE ON FUNCTION control.resolve_verified_local_activation_nonce(uuid,uuid,text,text,text,text,text,timestamptz),
+ control.activate_verified_provider_enrollment(uuid,uuid,text,text,text,text,text,timestamptz,uuid,uuid) TO platform_local_activation_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_ordinary_customer_session(uuid,text,text,text,timestamptz),
+ control.list_own_customer_sessions(uuid,text,text,text,timestamptz),control.revoke_own_customer_session(uuid,text,text,text,timestamptz,uuid),
+ control.list_managed_customer_sessions(uuid,text,text,text,timestamptz,uuid),control.revoke_managed_customer_session(uuid,text,text,text,timestamptz,uuid),
+ control.suspend_ordinary_account(uuid,text,text,text,timestamptz,uuid) TO platform_account_management_runtime;
+CREATE ROLE platform_abandoned_reservation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{abandoned_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_abandoned_reservation_runtime;
+GRANT USAGE ON SCHEMA control TO platform_abandoned_reservation_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_abandoned_reservation(text),control.observe_abandoned_reservation(uuid,uuid,text,uuid,uuid,text,uuid) TO platform_abandoned_reservation_runtime;
+CREATE ROLE platform_expired_enablement_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{expired_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_expired_enablement_runtime;
+GRANT USAGE ON SCHEMA control TO platform_expired_enablement_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_expired_enablement(text),
+ control.observe_expired_enablement_disabled(uuid,uuid,text,uuid,uuid,uuid,uuid) TO platform_expired_enablement_runtime;
+CREATE ROLE platform_queued_suspension_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{queued_suspension_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_queued_suspension_runtime;
+GRANT USAGE ON SCHEMA control TO platform_queued_suspension_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_provider_suspension(text),
+ control.observe_claimed_provider_suspension(uuid,uuid,text,uuid,uuid,uuid,uuid) TO platform_queued_suspension_runtime;
+CREATE ROLE platform_suspension_reconciliation_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reconciliation_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_suspension_reconciliation_runtime;
+GRANT USAGE ON SCHEMA control TO platform_suspension_reconciliation_runtime;
+GRANT EXECUTE ON FUNCTION control.resolve_pending_provider_suspension(uuid),
+ control.observe_provider_suspension(uuid,uuid,uuid,uuid,uuid) TO platform_suspension_reconciliation_runtime;
 COMMIT;""")
                 privileges = sql("""SELECT
 has_function_privilege('platform_reservation_runtime','control.reserve_provider_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
@@ -162,7 +697,7 @@ has_function_privilege('platform_reservation_runtime','control.stage_enrollment_
 has_function_privilege('platform_reservation_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_reservation_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
-has_function_privilege('platform_reservation_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_reservation_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_table_privilege('platform_reservation_runtime','control.provider_enrollment_reservations','SELECT'),
 has_table_privilege('platform_reservation_runtime','control.approved_enrollments','INSERT');""")
                 if privileges != 't|t|t|t|t|f|f|f|f|f|f|f':
@@ -196,7 +731,7 @@ has_table_privilege('platform_credential_setup_runtime','control.recipient_hando
 has_table_privilege('platform_credential_setup_runtime','control.initial_credential_writes','UPDATE'),
 has_function_privilege('platform_credential_setup_runtime','control.stage_reserved_provider_enrollment(uuid,uuid,text,text,text,uuid,uuid)','EXECUTE'),
 has_function_privilege('platform_credential_setup_runtime','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
-has_function_privilege('platform_credential_setup_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_credential_setup_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','SELECT'),
 has_table_privilege('platform_credential_setup_runtime','control.credential_setup_authorizations','UPDATE'),
 has_function_privilege('platform_reservation_runtime','control.issue_credential_setup_authorization(uuid,uuid,text,text,text,uuid,uuid,bytea)','EXECUTE');""")
@@ -215,6 +750,18 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_reservation_runtime;Password={reservation_password};SSL Mode=Disable')
                     config['PROBE_CREDENTIAL_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_credential_setup_runtime;Password={credential_password};SSL Mode=Disable')
+                    config['PROBE_LOCAL_ACTIVATION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_local_activation_runtime;Password={activation_password};SSL Mode=Disable')
+                    config['PROBE_ACCOUNT_MANAGEMENT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_account_management_runtime;Password={management_password};SSL Mode=Disable')
+                    config['PROBE_ABANDONED_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_abandoned_reservation_runtime;Password={abandoned_password};SSL Mode=Disable')
+                    config['PROBE_EXPIRED_ENABLEMENT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_expired_enablement_runtime;Password={expired_password};SSL Mode=Disable')
+                    config['PROBE_QUEUED_SUSPENSION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_queued_suspension_runtime;Password={queued_suspension_password};SSL Mode=Disable')
+                    config['PROBE_SUSPENSION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_suspension_reconciliation_runtime;Password={reconciliation_password};SSL Mode=Disable')
                 set_connection(port)
                 def restart():
                     run('stop', 'postgres')
@@ -335,10 +882,11 @@ INSERT INTO control.organization_memberships(account_id,organization_id,is_activ
 INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(:'issuer',:'witness_subject',:'witness',true);
 INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(:'witness',:'org');
 INSERT INTO control.enrollment_handoff_verifier_grants(account_id,organization_id) VALUES(:'witness',:'org'),(:'account',:'org');
-SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_sid',:'org');
-SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_low_sid',:'org');
+SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_sid',:'org',to_timestamp(:'witness_auth'::double precision));
+SELECT control.issue_customer_session(:'issuer',:'witness_subject',:'witness_low_sid',:'org',to_timestamp(:'witness_low_auth'::double precision));
 COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witness_subject,
-                        '-v', 'witness_sid=' + high['sid'], '-v', 'witness_low_sid=' + low['sid'])
+                        '-v', 'witness_sid=' + high['sid'], '-v', 'witness_low_sid=' + low['sid'],
+                        '-v', 'witness_auth=' + str(high['auth_time']), '-v', 'witness_low_auth=' + str(low['auth_time']))
                     config['PROBE_WITNESS_TOKEN'] = high_token
                     config['PROBE_WITNESS_LOW_TOKEN'] = low_token
                 def witness_state():
@@ -394,7 +942,110 @@ COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witne
                     if not value:
                         raise RuntimeError('Verified target login evidence missing')
                     return json.loads(value)
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state
+                def grant_account_management():
+                    sql("INSERT INTO control.account_manager_grants(account_id,organization_id) VALUES(:'witness',:'org');",
+                        '-v', 'witness=' + witness_account)
+                def operations_state():
+                    value = sql("""SELECT json_build_object('account',i.id,'active',i.is_active,'membership_active',m.is_active,
+ 'identity_active',x.is_active,'activated_at',a.activated_at,'activated_by',a.activated_by,
+ 'sessions',coalesce((SELECT json_agg(json_build_object('id',s.id,'auth',extract(epoch FROM s.authenticated_at)::bigint,
+ 'deadline',extract(epoch FROM s.expires_at)::bigint,'revoked',s.revoked_at IS NOT NULL) ORDER BY s.id)
+ FROM control.customer_sessions s WHERE s.account_id=i.id),'[]'::json),
+ 'audit_count',(SELECT count(*) FROM control.account_management_audit h WHERE h.target_account_id=i.id))
+ FROM control.approved_enrollments a JOIN control.identity_accounts i ON i.id=a.account_id
+ JOIN control.organization_memberships m ON m.account_id=i.id AND m.organization_id=a.organization_id
+ JOIN control.external_identities x ON x.account_id=i.id AND x.issuer=a.issuer AND x.subject=a.subject
+ WHERE a.request_id=:'stage_request' AND a.activated_by=:'witness';""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'], '-v', 'witness=' + witness_account)
+                    if not value:
+                        raise RuntimeError('Local activation evidence missing')
+                    return json.loads(value)
+                def suspension_state(expire_lease=False):
+                    if expire_lease:
+                        sql("UPDATE control.provider_suspension_reconciliation SET lease_until=clock_timestamp()-interval '1 second' WHERE request_id=:'stage_request' AND lease_id IS NOT NULL AND observed_at IS NULL;",
+                            '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
+                    value = sql("""SELECT json_build_object('request',q.request_id,'audit',q.audit_id,
+ 'queued_at',q.queued_at,'observed_at',q.observed_at,'attempts',q.attempts,'leased',q.lease_id IS NOT NULL) FROM control.provider_suspension_reconciliation q
+ JOIN control.account_management_audit h ON h.id=q.audit_id
+ WHERE q.request_id=:'stage_request' AND h.action='account_suspended'
+ AND (SELECT count(*) FROM control.provider_suspension_reconciliation)=1;""",
+                        '-v', 'stage_request=' + config['PROBE_STAGE_REQUEST'])
+                    if not value:
+                        raise RuntimeError('Suspension reconciliation evidence missing')
+                    return json.loads(value)
+                def abandoned_state(recheck_missing=False):
+                    if recheck_missing:
+                        # Fixture advances only the scheduled recheck, never the
+                        # cancellation/expiry evidence or a production clock.
+                        sql("UPDATE control.abandoned_reservation_observations SET next_check_at=clock_timestamp()-interval '1 second' WHERE request_id=:'missing';",
+                            '-v', 'missing=' + config['PROBE_CANCEL_MISSING_REQUEST'])
+                    return json.loads(sql("""SELECT coalesce(json_agg(json_build_object(
+ 'request',q.request_id,'attempts',q.attempts,'result',q.last_result,'subject',q.observed_subject,
+ 'leased',q.lease_id IS NOT NULL,'observed_at',q.last_observed_at,'next_check_at',q.next_check_at)
+ ORDER BY q.request_id),'[]'::json) FROM control.abandoned_reservation_observations q;"""))
+                # Separate synthetic prior enrollment history in a fresh
+                # organization. Provider target and password credential below
+                # are real; no production identity or actor is created.
+                expired_org, expired_req, expired_actor, expired_verifier = (str(uuid.uuid4()) for _ in range(4))
+                expired_args = ('-v', 'eorg=' + expired_org, '-v', 'ereq=' + expired_req,
+                                '-v', 'eactor=' + expired_actor, '-v', 'everifier=' + expired_verifier)
+                def prepare_expired():
+                    nonce = sql("""BEGIN;
+INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
+ VALUES(:'eorg','Expired enablement fixture','restaurant','active','USD','UTC','en');
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(:'eactor',:'eorg',true),(:'everifier',:'eorg',true);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(:'eactor',:'eorg',true),(:'everifier',:'eorg',true);
+INSERT INTO control.external_identities(issuer,subject,account_id,is_active)
+ VALUES(:'issuer',:'eactor',:'eactor',true),(:'issuer',:'everifier',:'everifier',true);
+INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(:'eactor',:'eorg'),(:'everifier',:'eorg');
+INSERT INTO control.enrollment_handoff_verifier_grants(account_id,organization_id) VALUES(:'everifier',:'eorg');
+INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES(:'everifier',:'eorg');
+SELECT control.issue_customer_session(:'issuer',:'eactor','fixture-device',:'eorg',date_trunc('second',transaction_timestamp())) AS actor_session \\gset
+SELECT control.issue_customer_session(:'issuer',:'everifier','fixture-device',:'eorg',date_trunc('second',transaction_timestamp())) AS verifier_session \\gset
+SELECT control.reserve_provider_enrollment(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device');
+COMMIT;""", *expired_args)
+                    return {'org': expired_org, 'request': expired_req, 'nonce': str(uuid.UUID(nonce))}
+                def seed_expired(target, credential, nonce):
+                    result = sql("""BEGIN;
+SELECT control.bind_provider_enrollment(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget');
+SELECT control.stage_reserved_provider_enrollment(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget') IS NOT NULL;
+SELECT sha256(convert_to(gen_random_uuid()::text,'UTF8')) AS digest \\gset
+SELECT control.issue_credential_setup_authorization(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'digest');
+SELECT control.claim_credential_setup_authorization(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'digest');
+SELECT control.begin_initial_credential_write(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'digest');
+SELECT control.observe_initial_credential_write(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'digest',:'ecredential');
+SELECT control.issue_recipient_handoff(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'ecredential',:'digest');
+SELECT control.confirm_recipient_handoff(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'ecredential',:'digest');
+SELECT control.attest_independent_handoff(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+SELECT control.begin_recipient_password_setup(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+SELECT control.observe_recipient_password_setup(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+SELECT control.begin_provider_enablement(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+SELECT control.observe_provider_enablement(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+COMMIT;""", *expired_args, '-v', 'etarget=' + target, '-v', 'ecredential=' + credential, '-v', 'enonce=' + nonce)
+                    if result.splitlines() != ['t'] * 13:
+                        raise RuntimeError('Synthetic expired enablement history setup failed')
+                def expired_state(action=None):
+                    if action == 'expire':
+                        # Same disposable clock simulation as the rollback test.
+                        sql("""UPDATE control.recipient_handoff_challenges SET issued_at=issued_at-interval '1 hour',
+ expires_at=expires_at-interval '1 hour',confirmed_at=confirmed_at-interval '1 hour' WHERE request_id=:'ereq';""", *expired_args)
+                    elif action == 'recheck':
+                        sql("UPDATE control.expired_enablement_reconciliation SET next_check_at=clock_timestamp()-interval '1 second' WHERE request_id=:'ereq';", *expired_args)
+                    elif action == 'expire-lease':
+                        sql("UPDATE control.expired_enablement_reconciliation SET lease_until=clock_timestamp()-interval '1 second' WHERE request_id=:'ereq' AND lease_id IS NOT NULL;", *expired_args)
+                    elif action is not None:
+                        raise RuntimeError('Unexpected fixture clock action')
+                    return json.loads(sql("""SELECT json_build_object(
+ 'eligible',EXISTS(SELECT 1 FROM control.expired_enablement_targets WHERE request_id=:'ereq'),
+ 'observations',coalesce((SELECT json_agg(json_build_object('request',q.request_id,'attempts',q.attempts,
+ 'observed_at',q.last_disabled_at,'leased',q.lease_id IS NOT NULL,'next_check_at',q.next_check_at))
+ FROM control.expired_enablement_reconciliation q),'[]'::json),
+ 'inactive',EXISTS(SELECT 1 FROM control.approved_enrollments a JOIN control.identity_accounts i ON i.id=a.account_id
+ JOIN control.organization_memberships m ON m.account_id=i.id AND m.organization_id=a.organization_id
+ JOIN control.external_identities x ON x.account_id=i.id AND x.issuer=a.issuer AND x.subject=a.subject
+ WHERE a.request_id=:'ereq' AND a.activated_at IS NULL AND NOT i.is_active AND NOT m.is_active AND NOT x.is_active
+ AND NOT EXISTS(SELECT 1 FROM control.customer_sessions s WHERE s.account_id=i.id)));""", *expired_args))
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state, abandoned_state, prepare_expired, seed_expired, expired_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
@@ -453,18 +1104,18 @@ INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUE
 INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES ('{actor}',:'org');
 INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES (:'issuer',:'actor_subject','{actor}',true);
 """, '-v', 'actor_subject=' + actor_subject)
-                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org') IS NOT NULL;",
-                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + actor_sid) != 't':
+                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org',to_timestamp(:'actor_auth'::double precision)) IS NOT NULL;",
+                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + actor_sid, '-v', 'actor_auth=' + str(actor_claims['auth_time'])) != 't':
                     raise RuntimeError('Fixture approver session failed')
-                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org') IS NOT NULL;",
-                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + low_sid) != 't':
+                if sql("SELECT control.issue_customer_session(:'issuer',:'actor_subject',:'actor_sid',:'org',to_timestamp(:'actor_auth'::double precision)) IS NOT NULL;",
+                       '-v', 'actor_subject=' + actor_subject, '-v', 'actor_sid=' + low_sid, '-v', 'actor_auth=' + str(low_claims['auth_time'])) != 't':
                     raise RuntimeError('Fixture password-only approver session failed')
                 config['PROBE_LOW_MFA_REQUEST'] = str(uuid.uuid4())
                 privileges = sql("""SELECT
 has_function_privilege('platform_enrollment_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_runtime','control.cancel_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
-has_function_privilege('platform_enrollment_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_enrollment_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_table_privilege('platform_enrollment_runtime','control.approved_enrollments','SELECT'),
 has_table_privilege('platform_enrollment_runtime','control.identity_accounts','UPDATE'),
 has_function_privilege('platform_enrollment_approval_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
@@ -477,7 +1128,7 @@ has_function_privilege('platform_enrollment_activation_runtime','control.activat
 has_function_privilege('platform_enrollment_activation_runtime','control.approve_customer_enrollment(uuid,uuid,text,text,text,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_activation_runtime','control.cancel_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE'),
 has_function_privilege('platform_enrollment_activation_runtime','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE'),
-has_function_privilege('platform_enrollment_activation_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_enrollment_activation_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_table_privilege('platform_enrollment_activation_runtime','control.identity_accounts','UPDATE'),
 has_table_privilege('platform_enrollment_activation_runtime','control.enrollment_activator_grants','INSERT');""")
                 if privileges != 't|f|f|f|f|f|t|f|t|f|f|f|t|f|f|f|f|f|f':
@@ -542,7 +1193,7 @@ COMMIT;""")
                 config['PROBE_LOGOUT_CONNECTION'] = (
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_logout_runtime;Password={writer_password};SSL Mode=Disable')
                 privileges = sql("""SELECT has_function_privilege('platform_logout_runtime','control.apply_provider_logout_event(text,text,text,text)','EXECUTE'),
-has_function_privilege('platform_logout_runtime','control.issue_customer_session(text,text,text,uuid)','EXECUTE'),
+has_function_privilege('platform_logout_runtime','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE'),
 has_function_privilege('platform_logout_runtime','control.record_provider_logout(text,text,text)','EXECUTE'),
 has_table_privilege('platform_logout_runtime','control.customer_sessions','UPDATE'),
 has_table_privilege('platform_logout_runtime','control.provider_logout_receipts','SELECT');""")
@@ -571,7 +1222,7 @@ has_table_privilege('platform_logout_runtime','control.provider_logout_receipts'
 
             if with_receipt_writer:
                 def prepare_restore():
-                    return quarantined_restore(run, sql, issuer, subject, sid, org, session)
+                    return quarantined_restore(run, sql, issuer, subject, sid, org, session, auth)
                 yield config, seed, revoke, suspend, set_database_available, prepare_restore
             else:
                 yield config, seed, revoke, suspend
@@ -584,7 +1235,7 @@ has_table_privilege('platform_logout_runtime','control.provider_logout_receipts'
                 if counts != '1|1|1|1':
                     raise RuntimeError('Concurrent live logout receipt, barrier and audit mismatch')
                 print('PASS: one durable receipt, logout barrier and revocation audit after concurrent retries; scoped writer privileges', flush=True)
-                verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root)
+                verify_independent_recovery(run, sql, prefix, work, env, issuer, subject, sid, org, other_org, root, auth)
         finally:
             run('down', '-v', '--remove-orphans')
             print('PASS: disposable live control database removed', flush=True)

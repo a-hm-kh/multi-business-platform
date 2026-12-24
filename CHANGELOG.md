@@ -107,3 +107,23 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #26: verified independent PostgreSQL recovery after actual disposable source loss; merged.
 - PR #27: authenticated encrypted backup recovery and negative integrity checks submitted; CI pending. No production format or key management enabled.
+
+## Phase 1B — maintenance execution (21 December 2026, draft)
+- Both 524833c exact-head workflows passed (289 unit, 44 smoke, 174 live markers); actual administrator reconciliation and ordinary recovery fresh-login acceptance verified.
+- Added separate opt-in development maintenance process for four leased workers, bounded polling and CLI regression tests. No production service or authorization changes; new CI pending.
+
+- Added migration 0041 and automatic realm-scoped recovery dispatch selection for the separate development maintenance process. Pending uncertain cases are not resent. Actual recovery fixture now invokes the process without a case ID; acceptance pending.
+
+- Added migration 0042 and leased automatic suspension reconciliation with isolated credentials, outage/restart retry and no caller-selected request. Development-only; new acceptance pending.
+
+- 24 December: extended actual recovery fixture to organization owner, with prior MFA session, real action-link redemption, password-only denial and fresh MFA issuance. New tests pending; no production enablement.
+
+- Added disposable actual central administrator recovery acceptance through a separate MFA operator and verified start, recovery dispatch/completion and fresh session issuance. No production authorization; new CI pending.
+
+- Verified owner recovery with real MFA and exact fresh-session deadline in disposable CI. Submitted real expired-enablement compensation acceptance; no production change.
+
+- Added initial recovery contact proof prerequisite (0043): preapproved destination, one-shot SMTP challenge, exact fresh local session and required MFA; no contact replacement or production route. New tests pending.
+
+- Submitted live initial contact proof acceptance with actual SMTP, exact signed session and independent same-email subject isolation; candidate approval remains fixture-only.
+
+- Added separate development-only initial contact approval boundary (0044) with explicit scoped grant, actor-session evidence, exact provider profile readback and replay isolation. No production authorization; live acceptance pending.

@@ -15,6 +15,18 @@ public sealed class ProviderLogoutReceiptWriterTests
             $"Host=127.0.0.1;Database={database};Username={user};Password=fixture-not-a-secret"));
 
     [Fact]
+    public async Task AdministrativeWriterRequiresSeparateCredentialAndRejectsCrossRealmBeforeConnecting()
+    {
+        const string prefix = "Host=127.0.0.1;Database=platform_control;Password=fixture-not-a-secret;Username=";
+        Assert.Throws<InvalidOperationException>(() => ProviderLogoutReceiptWriter.ForAdministrator(prefix + "platform_logout_runtime"));
+        Assert.Throws<InvalidOperationException>(() => new ProviderLogoutReceiptWriter(prefix + "platform_admin_logout_runtime"));
+        var admin = ProviderLogoutReceiptWriter.ForAdministrator(prefix + "platform_admin_logout_runtime");
+        var business = new ProviderLogoutReceiptWriter(prefix + "platform_logout_runtime");
+        Assert.False(await admin.ApplyAsync(new("http://127.0.0.1:5081/realms/business", "subject", "sid", "jti"), CancellationToken.None));
+        Assert.False(await business.ApplyAsync(new("http://127.0.0.1:5081/realms/platform-admin", "subject", "sid", "jti"), CancellationToken.None));
+    }
+
+    [Fact]
     public void RejectsMalformedConfigurationWithoutEchoingIt()
     {
         var error = Assert.Throws<InvalidOperationException>(() =>

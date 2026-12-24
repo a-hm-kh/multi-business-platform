@@ -169,7 +169,7 @@ def organization_account_policy_checks():
     for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions','customer_session_bindings'):
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Account policy fixture rollback failed'
-    print('PASS: independent immutable account scope, open-ended 72-hour simulated lifecycle, multi-device suspension, other account unaffected and audit')
+    print('PASS: independent immutable account scope, uniform original-authentication deadline, multi-device suspension, other account unaffected and audit')
 
 
 def provider_logout_receipt_checks():
@@ -261,9 +261,10 @@ def provider_reservation_cancellation_checks():
     for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Cancellation fixture rollback failed'
-    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_cancel_reservation_fixture'")
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_cancel_reservation_fixture','platform_abandoned_fixture')")
     assert result.returncode == 0 and result.stdout.strip() == '0', 'Cancellation fixture role survived rollback'
     print('PASS: irreversible unbound and bound reservation cancellation, exact audit retry, expired/staged boundaries and scoped privileges')
+    print('PASS: abandoned reservation observation leases, exact scope and delayed create without adoption')
 
 
 def verified_provider_staging_checks():
@@ -380,9 +381,10 @@ def provider_enablement_checks():
     for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
         result = runtime_sql(f'SELECT count(*) FROM control.{table}')
         assert result.returncode == 0 and result.stdout.strip() == '0', 'Provider enablement fixture rollback failed'
-    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_enablement_fixture'")
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_enablement_fixture','platform_expired_enablement_fixture')")
     assert result.returncode == 0 and result.stdout.strip() == '0', 'Provider enablement fixture role survived rollback'
     print('PASS: one-shot provider enablement, explicit activation grant, exact credential and local activation denial')
+    print('PASS: expired never-activated enablement scoped lease, disabled evidence and delayed-write recheck')
 
 
 def verified_target_login_checks():
@@ -400,6 +402,144 @@ def verified_target_login_checks():
     result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_target_login_fixture'")
     assert result.returncode == 0 and result.stdout.strip() == '0', 'Verified target login fixture role survived rollback'
     print('PASS: verified target login evidence, exact subject/session, freshness, logout barrier and local activation denial')
+
+
+def verified_identity_operations_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=24")
+    assert result.returncode == 0 and result.stdout.strip() == 'verified_local_activation'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=25")
+    assert result.returncode == 0 and result.stdout.strip() == 'scoped_account_management'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=26")
+    assert result.returncode == 0 and result.stdout.strip() == 'uniform_session_deadline'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=27")
+    assert result.returncode == 0 and result.stdout.strip() == 'provider_suspension_reconciliation'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=28")
+    assert result.returncode == 0 and result.stdout.strip() == 'account_management_authentication_binding'
+    fixture = (ROOT / 'database/platform/tests/verified_identity_operations.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Verified identity operations fixture failed: ' + result.stderr
+    for table in ('organizations','identity_accounts','organization_memberships','external_identities','customer_sessions'):
+        result = runtime_sql(f'SELECT count(*) FROM control.{table}')
+        assert result.returncode == 0 and result.stdout.strip() == '0', 'Verified identity operations fixture rollback failed'
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_local_activation_fixture','platform_account_management_fixture','platform_suspension_fixture','platform_queued_suspension_fixture')")
+    assert result.returncode == 0 and result.stdout.strip() == '0', 'Verified identity operations fixture role survived rollback'
+    print('PASS: atomic provider-backed activation, ordinary session management, isolated scope and actor audit')
+    print('PASS: durable suspension reconciliation intent, exact identity evidence and replay/privilege denial')
+    print('PASS: automatic suspension claim, lease expiry and exact acknowledgement; legacy bypass denied')
+
+
+def administrator_session_checks():
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=29")
+    assert result.returncode == 0 and result.stdout.strip() == 'platform_administrator_sessions'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=30")
+    assert result.returncode == 0 and result.stdout.strip() == 'administrator_grant_reauthentication'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=31")
+    assert result.returncode == 0 and result.stdout.strip() == 'administrator_provider_logout'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=32")
+    assert result.returncode == 0 and result.stdout.strip() == 'administrator_session_management'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=33")
+    assert result.returncode == 0 and result.stdout.strip() == 'administrator_revocation_reconciliation'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=34")
+    assert result.returncode == 0 and result.stdout.strip() == 'organization_owner_mfa'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=35")
+    assert result.returncode == 0 and result.stdout.strip() == 'identity_recovery_and_notifications'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=36")
+    assert result.returncode == 0 and result.stdout.strip() == 'verified_recovery_completion'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=37")
+    assert result.returncode == 0 and result.stdout.strip() == 'recovery_start_boundary'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=38")
+    assert result.returncode == 0 and result.stdout.strip() == 'administrator_revocation_worker'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=39")
+    assert result.returncode == 0 and result.stdout.strip() == 'expired_enablement_reconciliation'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=40")
+    assert result.returncode == 0 and result.stdout.strip() == 'abandoned_reservation_observation'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=41")
+    assert result.returncode == 0 and result.stdout.strip() == 'recovery_dispatch_queue'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=42")
+    assert result.returncode == 0 and result.stdout.strip() == 'suspension_dispatch_queue'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=43")
+    assert result.returncode == 0 and result.stdout.strip() == 'initial_security_contact_proof'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=44")
+    assert result.returncode == 0 and result.stdout.strip() == 'initial_contact_approval'
+    fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Administrator session fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_admin_session_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: independent administrative grants, immutable original-auth deadline, revocation, suspension isolation and audit')
+    print('PASS: reactivated administrator requires fresh authentication; old unseen session and exact barrier denied')
+    fixture = (ROOT / 'database/platform/tests/platform_administrator_logout.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Administrator logout fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_admin_logout_fixture','platform_admin_issue_fixture')")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: separate administrative logout receipt, pre-issuance barrier, replay denial, scoped revocation and isolation')
+    fixture = (ROOT / 'database/platform/tests/platform_administrator_session_management.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Administrator management fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_admin_management_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: own administrator session list, scoped device revocation, exact authentication and actor audit')
+    fixture = (ROOT / 'database/platform/tests/platform_administrator_revocation_reconciliation.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Administrator reconciliation fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_admin_reconciliation_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: durable administrator revocation obligation and exact signed receipt reconciliation')
+    print('PASS: exact administrator reconciliation worker lease and independent absence evidence; late signed receipt preserved')
+    fixture = (ROOT / 'database/platform/tests/organization_owner_mfa.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Owner MFA fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_owner_mfa_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: mandatory owner MFA session issuance boundary, old session revocation and ordinary isolation')
+    fixture = (ROOT / 'database/platform/tests/identity_recovery_and_notifications.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Identity recovery fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname IN ('platform_recovery_fixture','platform_notification_fixture','platform_recovery_start_fixture','platform_recovery_dispatch_fixture')")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: scoped administrative recovery, credential cutoff, immutable contact, security audit and notification lease')
+    print('PASS: realm-scoped automatic recovery dispatch claim, capability isolation and no uncertain redispatch')
+    print('PASS: privileged recovery blocks missing MFA, completing tokens and ordinary owner issuance; fresh deadline and audit')
+    fixture = (ROOT / 'database/platform/tests/initial_security_contact_proof.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Initial security contact proof fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_contact_proof_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: approved initial contact challenge, delivery and confirmation bound to exact local session; expiry, replay, cross-scope and revoked MFA denial')
+    fixture = (ROOT / 'database/platform/tests/initial_contact_approval.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Initial contact approval fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_contact_approval_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: separate scoped contact approval, exact current administrator session, no self-approval or destination replacement')
 
 
 def main():
@@ -443,6 +583,8 @@ def main():
     recipient_password_setup_checks()
     provider_enablement_checks()
     verified_target_login_checks()
+    verified_identity_operations_checks()
+    administrator_session_checks()
     try:
         compose('stop', 'postgres')
         wait_status('/health/live', 200, 'healthy')

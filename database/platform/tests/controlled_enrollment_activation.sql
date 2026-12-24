@@ -21,8 +21,8 @@ BEGIN
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'actor',actor,true),(iss,'approver-only',approver_only,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,org),(approver_only,org);
  INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES(actor,org);
- actor_session:=control.issue_customer_session(iss,'actor','device',org);
- IF actor_session IS NULL OR control.issue_customer_session(iss,'approver-only','device',org) IS NULL THEN
+ actor_session:=control.issue_customer_session(iss,'actor','device',org, date_trunc('second',transaction_timestamp()));
+ IF actor_session IS NULL OR control.issue_customer_session(iss,'approver-only','device',org, date_trunc('second',transaction_timestamp())) IS NULL THEN
   RAISE EXCEPTION 'Activation actor fixture failed'; END IF;
  IF NOT control.approve_customer_enrollment(req,org,iss,'actor','device',iss,'target')
  OR NOT control.approve_customer_enrollment(pending,org,iss,'actor','device',iss,'pending')
@@ -49,7 +49,7 @@ BEGIN
  OR has_function_privilege('platform_enrollment_writer','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE')
  OR has_function_privilege('platform_session_writer','control.activate_customer_enrollment(uuid,uuid,text,text,text)','EXECUTE')
  OR has_function_privilege('platform_activation_fixture','control.stage_customer_enrollment(uuid,uuid,text,text)','EXECUTE')
- OR has_function_privilege('platform_activation_fixture','control.issue_customer_session(text,text,text,uuid)','EXECUTE')
+ OR has_function_privilege('platform_activation_fixture','control.issue_customer_session(text,text,text,uuid,timestamptz)','EXECUTE')
  OR has_table_privilege('platform_activation_fixture','control.identity_accounts','UPDATE')
  OR has_table_privilege('platform_activation_fixture','control.approved_enrollments','UPDATE')
  OR has_table_privilege('platform_activation_fixture','control.enrollment_activator_grants','INSERT')

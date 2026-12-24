@@ -20,8 +20,8 @@ BEGIN
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'actor',actor,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,org);
  INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES(actor,org);
- v_session:=control.issue_customer_session(iss,'actor','device',org);
- IF v_session IS NULL OR control.issue_customer_session(iss,'actor','other-device',org) IS NULL
+ v_session:=control.issue_customer_session(iss,'actor','device',org, date_trunc('second',transaction_timestamp()));
+ IF v_session IS NULL OR control.issue_customer_session(iss,'actor','other-device',org, date_trunc('second',transaction_timestamp())) IS NULL
  THEN RAISE EXCEPTION 'Missing actor sessions'; END IF;
  nonce:=control.reserve_provider_enrollment(req,org,iss,'actor','device');
  nonce2:=control.reserve_provider_enrollment(stranded,org,iss,'actor','device');
@@ -81,7 +81,7 @@ BEGIN
  AND observed_session_id=v_session AND provider_credential_id=v_credential)
  OR NOT EXISTS(SELECT 1 FROM control.initial_credential_writes WHERE request_id=stranded AND observed_at IS NULL)
  OR control.activate_customer_enrollment(req,org,iss,'actor','device')
- OR control.issue_customer_session(iss,v_subject::text,'target-device',org) IS NOT NULL
+ OR control.issue_customer_session(iss,v_subject::text,'target-device',org, date_trunc('second',transaction_timestamp())) IS NOT NULL
  OR EXISTS(SELECT 1 FROM control.identity_accounts WHERE id=v_account AND is_active)
  THEN RAISE EXCEPTION 'Initial write audit or inactive boundary failed'; END IF;
 END

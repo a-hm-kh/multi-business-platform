@@ -21,17 +21,17 @@ BEGIN
     IF EXISTS (SELECT 1 FROM control.organization_memberships WHERE account_id IN (a,b) AND is_active) THEN
         RAISE EXCEPTION 'New memberships must default to inactive';
     END IF;
-    INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at)
-        VALUES (sid,a,org_a,t,t+interval '5 minutes');
+    INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,authenticated_at)
+        VALUES (sid,a,org_a,t,t+interval '5 minutes',t);
     BEGIN
-        INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at)
-            VALUES (gen_random_uuid(),a,org_b,t,t+interval '5 minutes');
+        INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,authenticated_at)
+            VALUES (gen_random_uuid(),a,org_b,t,t+interval '5 minutes',t);
         RAISE EXCEPTION 'Cross-membership session unexpectedly accepted';
     EXCEPTION WHEN foreign_key_violation THEN NULL;
     END;
     BEGIN
-        INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at)
-            VALUES (gen_random_uuid(),a,org_a,t,t);
+        INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,authenticated_at)
+            VALUES (gen_random_uuid(),a,org_a,t,t,t);
         RAISE EXCEPTION 'Zero-length session unexpectedly accepted';
     EXCEPTION WHEN check_violation THEN NULL;
     END;

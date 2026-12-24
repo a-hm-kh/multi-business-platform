@@ -6,6 +6,7 @@ internal sealed class IdentityAccountRecord
 {
     public Guid Id { get; set; }
     public Guid? OrganizationId { get; set; }
+    public DateTimeOffset? OwnerMfaRequiredSince { get; set; }
     public bool IsActive { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
 }
@@ -24,6 +25,8 @@ internal sealed class CustomerSessionRecord
     public Guid AccountId { get; set; }
     public Guid OrganizationId { get; set; }
     public DateTimeOffset IssuedAt { get; set; }
+    public DateTimeOffset? AuthenticatedAt { get; set; }
+    public bool OwnerMfaVerified { get; set; }
     public DateTimeOffset? ExpiresAt { get; set; }
     public DateTimeOffset? RevokedAt { get; set; }
 }

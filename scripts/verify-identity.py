@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from live_identity_login import verify_live_login, verify_live_enrollment
+from live_identity_login import verify_live_login, verify_live_enrollment, browser_login
 from provider_renewal_boundary import verify_provider_boundary
 from live_provider_logout import verify_live_logout
 from enrollment_mfa_fixture import configure_mfa_fixture, add_fixture_otp
@@ -163,10 +163,70 @@ def main():
                              credentials=[{'type': 'password', 'value': witness_password, 'temporary': False}])
         witness_otp = add_fixture_otp(witness_actor)
         fixture['users'].append(witness_actor)
+        owner_subject = str(uuid.uuid4())
+        owner_user = 'owner-fixture-' + uuid.uuid4().hex[:12]
+        owner_password = secrets.token_hex(32)
+        owner_actor = dict(fixture['users'][0], id=owner_subject, username=owner_user,
+                           email=owner_user + '@example.invalid',
+                           credentials=[{'type': 'password', 'value': owner_password, 'temporary': False}])
+        owner_otp = add_fixture_otp(owner_actor)
+        fixture['users'].append(owner_actor)
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
+        # Actual admin realm, disposable import only. Keep the native client
+        # disabled until the existing disabled-client assertion has passed.
+        admin_path = fixture_path.parent / 'platform-admin-realm.json'
+        admin_fixture = json.loads(admin_path.read_text(encoding='utf-8'))
+        admin_subject = str(uuid.uuid4())
+        admin_user = 'admin-fixture-' + uuid.uuid4().hex[:12]
+        admin_password = secrets.token_hex(32)
+        admin_actor = dict(fixture['users'][0], id=admin_subject, username=admin_user,
+                           email=admin_user + '@example.invalid',
+                           credentials=[{'type': 'password', 'value': admin_password, 'temporary': False}])
+        admin_otp = configure_mfa_fixture(admin_fixture, admin_actor)
+        recovery_admin_subject = str(uuid.uuid4())
+        recovery_admin_user = 'recover-admin-fixture-' + uuid.uuid4().hex[:12]
+        recovery_admin_password = secrets.token_hex(32)
+        recovery_admin_actor = dict(fixture['users'][0], id=recovery_admin_subject, username=recovery_admin_user,
+                                    email=recovery_admin_user + '@example.invalid',
+                                    credentials=[{'type': 'password', 'value': recovery_admin_password, 'temporary': False}])
+        recovery_admin_otp = add_fixture_otp(recovery_admin_actor)
+        admin_fixture['users'] = [admin_actor, recovery_admin_actor]
+        admin_native = admin_fixture['clients'][0]
+        require(admin_native['enabled'] is False, 'Checked-in admin client must remain disabled')
+        admin_native['attributes']['backchannel.logout.url'] = 'http://logout-receiver:8080/admin-backchannel'
+        admin_native['attributes']['backchannel.logout.session.required'] = 'true'
+        admin_native['protocolMappers'] = [{
+            'name': 'admin-api-audience', 'protocol': 'openid-connect',
+            'protocolMapper': 'oidc-audience-mapper', 'consentRequired': False,
+            'config': {'included.custom.audience': 'platform-admin-api',
+                       'id.token.claim': 'false', 'access.token.claim': 'true'}
+        }]
+        admin_introspection_secret = secrets.token_hex(32)
+        admin_fixture['clients'].append({
+            'clientId': 'platform-admin-api', 'enabled': True, 'protocol': 'openid-connect',
+            'publicClient': False, 'clientAuthenticatorType': 'client-secret',
+            'secret': admin_introspection_secret, 'standardFlowEnabled': False,
+            'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,
+            'serviceAccountsEnabled': False, 'fullScopeAllowed': False,
+            'redirectUris': [], 'webOrigins': []
+        })
+        admin_path.write_text(json.dumps(admin_fixture), encoding='utf-8')
         shutil.copy2(ROOT / 'tests/identity-fixtures/logout_receiver.py', work)
+        shutil.copy2(ROOT / 'scripts/security_mail_capture.py', work)
         override = work / 'logout.override.yaml'
         override.write_text("""services:
+  recovery-mail:
+    image: python:3.13-slim
+    command: ["python", "-B", "/fixture/mail.py"]
+    user: "65534:65534"
+    read_only: true
+    volumes:
+      - ./security_mail_capture.py:/fixture/mail.py:ro
+    ports:
+      - "127.0.0.1::8080"
+    networks: [identity-front]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
   logout-receiver:
     image: python:3.13-slim
     command: ["python", "-B", "/fixture/receiver.py"]
@@ -191,7 +251,7 @@ def main():
             if check and result.returncode:
                 error = result.stderr
                 for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret,
-                               coordinator_password, coordinator_otp, witness_password, witness_otp]:
+                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp, admin_introspection_secret, owner_password, owner_otp, recovery_admin_password, recovery_admin_otp]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -290,6 +350,33 @@ def main():
                                          coordinator_user, coordinator_password, coordinator_subject,
                                          coordinator_otp, introspection_secret, witness_user, witness_password,
                                          witness_subject, witness_otp)
+            # Only the disposable realm is changed. Issue a real low-assurance
+            # token to prove the API rejects it, then enforce provider minimum MFA.
+            from admin_identity_fixture import verify_admin_identity
+            verify_admin_identity(base, passwords['IDENTITY_ADMIN_PASSWORD'], ROOT, admin, business,
+                                  admin_user, admin_password, admin_subject, admin_otp, username, password, admin_introspection_secret,
+                                  'http://' + address)
+            from owner_identity_fixture import verify_owner_identity
+            verify_owner_identity(base, ROOT, business, owner_user, owner_password, owner_subject, owner_otp,
+                                  username, password, introspection_secret)
+            from notification_identity_fixture import verify_security_notification
+            verify_security_notification(base, ROOT, business, username, password, subject)
+            from contact_proof_fixture import verify_initial_contact_proof
+            verify_initial_contact_proof(base, ROOT, business, username, password, subject,
+                                         second_user, second_password, username + '@example.invalid', introspection_secret)
+            from recovery_dispatch_fixture import verify_recovery_dispatch
+            mail_address = run('port', 'recovery-mail', '8080').stdout.strip()
+            require(mail_address.startswith('127.0.0.1:') and mail_address.rsplit(':', 1)[1].isdecimal(), 'Unexpected recovery mail binding')
+            recovery_secret = verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
+                                     username, password, subject, 'http://' + mail_address, introspection_secret)
+            verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
+                                     owner_user, owner_password, owner_subject, 'http://' + mail_address, introspection_secret,
+                                     owner_otp=owner_otp, existing_secret=recovery_secret)
+            from administrator_recovery_fixture import verify_administrator_recovery
+            verify_administrator_recovery(base, ROOT, admin, passwords['IDENTITY_ADMIN_PASSWORD'],
+                                          recovery_admin_user, recovery_admin_password, recovery_admin_subject, recovery_admin_otp,
+                                          'http://' + mail_address, admin_introspection_secret,
+                                          (admin_user, admin_password, admin_subject, admin_otp))
             run('restart', 'keycloak')
             wait_json(health + '/health/ready')
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')

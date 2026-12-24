@@ -201,10 +201,18 @@ internal static class ProvisioningCoordinatorProbe
                 {
                     if (issued is null || recipientChallenge is not null)
                         throw new InvalidOperationException("Unexpected handoff challenge.");
-                    // Disposable simulation only: copy to a distinct recipient
-                    // buffer and dispose of the issuing buffer. No real channel
-                    // or proof of a human recipient's identity is implemented.
-                    recipientChallenge = new CredentialSetupTicket(issued.Bytes.ToArray());
+                    // Actual SMTP transfer to a disposable, independently
+                    // read recipient mailbox. No human identity claim.
+                    var mail = new SecurityMailTransport("127.0.0.1", int.Parse(Required("PROBE_MAIL_PORT")),
+                        "security@example.invalid", null, null, disposableLoopback: true);
+                    if (!await mail.SendHandoffAsync("recipient@example.invalid", issued, context.RequestAborted))
+                        return Results.StatusCode(503);
+                    using var recipient = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+                        { Timeout = TimeSpan.FromSeconds(10) };
+                    var proof = await recipient.GetStringAsync("http://127.0.0.1:" + int.Parse(Required("PROBE_RECIPIENT_PORT")) + "/handoff",
+                        context.RequestAborted);
+                    if (proof.Length != 64) throw new InvalidOperationException("Invalid captured handoff code.");
+                    recipientChallenge = new CredentialSetupTicket(Convert.FromHexString(proof));
                 }
                 else if (issued is not null) throw new InvalidOperationException("Challenge returned on denial.");
                 return CredentialResult(result.Outcome);
@@ -282,6 +290,44 @@ internal static class ProvisioningCoordinatorProbe
         TargetProofRoute("/target-proof-wrong-org", stageRequest, other, credentialSetup);
         TargetProofRoute("/target-proof-unavailable", stageRequest, organization, unavailableCredentialSetup);
         TargetProofRoute("/target-proof-cancelled", requestId, organization, credentialSetup);
+        var localActivation = new VerifiedLocalActivation(Required("PROBE_LOCAL_ACTIVATION_CONNECTION"), introspection, provider);
+        var management = new VerifiedAccountManagement(Required("PROBE_ACCOUNT_MANAGEMENT_CONNECTION"), introspection);
+        ActivationActorEvidence? actorEvidence = null;
+        Guid issuedSession = Guid.Empty;
+        app.MapPost("/capture-actor", (HttpContext context) =>
+        {
+            actorEvidence = ActivationActorEvidence.Capture(context);
+            return actorEvidence is null ? Results.StatusCode(403) : Results.NoContent();
+        }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        void LocalActivationRoute(string route, Guid org)
+        {
+            app.MapPost(route, (Func<HttpContext, Task<IResult>>)(async context =>
+                CredentialResult(await localActivation.ActivateAsync(context, actorEvidence, stageRequest, org, context.RequestAborted))))
+                .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        }
+        LocalActivationRoute("/activate-local", organization);
+        LocalActivationRoute("/activate-local-wrong-org", other);
+        app.MapPost("/issue-ordinary", (Func<HttpContext, Task<IResult>>)(async context =>
+        {
+            var result = await management.IssueAsync(context, organization, context.RequestAborted);
+            if (result.SessionId is Guid id) issuedSession = id;
+            return CredentialResult(result.Outcome);
+        })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/list-own", (Func<HttpContext, Task<IResult>>)(async context =>
+        {
+            var result = await management.ListAsync(context, organization, context.RequestAborted);
+            if (result.Sessions is { } sessions && (sessions.GetArrayLength() != 1 ||
+                sessions[0].GetProperty("session_id").GetGuid() != issuedSession ||
+                !sessions[0].GetProperty("is_current").GetBoolean()))
+                throw new InvalidOperationException("Unexpected own-session listing.");
+            return CredentialResult(result.Outcome);
+        })).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/revoke-own", (Func<HttpContext, Task<IResult>>)(async context =>
+            CredentialResult((await management.RevokeAsync(context, organization, issuedSession, context.RequestAborted)).Outcome)))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/suspend-ordinary", (Func<HttpContext, Task<IResult>>)(async context =>
+            CredentialResult((await management.SuspendAsync(context, organization, Guid.Parse(Required("PROBE_TARGET_ACCOUNT")), context.RequestAborted)).Outcome)))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
         {
@@ -391,7 +437,7 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/handoff-confirm", Required("PROBE_LOW_ACTOR_TOKEN"), HttpStatusCode.Forbidden);
                     await Expect("/handoff-confirm", actorToken, HttpStatusCode.NoContent);
                     await Expect("/handoff-confirm", actorToken, HttpStatusCode.Forbidden);
-                    Console.WriteLine("PASS: simulated supervised handoff challenge confirmed once under exact credential and current MFA; no recipient identity claim");
+                    Console.WriteLine("PASS: actual SMTP supervised handoff challenge received and confirmed once under exact credential and current MFA; no human identity claim");
                     break;
                 case "credential-retry":
                     await Expect("/credential-issue", actorToken, HttpStatusCode.Conflict);
@@ -466,6 +512,50 @@ internal static class ProvisioningCoordinatorProbe
                     await Expect("/target-proof", targetToken, HttpStatusCode.NoContent);
                     await Expect("/target-proof", targetToken, HttpStatusCode.Forbidden);
                     Console.WriteLine("PASS: exact live target login evidence committed once without local activation");
+                    break;
+                case "suspension-unavailable":
+                    var unavailableReconciler = new ProviderSuspensionReconciler(Required("PROBE_SUSPENSION_CONNECTION"), unavailable);
+                    if (await unavailableReconciler.ReconcileAsync(stageRequest, default) != CredentialSetupOutcome.Unavailable)
+                        throw new InvalidOperationException("Unavailable provider unexpectedly acknowledged suspension.");
+                    Console.WriteLine("PASS: unavailable provider leaves committed local suspension pending");
+                    break;
+                case "queued-suspension-unavailable":
+                    var queuedUnavailable = new QueuedSuspensionReconciler(Required("PROBE_QUEUED_SUSPENSION_CONNECTION"), unavailable);
+                    if (await queuedUnavailable.RunOnceAsync(default) != SuspensionWorkOutcome.Pending ||
+                        await queuedUnavailable.RunOnceAsync(default) != SuspensionWorkOutcome.Empty)
+                        throw new InvalidOperationException("Unavailable queued suspension retried before lease expiry.");
+                    Console.WriteLine("PASS: queued suspension outage leaves exact claim pending without immediate retry");
+                    break;
+                case "suspension-reconcile":
+                    var reconciler = new ProviderSuspensionReconciler(Required("PROBE_SUSPENSION_CONNECTION"), provider);
+                    if (await reconciler.ReconcileAsync(requestId, default) != CredentialSetupOutcome.Denied ||
+                        await reconciler.ReconcileAsync(stageRequest, default) != CredentialSetupOutcome.Denied)
+                        throw new InvalidOperationException("Unexpected suspension reconciliation replay outcome.");
+                    Console.WriteLine("PASS: exact suspended provider account disabled and observed once; unrelated request and replay denied");
+                    break;
+                case "local-operations":
+                    var liveTarget = Required("PROBE_TARGET_TOKEN");
+                    var liveWitness = Required("PROBE_WITNESS_TOKEN");
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/issue-ordinary", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/capture-actor", Required("PROBE_WITNESS_LOW_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/capture-actor", actorToken, HttpStatusCode.NoContent);
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/capture-actor", liveWitness, HttpStatusCode.NoContent);
+                    await Expect("/activate-local-wrong-org", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/issue-ordinary", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/issue-ordinary", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/list-own", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/revoke-own", liveWitness, HttpStatusCode.Forbidden);
+                    await Expect("/revoke-own", liveTarget, HttpStatusCode.NoContent);
+                    await Expect("/issue-ordinary", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/list-own", liveTarget, HttpStatusCode.Forbidden);
+                    await Expect("/suspend-ordinary", Required("PROBE_WITNESS_LOW_TOKEN"), HttpStatusCode.Forbidden);
+                    await Expect("/suspend-ordinary", liveWitness, HttpStatusCode.NoContent);
+                    await Expect("/activate-local", liveTarget, HttpStatusCode.Forbidden);
+                    Console.WriteLine("PASS: live atomic local activation, original-auth session issuance, self revocation and scoped MFA suspension");
                     break;
                 case "target-proof-retry":
                     await Expect("/target-proof", Required("PROBE_TARGET_TOKEN"), HttpStatusCode.Forbidden);

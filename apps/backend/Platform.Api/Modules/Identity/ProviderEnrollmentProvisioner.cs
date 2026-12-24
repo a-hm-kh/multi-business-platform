@@ -252,6 +252,69 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         }
     }
 
+    // Only a committed suspension intent can reach this internal adapter.
+    // Retry converges on disabled; it never creates, enables or deletes an identity.
+    internal async Task<ProviderProvisioningResult> DisableSuspendedRecipientAsync(ProviderEnrollmentReservation reservation,
+        Guid expectedSubject, Guid expectedCredential, CancellationToken cancellationToken)
+    {
+        if (reservation.OrganizationId == Guid.Empty || reservation.RequestId == Guid.Empty ||
+            reservation.OwnershipNonce == Guid.Empty || expectedSubject == Guid.Empty || expectedCredential == Guid.Empty)
+            return new(ProviderProvisioningState.Conflict);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        var stage = "suspend-token";
+        try
+        {
+            using var login = new HttpRequestMessage(HttpMethod.Post, origin + "/realms/business/protocol/openid-connect/token");
+            login.Headers.Authorization = authorization;
+            login.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "client_credentials", ["scope"] = "kc-admin-api"
+            });
+            using var response = await client.SendAsync(login, deadline.Token);
+            if (response.StatusCode != HttpStatusCode.OK) return Unavailable(stage, response.StatusCode);
+            using var tokenDoc = await ReadJsonAsync(response, deadline.Token);
+            if (!ReadString(tokenDoc.RootElement, "access_token", out var token) || token.Length > 16384 ||
+                !ReadString(tokenDoc.RootElement, "token_type", out var type) || type != "Bearer")
+                return Unavailable("suspend-token-format");
+            stage = "suspend-precheck";
+            // A previous dispatch may have committed even if its response was lost.
+            // Observe an already disabled exact account without another write.
+            var disabled = await LookupAsync(reservation, token, deadline.Token, true, true);
+            if (disabled?.State == ProviderProvisioningState.Unavailable) return disabled;
+            if (disabled?.State == ProviderProvisioningState.RecipientPasswordObserved &&
+                disabled.Subject == expectedSubject.ToString("D") && disabled.CredentialId == expectedCredential)
+                return disabled;
+            var before = await LookupAsync(reservation, token, deadline.Token, true, true, true);
+            if (before?.State == ProviderProvisioningState.Unavailable) return before;
+            if (before?.State != ProviderProvisioningState.EnabledRecipientObserved ||
+                !Guid.TryParseExact(before.Subject, "D", out var actual) || actual != expectedSubject ||
+                before.CredentialId != expectedCredential)
+                return new(ProviderProvisioningState.Conflict);
+            stage = "suspend-dispatch";
+            using var enable = Request(HttpMethod.Put, "/users/" + expectedSubject.ToString("D"), token);
+            enable.Content = new StringContent("{\"enabled\":false}", Encoding.UTF8, "application/json");
+            using var written = await client.SendAsync(enable, deadline.Token);
+            if (written.StatusCode != HttpStatusCode.NoContent) return Unavailable(stage, written.StatusCode);
+            stage = "suspend-readback";
+            var after = await LookupAsync(reservation, token, deadline.Token, true, true);
+            if (after?.State == ProviderProvisioningState.Unavailable) return after;
+            if (after?.State != ProviderProvisioningState.RecipientPasswordObserved ||
+                !Guid.TryParseExact(after.Subject, "D", out actual) || actual != expectedSubject ||
+                after.CredentialId != expectedCredential)
+                return new(ProviderProvisioningState.Conflict);
+            return after;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Unavailable(stage + "-timeout");
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or JsonException or InvalidOperationException)
+        {
+            return Unavailable(stage + (error is JsonException ? "-json" : "-transport"));
+        }
+    }
+
     private static ProviderProvisioningResult Unavailable(string stage, HttpStatusCode? status = null) =>
         new(ProviderProvisioningState.Unavailable, DiagnosticStage: stage, HttpStatus: status is null ? null : (int)status.Value);
 

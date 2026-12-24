@@ -71,6 +71,7 @@ internal sealed class ControlDbContext : DbContext
         accounts.ToTable("identity_accounts").HasKey(x => x.Id);
         accounts.Property(x => x.Id).HasColumnName("id").ValueGeneratedNever();
         accounts.Property(x => x.OrganizationId).HasColumnName("organization_id");
+        accounts.Property(x => x.OwnerMfaRequiredSince).HasColumnName("owner_mfa_required_since");
         accounts.Property(x => x.IsActive).HasColumnName("is_active");
         accounts.Property(x => x.CreatedAt).HasColumnName("created_at");
 
@@ -92,6 +93,8 @@ internal sealed class ControlDbContext : DbContext
         sessions.Property(x => x.AccountId).HasColumnName("account_id");
         sessions.Property(x => x.OrganizationId).HasColumnName("organization_id");
         sessions.Property(x => x.IssuedAt).HasColumnName("issued_at");
+        sessions.Property(x => x.AuthenticatedAt).HasColumnName("authenticated_at");
+        sessions.Property(x => x.OwnerMfaVerified).HasColumnName("owner_mfa_verified");
         sessions.Property(x => x.ExpiresAt).HasColumnName("expires_at");
         sessions.Property(x => x.RevokedAt).HasColumnName("revoked_at");
         sessions.HasOne<OrganizationMembershipRecord>().WithMany()

@@ -31,21 +31,21 @@ DECLARE
   i text := 'https://fixture.invalid';
   s uuid;
 BEGIN
-  IF control.issue_customer_session(i,'unknown','s1',a) IS NOT NULL
-     OR control.issue_customer_session(i,'inactive-link','s1',a) IS NOT NULL
-     OR control.issue_customer_session(i,'inactive-account','s1',a) IS NOT NULL
-     OR control.issue_customer_session(i,'active','s1',c) IS NOT NULL
-     OR control.issue_customer_session(i,'active','s1',gen_random_uuid()) IS NOT NULL
-     OR control.issue_customer_session(i,'active',' ',a) IS NOT NULL
-     OR control.issue_customer_session(i,'active',NULL,a) IS NOT NULL
-     OR control.issue_customer_session('https://other.invalid','active','s1',a) IS NOT NULL THEN
+  IF control.issue_customer_session(i,'unknown','s1',a, date_trunc('second',transaction_timestamp())) IS NOT NULL
+     OR control.issue_customer_session(i,'inactive-link','s1',a, date_trunc('second',transaction_timestamp())) IS NOT NULL
+     OR control.issue_customer_session(i,'inactive-account','s1',a, date_trunc('second',transaction_timestamp())) IS NOT NULL
+     OR control.issue_customer_session(i,'active','s1',c, date_trunc('second',transaction_timestamp())) IS NOT NULL
+     OR control.issue_customer_session(i,'active','s1',gen_random_uuid(), date_trunc('second',transaction_timestamp())) IS NOT NULL
+     OR control.issue_customer_session(i,'active',' ',a, date_trunc('second',transaction_timestamp())) IS NOT NULL
+     OR control.issue_customer_session(i,'active',NULL,a, date_trunc('second',transaction_timestamp())) IS NOT NULL
+     OR control.issue_customer_session('https://other.invalid','active','s1',a, date_trunc('second',transaction_timestamp())) IS NOT NULL THEN
      RAISE EXCEPTION 'Invalid issuance accepted';
   END IF;
-  s := control.issue_customer_session(i,'active','s1',a);
-  IF s IS NULL OR control.issue_customer_session(i,'active','s1',a) IS DISTINCT FROM s THEN
+  s := control.issue_customer_session(i,'active','s1',a, date_trunc('second',transaction_timestamp()));
+  IF s IS NULL OR control.issue_customer_session(i,'active','s1',a, date_trunc('second',transaction_timestamp())) IS DISTINCT FROM s THEN
      RAISE EXCEPTION 'Issue/idempotency failed';
   END IF;
-  IF control.issue_customer_session(i,'active','s1',b) IS NOT NULL THEN
+  IF control.issue_customer_session(i,'active','s1',b, date_trunc('second',transaction_timestamp())) IS NOT NULL THEN
      RAISE EXCEPTION 'Existing provider session switched organization';
   END IF;
   IF control.revoke_customer_session(i,'active','unknown') OR
@@ -53,10 +53,10 @@ BEGIN
      NOT control.revoke_customer_session(i,'active','s1') THEN
      RAISE EXCEPTION 'Revocation/idempotency failed';
   END IF;
-  IF control.issue_customer_session(i,'active','s1',a) IS NOT NULL THEN
+  IF control.issue_customer_session(i,'active','s1',a, date_trunc('second',transaction_timestamp())) IS NOT NULL THEN
      RAISE EXCEPTION 'Revoked session revived';
   END IF;
-  IF control.issue_customer_session(i,'active','s2',a) IS NULL THEN
+  IF control.issue_customer_session(i,'active','s2',a, date_trunc('second',transaction_timestamp())) IS NULL THEN
      RAISE EXCEPTION 'New provider session denied';
   END IF;
   BEGIN
@@ -79,7 +79,7 @@ BEGIN
      OR (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='issued') <> 2
      OR (SELECT count(*) FROM control.session_lifecycle_audit WHERE event_type='revoked') <> 1
      OR (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NOT NULL) <> 1
-     OR EXISTS (SELECT 1 FROM control.customer_sessions WHERE expires_at IS NOT NULL)
+     OR EXISTS (SELECT 1 FROM control.customer_sessions WHERE authenticated_at IS NULL OR expires_at IS DISTINCT FROM authenticated_at+interval '12 hours')
      OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname='platform_session_writer' AND (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb)) THEN
      RAISE EXCEPTION 'Session lifecycle persistence, audit or privilege mismatch';
   END IF;
@@ -89,7 +89,7 @@ SET LOCAL ROLE platform_runtime;
 DO $runtime$
 BEGIN
   BEGIN
-     PERFORM control.issue_customer_session('https://fixture.invalid','active','s3','10000000-0000-4000-8000-000000000001');
+     PERFORM control.issue_customer_session('https://fixture.invalid','active','s3','10000000-0000-4000-8000-000000000001', date_trunc('second',transaction_timestamp()));
      RAISE EXCEPTION 'Ordinary runtime can issue session';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;

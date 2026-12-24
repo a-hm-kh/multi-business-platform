@@ -1,4 +1,5 @@
 <Solution>
   <Project Path="apps/backend/Platform.Api/Platform.Api.csproj" />
+  <Project Path="apps/shared/Platform.NativeAuth/Platform.NativeAuth.csproj" />
   <Project Path="tests/Platform.Foundation.Tests/Platform.Foundation.Tests.csproj" />
 </Solution>
