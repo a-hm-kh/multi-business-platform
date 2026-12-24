@@ -195,7 +195,7 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
     print('PASS: independent coordinator fixture actor with real password-only and MFA sessions', flush=True)
     with control_fixture(root, metadata['issuer'], actor_subject, high['access_token'],
                          enrollment_low_actor_token=low['access_token'],
-                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state, abandoned_state):
+                         with_reservation_writer=True) as (config, state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state, abandoned_state, prepare_expired, seed_expired, expired_state):
         def probe(stage, marker, additional_marker=None, handoff_marker=None, recipient_input=None):
             from security_mail_capture import mail_capture
             # Actual SMTP transfer and separate recipient-side read for the
@@ -548,3 +548,91 @@ def verify_provider_provisioning(base, bootstrap_password, root, metadata, actor
                 and len(reserved_users(final_read_token)) == 7,
                 'Delayed provider creation observation adopted or changed local identity')
         print('PASS: actual delayed disabled provider creation observed without adoption, binding, activation or local session', flush=True)
+
+        # Separate real provider target with synthetic previous enablement
+        # evidence, deliberately never activated in the control database.
+        expired = prepare_expired()
+        expired_username = 'enroll-' + expired['org'].replace('-', '') + '-' + expired['request'].replace('-', '')
+        admin = bootstrap_token()
+        expired_attributes = {'platformEnrollmentOwner': [expired['nonce'].replace('-', '')],
+                              'platformEnrollmentOrganization': [expired['org'].replace('-', '')]}
+        require(request('POST', realm + '/users', admin, {'username': expired_username, 'enabled': False,
+                'firstName': 'Expired', 'lastName': 'Fixture',
+                'email': 'expired-' + expired['request'].replace('-', '') + '@example.invalid',
+                'attributes': expired_attributes})[0] == 201, 'Disposable expired target creation failed')
+        matches = admin_json('/users?' + urllib.parse.urlencode({'username': expired_username, 'exact': 'true', 'max': 2}))
+        require(len(matches) == 1, 'Expected one disposable expired target')
+        expired_subject = matches[0]['id']
+        require(request('PUT', realm + '/users/' + expired_subject + '/reset-password', admin,
+                        {'type': 'password', 'value': secrets.token_hex(32), 'temporary': False})[0] == 204,
+                'Disposable expired target password initialization failed')
+        creds = admin_json('/users/' + expired_subject + '/credentials')
+        require(len(creds) == 1 and creds[0]['type'] == 'password', 'Expected exact expired target password metadata')
+        expired_credential = creds[0]['id']
+        seed_expired(expired_subject, expired_credential, expired['nonce'])
+        def set_expired_enabled():
+            # Only the disposable setup service simulates an earlier delayed
+            # enablement write. The maintenance service never enables users.
+            token = bootstrap_token()
+            require(request('PUT', realm + '/users/' + expired_subject, token,
+                            {'enabled': True})[0] == 204, 'Simulated provider enablement failed')
+        def check_expired_provider(enabled):
+            token = scoped_fixture_token()
+            user = admin_json('/users/' + expired_subject, token)
+            credentials = admin_json('/users/' + expired_subject + '/credentials', token)
+            require(user['id'] == expired_subject and user['username'] == expired_username
+                    and user.get('enabled') is enabled and all(user.get('attributes', {}).get(k) == v for k, v in expired_attributes.items())
+                    and len(credentials) == 1 and credentials[0]['id'] == expired_credential
+                    and credentials[0]['type'] == 'password' and 'UPDATE_PASSWORD' not in user.get('requiredActions', []),
+                    'Expired target provider ownership, credential or enabled state mismatch')
+        set_expired_enabled()
+        check_expired_provider(True)
+        expired_env = dict(maintenance_env, SHIFT_IDENTITY_MAINTENANCE_KIND='expired-enablement',
+                           SHIFT_IDENTITY_MAINTENANCE_CONNECTION=config['PROBE_EXPIRED_ENABLEMENT_CONNECTION'])
+        require(expired_state() == {'eligible': False, 'observations': [], 'inactive': True},
+                'Unexpired target unexpectedly eligible')
+        maintenance_once(expired_env, 0, 'maintenance completed=0 pending=0 limit=0')
+        check_expired_provider(True)
+        require(expired_state('expire') == {'eligible': True, 'observations': [], 'inactive': True},
+                'Expired target not selected or local state changed')
+        # Wrong provider secret causes an actual authorization failure after
+        # the durable claim. The worker must leave the lease pending.
+        bad_env = dict(expired_env, SHIFT_IDENTITY_MAINTENANCE_PROVIDER_SECRET=secrets.token_hex(32))
+        result = subprocess.run(['dotnet', 'run', '--project', str(root / 'apps/backend/Platform.Api'),
+            '-c', 'Release', '--no-build', '--no-restore', '--no-launch-profile', '--', '--identity-maintenance-once'],
+            cwd=root, env=bad_env, capture_output=True, text=True, timeout=90)
+        require(result.returncode == 1 and result.stdout.strip() == 'maintenance completed=0 pending=1 limit=0',
+                'Expired enablement provider denial not left pending')
+        pending = expired_state()
+        require(pending['inactive'] and len(pending['observations']) == 1
+                and pending['observations'][0]['attempts'] == 1 and pending['observations'][0]['leased']
+                and pending['observations'][0]['observed_at'] is None, 'Expired enablement pending lease mismatch')
+        restart()
+        require(expired_state() == pending, 'Expired enablement pending lease lost after restart')
+        expired_env['SHIFT_IDENTITY_MAINTENANCE_CONNECTION'] = config['PROBE_EXPIRED_ENABLEMENT_CONNECTION']
+        maintenance_once(expired_env, 0, 'maintenance completed=0 pending=0 limit=0')
+        check_expired_provider(True)
+        expired_state('expire-lease')
+        # Restart may reassign the published database port.
+        expired_env['SHIFT_IDENTITY_MAINTENANCE_CONNECTION'] = config['PROBE_EXPIRED_ENABLEMENT_CONNECTION']
+        maintenance_once(expired_env, 0, 'maintenance completed=1 pending=0 limit=0')
+        check_expired_provider(False)
+        observed = expired_state()
+        require(observed['inactive'] and observed['observations'][0]['attempts'] == 2
+                and observed['observations'][0]['observed_at'] and not observed['observations'][0]['leased'],
+                'Expired enablement disabled readback not committed')
+        # An earlier delayed write can still re-enable the external account.
+        # A scheduled recheck must converge on disabled again, never adopt it.
+        set_expired_enabled()
+        check_expired_provider(True)
+        expired_state('recheck')
+        maintenance_once(expired_env, 0, 'maintenance completed=1 pending=0 limit=0')
+        maintenance_once(expired_env, 0, 'maintenance completed=0 pending=0 limit=0')
+        check_expired_provider(False)
+        final_expired = expired_state()
+        require(final_expired['inactive'] and final_expired['eligible'] and len(final_expired['observations']) == 1
+                and final_expired['observations'][0]['attempts'] == 3 and not final_expired['observations'][0]['leased']
+                and final_expired['observations'][0]['observed_at'] >= observed['observations'][0]['observed_at']
+                and operations_state() == operations,
+                'Expired target recheck, prior organization isolation or local denial mismatch')
+        print('PASS: actual expired enablement compensation survives provider denial and restart; delayed enablement rechecked and disabled without local activation', flush=True)

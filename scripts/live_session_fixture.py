@@ -557,6 +557,7 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'admin_subject=' + admin
                 activation_password = secrets.token_hex(32)
                 management_password = secrets.token_hex(32)
                 abandoned_password = secrets.token_hex(32)
+                expired_password = secrets.token_hex(32)
                 queued_suspension_password = secrets.token_hex(32)
                 reconciliation_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
@@ -605,6 +606,11 @@ CREATE ROLE platform_abandoned_reservation_runtime LOGIN NOSUPERUSER NOCREATEDB 
 GRANT CONNECT ON DATABASE platform_control TO platform_abandoned_reservation_runtime;
 GRANT USAGE ON SCHEMA control TO platform_abandoned_reservation_runtime;
 GRANT EXECUTE ON FUNCTION control.claim_abandoned_reservation(text),control.observe_abandoned_reservation(uuid,uuid,text,uuid,uuid,text,uuid) TO platform_abandoned_reservation_runtime;
+CREATE ROLE platform_expired_enablement_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{expired_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_expired_enablement_runtime;
+GRANT USAGE ON SCHEMA control TO platform_expired_enablement_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_expired_enablement(text),
+ control.observe_expired_enablement_disabled(uuid,uuid,text,uuid,uuid,uuid,uuid) TO platform_expired_enablement_runtime;
 CREATE ROLE platform_queued_suspension_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{queued_suspension_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_queued_suspension_runtime;
 GRANT USAGE ON SCHEMA control TO platform_queued_suspension_runtime;
@@ -685,6 +691,8 @@ has_function_privilege('platform_reservation_runtime','control.issue_credential_
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_account_management_runtime;Password={management_password};SSL Mode=Disable')
                     config['PROBE_ABANDONED_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_abandoned_reservation_runtime;Password={abandoned_password};SSL Mode=Disable')
+                    config['PROBE_EXPIRED_ENABLEMENT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_expired_enablement_runtime;Password={expired_password};SSL Mode=Disable')
                     config['PROBE_QUEUED_SUSPENSION_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_queued_suspension_runtime;Password={queued_suspension_password};SSL Mode=Disable')
                     config['PROBE_SUSPENSION_CONNECTION'] = (
@@ -910,7 +918,69 @@ COMMIT;""", '-v', 'witness=' + witness_account, '-v', 'witness_subject=' + witne
  'request',q.request_id,'attempts',q.attempts,'result',q.last_result,'subject',q.observed_subject,
  'leased',q.lease_id IS NOT NULL,'observed_at',q.last_observed_at,'next_check_at',q.next_check_at)
  ORDER BY q.request_id),'[]'::json) FROM control.abandoned_reservation_observations q;"""))
-                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state, abandoned_state
+                # Separate synthetic prior enrollment history in a fresh
+                # organization. Provider target and password credential below
+                # are real; no production identity or actor is created.
+                expired_org, expired_req, expired_actor, expired_verifier = (str(uuid.uuid4()) for _ in range(4))
+                expired_args = ('-v', 'eorg=' + expired_org, '-v', 'ereq=' + expired_req,
+                                '-v', 'eactor=' + expired_actor, '-v', 'everifier=' + expired_verifier)
+                def prepare_expired():
+                    nonce = sql("""BEGIN;
+INSERT INTO control.organizations(id,name,template_code,status,base_currency,time_zone,language)
+ VALUES(:'eorg','Expired enablement fixture','restaurant','active','USD','UTC','en');
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(:'eactor',:'eorg',true),(:'everifier',:'eorg',true);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(:'eactor',:'eorg',true),(:'everifier',:'eorg',true);
+INSERT INTO control.external_identities(issuer,subject,account_id,is_active)
+ VALUES(:'issuer',:'eactor',:'eactor',true),(:'issuer',:'everifier',:'everifier',true);
+INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(:'eactor',:'eorg'),(:'everifier',:'eorg');
+INSERT INTO control.enrollment_handoff_verifier_grants(account_id,organization_id) VALUES(:'everifier',:'eorg');
+INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES(:'everifier',:'eorg');
+SELECT control.issue_customer_session(:'issuer',:'eactor','fixture-device',:'eorg',date_trunc('second',transaction_timestamp())) AS actor_session \\gset
+SELECT control.issue_customer_session(:'issuer',:'everifier','fixture-device',:'eorg',date_trunc('second',transaction_timestamp())) AS verifier_session \\gset
+SELECT control.reserve_provider_enrollment(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device');
+COMMIT;""", *expired_args)
+                    return {'org': expired_org, 'request': expired_req, 'nonce': str(uuid.UUID(nonce))}
+                def seed_expired(target, credential, nonce):
+                    result = sql("""BEGIN;
+SELECT control.bind_provider_enrollment(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget');
+SELECT control.stage_reserved_provider_enrollment(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget') IS NOT NULL;
+SELECT sha256(convert_to(gen_random_uuid()::text,'UTF8')) AS digest \\gset
+SELECT control.issue_credential_setup_authorization(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'digest');
+SELECT control.claim_credential_setup_authorization(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'digest');
+SELECT control.begin_initial_credential_write(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'digest');
+SELECT control.observe_initial_credential_write(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'digest',:'ecredential');
+SELECT control.issue_recipient_handoff(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'ecredential',:'digest');
+SELECT control.confirm_recipient_handoff(:'ereq',:'eorg',:'issuer',:'eactor','fixture-device',:'enonce',:'etarget',:'ecredential',:'digest');
+SELECT control.attest_independent_handoff(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+SELECT control.begin_recipient_password_setup(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+SELECT control.observe_recipient_password_setup(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+SELECT control.begin_provider_enablement(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+SELECT control.observe_provider_enablement(:'ereq',:'eorg',:'issuer',:'everifier','fixture-device',:'enonce',:'etarget',:'ecredential');
+COMMIT;""", *expired_args, '-v', 'etarget=' + target, '-v', 'ecredential=' + credential, '-v', 'enonce=' + nonce)
+                    if result.splitlines() != ['t'] * 13:
+                        raise RuntimeError('Synthetic expired enablement history setup failed')
+                def expired_state(action=None):
+                    if action == 'expire':
+                        # Same disposable clock simulation as the rollback test.
+                        sql("""UPDATE control.recipient_handoff_challenges SET issued_at=issued_at-interval '1 hour',
+ expires_at=expires_at-interval '1 hour',confirmed_at=confirmed_at-interval '1 hour' WHERE request_id=:'ereq';""", *expired_args)
+                    elif action == 'recheck':
+                        sql("UPDATE control.expired_enablement_reconciliation SET next_check_at=clock_timestamp()-interval '1 second' WHERE request_id=:'ereq';", *expired_args)
+                    elif action == 'expire-lease':
+                        sql("UPDATE control.expired_enablement_reconciliation SET lease_until=clock_timestamp()-interval '1 second' WHERE request_id=:'ereq' AND lease_id IS NOT NULL;", *expired_args)
+                    elif action is not None:
+                        raise RuntimeError('Unexpected fixture clock action')
+                    return json.loads(sql("""SELECT json_build_object(
+ 'eligible',EXISTS(SELECT 1 FROM control.expired_enablement_targets WHERE request_id=:'ereq'),
+ 'observations',coalesce((SELECT json_agg(json_build_object('request',q.request_id,'attempts',q.attempts,
+ 'observed_at',q.last_disabled_at,'leased',q.lease_id IS NOT NULL,'next_check_at',q.next_check_at))
+ FROM control.expired_enablement_reconciliation q),'[]'::json),
+ 'inactive',EXISTS(SELECT 1 FROM control.approved_enrollments a JOIN control.identity_accounts i ON i.id=a.account_id
+ JOIN control.organization_memberships m ON m.account_id=i.id AND m.organization_id=a.organization_id
+ JOIN control.external_identities x ON x.account_id=i.id AND x.issuer=a.issuer AND x.subject=a.subject
+ WHERE a.request_id=:'ereq' AND a.activated_at IS NULL AND NOT i.is_active AND NOT m.is_active AND NOT x.is_active
+ AND NOT EXISTS(SELECT 1 FROM control.customer_sessions s WHERE s.account_id=i.id)));""", *expired_args))
+                yield config, reservation_state, restart, cancellation_state, staging_state, credential_state, initial_write_state, handoff_state, seed_witness, witness_state, recipient_password_state, grant_enablement, enablement_state, target_login_state, grant_account_management, operations_state, suspension_state, abandoned_state, prepare_expired, seed_expired, expired_state
                 return
             if with_enrollment_writer:
                 # A fixture-only login may stage but never approve, activate or issue sessions.
