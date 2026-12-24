@@ -25,7 +25,6 @@ public sealed class InitialSecurityContactTests
         using var shortTicket = new CredentialSetupTicket(new byte[31]);
         Assert.False(await mail.SendInitialContactAsync("recipient@example.invalid",shortTicket,default));
         using var ticket = new CredentialSetupTicket(new byte[32]);
-        Assert.False(await mail.SendInitialContactAsync("recipient@example.invalid
-Bcc: other@example.invalid",ticket,default));
+        Assert.False(await mail.SendInitialContactAsync("recipient@example.invalid\r\nBcc: other@example.invalid",ticket,default));
     }
 }
