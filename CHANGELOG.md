@@ -123,3 +123,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Verified owner recovery with real MFA and exact fresh-session deadline in disposable CI. Submitted real expired-enablement compensation acceptance; no production change.
 
 - Added initial recovery contact proof prerequisite (0043): preapproved destination, one-shot SMTP challenge, exact fresh local session and required MFA; no contact replacement or production route. New tests pending.
+
+- Submitted live initial contact proof acceptance with actual SMTP, exact signed session and independent same-email subject isolation; candidate approval remains fixture-only.

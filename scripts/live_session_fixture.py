@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None, recovery_owner=False, recovery_admin=None):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None, recovery_owner=False, recovery_admin=None, contact_proof=None):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -296,6 +296,71 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
                         raise RuntimeError('Owner recovery assurance or prior-session revocation evidence mismatch')
                     print('PASS: actual owner recovery revoked prior MFA session and issued only fresh MFA session with exact deadline and notices', flush=True)
                 print('PASS: actual provider recovery completion, fresh local session, exact security audit and durable notices', flush=True)
+                return
+            if contact_proof is not None:
+                email, peer_token, other_token = contact_proof
+                seed()
+                def fixture_claims(value):
+                    part = value.split('.')[1]
+                    data = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+                    if data.get('iss') != issuer or not isinstance(data.get('sid'), str) or type(data.get('auth_time')) is not int:
+                        raise RuntimeError('Invalid contact proof fixture token')
+                    return data
+                peer, other = fixture_claims(peer_token), fixture_claims(other_token)
+                if peer.get('sub') != subject or peer['sid'] == sid or other.get('sub') == subject:
+                    raise RuntimeError('Contact proof fixture requires independent sessions and subjects')
+                candidate, other_candidate, other_account = (str(uuid.uuid4()) for _ in range(3))
+                proof_password = secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_contact_proof_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{proof_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_contact_proof_runtime;
+GRANT USAGE ON SCHEMA control TO platform_contact_proof_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_initial_contact_challenge(uuid,text,text,text,timestamptz,boolean,bytea),
+ control.ack_initial_contact_delivery(uuid,text,text,text,timestamptz,boolean,bytea),
+ control.confirm_initial_contact_challenge(uuid,text,text,text,timestamptz,boolean,bytea) TO platform_contact_proof_runtime;
+COMMIT;""")
+                result = sql("""BEGIN;
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(:'other_account',:'other_org',true);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(:'other_account',:'other_org',true);
+INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(:'issuer',:'other_subject',:'other_account',true);
+SELECT control.issue_customer_session(:'issuer',:'subject',:'peer_sid',:'org',to_timestamp(:'peer_auth'::double precision)) IS NOT NULL;
+SELECT control.issue_customer_session(:'issuer',:'other_subject',:'other_sid',:'other_org',to_timestamp(:'other_auth'::double precision)) IS NOT NULL;
+INSERT INTO control.initial_security_contact_candidates(id,issuer,subject,email,approval_evidence)
+ VALUES(:'candidate',:'issuer',:'subject',:'email',gen_random_uuid()),
+ (:'other_candidate',:'issuer',:'other_subject',:'email',gen_random_uuid());
+COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + other['sub'],
+                    '-v', 'peer_sid=' + peer['sid'], '-v', 'peer_auth=' + str(peer['auth_time']),
+                    '-v', 'other_sid=' + other['sid'], '-v', 'other_auth=' + str(other['auth_time']),
+                    '-v', 'candidate=' + candidate, '-v', 'other_candidate=' + other_candidate, '-v', 'email=' + email)
+                if result != 't\nt':
+                    raise RuntimeError('Contact proof fixture setup failed')
+                config['PROBE_CONTACT_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_contact_proof_runtime;Password={proof_password};SSL Mode=Disable')
+                config['PROBE_CONTACT_CANDIDATE'] = candidate
+                config['PROBE_CONTACT_OTHER_CANDIDATE'] = other_candidate
+                def state():
+                    return sql("""SELECT
+ (SELECT count(*) FROM control.initial_security_contact_challenges),
+ (SELECT count(*) FROM control.initial_security_contact_challenges WHERE delivered_at IS NOT NULL),
+ (SELECT count(*) FROM control.initial_security_contact_challenges WHERE confirmed_at IS NOT NULL),
+ (SELECT count(*) FROM control.identity_security_contacts);""")
+                yield config, state
+                if state() != '2|1|1|1':
+                    raise RuntimeError('Contact proof final evidence mismatch')
+                exact = sql("""SELECT
+ (SELECT count(*) FROM control.identity_security_contacts c WHERE c.issuer=:'issuer' AND c.subject=:'subject'
+ AND c.email=:'email' AND c.verification_evidence=:'candidate'),
+ (SELECT count(*) FROM control.initial_security_contact_challenges q WHERE q.candidate_id=:'candidate'
+ AND q.session_id=:'session' AND q.confirmed_at IS NOT NULL AND octet_length(q.digest)=32),
+ (SELECT count(*) FROM control.initial_security_contact_challenges q WHERE q.candidate_id=:'other_candidate'
+ AND q.delivered_at IS NULL AND q.confirmed_at IS NULL),
+ (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""",
+                    '-v', 'candidate=' + candidate, '-v', 'other_candidate=' + other_candidate, '-v', 'email=' + email)
+                if exact != '1|1|1|3':
+                    raise RuntimeError('Contact proof exact account, session or failed-delivery isolation mismatch')
+                print('PASS: actual contact proof binds only preapproved exact subject; failed SMTP remains unconfirmed and independent sessions preserved', flush=True)
                 return
             if notification_test:
                 seed()

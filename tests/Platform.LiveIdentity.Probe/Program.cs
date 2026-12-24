@@ -53,6 +53,12 @@ if (args is ["recovery-dispatch"])
     return;
 }
 
+if (args is ["initial-contact-proof"])
+{
+    await Platform.LiveIdentity.Probe.InitialContactProofProbe.RunAsync();
+    return;
+}
+
 if (args is ["security-notification"])
 {
     string Required(string name) => Environment.GetEnvironmentVariable(name)
