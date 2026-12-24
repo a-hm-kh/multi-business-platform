@@ -121,3 +121,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Added disposable actual central administrator recovery acceptance through a separate MFA operator and verified start, recovery dispatch/completion and fresh session issuance. No production authorization; new CI pending.
 
 - Verified owner recovery with real MFA and exact fresh-session deadline in disposable CI. Submitted real expired-enablement compensation acceptance; no production change.
+
+- Added initial recovery contact proof prerequisite (0043): preapproved destination, one-shot SMTP challenge, exact fresh local session and required MFA; no contact replacement or production route. New tests pending.

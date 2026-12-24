@@ -460,6 +460,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'recovery_dispatch_queue'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=42")
     assert result.returncode == 0 and result.stdout.strip() == 'suspension_dispatch_queue'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=43")
+    assert result.returncode == 0 and result.stdout.strip() == 'initial_security_contact_proof'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -518,6 +520,15 @@ def administrator_session_checks():
     print('PASS: scoped administrative recovery, credential cutoff, immutable contact, security audit and notification lease')
     print('PASS: realm-scoped automatic recovery dispatch claim, capability isolation and no uncertain redispatch')
     print('PASS: privileged recovery blocks missing MFA, completing tokens and ordinary owner issuance; fresh deadline and audit')
+    fixture = (ROOT / 'database/platform/tests/initial_security_contact_proof.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Initial security contact proof fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_contact_proof_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: approved initial contact challenge, delivery and confirmation bound to exact local session; expiry, replay, cross-scope and revoked MFA denial')
 
 
 def main():

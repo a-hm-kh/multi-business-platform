@@ -57,6 +57,13 @@ internal sealed class SecurityMailTransport
             Convert.ToHexString(challenge.Bytes) + "\nReturn this code only through the authorized enrollment process.", ct);
     }
 
+    internal Task<bool> SendInitialContactAsync(string email, CredentialSetupTicket challenge, CancellationToken ct)
+    {
+        if (challenge.Bytes.Length != 32) return Task.FromResult(false);
+        return SendAsync(email, "SHIFT recovery contact verification", "Verification code: " +
+            Convert.ToHexString(challenge.Bytes) + "\nEnter this code only in your current authorized SHIFT session.", ct);
+    }
+
     private async Task<bool> SendAsync(string email, string subject, string body, CancellationToken ct)
     {
         try
