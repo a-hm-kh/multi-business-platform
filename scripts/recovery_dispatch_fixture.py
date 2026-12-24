@@ -16,7 +16,8 @@ from live_identity_login import browser_login, require, NoRedirect, LoginForm
 from live_session_fixture import control_fixture
 
 
-def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, password, subject, mailbox, introspection_secret):
+def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, password, subject, mailbox, introspection_secret,
+                             owner_otp=None, existing_secret=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     def request(method, path, token=None, fields=None, form=False):
         headers = {'Authorization': 'Bearer ' + token} if token else {}
@@ -53,30 +54,57 @@ def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, pas
     credentials = [c for c in read(realm + '/users/' + subject + '/credentials') if c.get('type') == 'password']
     require(len(credentials) == 1, 'Expected one existing password credential')
     baseline = credentials[0]['id']
-    secret = secrets.token_hex(32)
-    client_id = 'platform-recovery-provider'
-    require(request('POST', realm + '/clients', bootstrap, {
-        'clientId': client_id, 'protocol': 'openid-connect', 'enabled': True, 'publicClient': False,
-        'clientAuthenticatorType': 'client-secret', 'secret': secret,
-        'standardFlowEnabled': False, 'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,
-        'serviceAccountsEnabled': True, 'fullScopeAllowed': True, 'redirectUris': [], 'webOrigins': []})[0] == 201,
-        'Disposable recovery provider client creation failed')
-    def client_uuid(name):
-        clients = read(realm + '/clients?' + urllib.parse.urlencode({'clientId': name}))
-        require(len(clients) == 1 and clients[0]['clientId'] == name, 'Unexpected recovery client lookup')
-        return clients[0]['id']
-    client = client_uuid(client_id)
-    manager = client_uuid('realm-management')
-    service = read(realm + '/clients/' + client + '/service-account-user')['id']
-    role = read(realm + '/clients/' + manager + '/roles/manage-users')
-    require(request('POST', realm + '/users/' + service + '/role-mappings/clients/' + manager, bootstrap, [role])[0] == 204,
-            'Disposable recovery provider role grant failed')
-    scope = [s for s in read(realm + '/client-scopes') if s.get('name') == 'kc-admin-api']
-    require(len(scope) == 1 and request('PUT', realm + '/clients/' + client + '/optional-client-scopes/' + scope[0]['id'], bootstrap)[0] == 204,
-            'Disposable recovery provider scope grant failed')
-    _, _, tokens = browser_login(metadata, base, user, password)
+    secret = existing_secret
+    if secret is None:
+        secret = secrets.token_hex(32)
+        client_id = 'platform-recovery-provider'
+        require(request('POST', realm + '/clients', bootstrap, {
+            'clientId': client_id, 'protocol': 'openid-connect', 'enabled': True, 'publicClient': False,
+            'clientAuthenticatorType': 'client-secret', 'secret': secret,
+            'standardFlowEnabled': False, 'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,
+            'serviceAccountsEnabled': True, 'fullScopeAllowed': True, 'redirectUris': [], 'webOrigins': []})[0] == 201,
+            'Disposable recovery provider client creation failed')
+        def client_uuid(name):
+            clients = read(realm + '/clients?' + urllib.parse.urlencode({'clientId': name}))
+            require(len(clients) == 1 and clients[0]['clientId'] == name, 'Unexpected recovery client lookup')
+            return clients[0]['id']
+        client = client_uuid(client_id)
+        manager = client_uuid('realm-management')
+        service = read(realm + '/clients/' + client + '/service-account-user')['id']
+        role = read(realm + '/clients/' + manager + '/roles/manage-users')
+        require(request('POST', realm + '/users/' + service + '/role-mappings/clients/' + manager, bootstrap, [role])[0] == 204,
+                'Disposable recovery provider role grant failed')
+        scope = [s for s in read(realm + '/client-scopes') if s.get('name') == 'kc-admin-api']
+        require(len(scope) == 1 and request('PUT', realm + '/clients/' + client + '/optional-client-scopes/' + scope[0]['id'], bootstrap)[0] == 204,
+                'Disposable recovery provider scope grant failed')
+    _, _, tokens = browser_login(metadata, base, user, password, requested_acr='1' if owner_otp else None)
     with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
-                         recovery_dispatch=(baseline, email)) as (db, state):
+                         recovery_dispatch=(baseline, email), recovery_owner=owner_otp is not None) as (db, state, begin_recovery):
+        # Actual bearer verification, provider liveness and dedicated DB
+        # capabilities are exercised through the application adapters.
+        def complete_probe(stage, access, id_token):
+            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                '-c', 'Release', '--no-build', '--no-restore', '--', 'recovery-completion'],
+                cwd=root, env=dict(os.environ, **db, PROBE_AUTHORITY=metadata['issuer'],
+                    PROBE_RECOVERY_PROVIDER_SECRET=secret, PROBE_INTROSPECTION_SECRET=introspection_secret,
+                    PROBE_RECOVERY_STAGE=stage, PROBE_RECOVERY_ACCESS=access,
+                    PROBE_RECOVERY_ID_TOKEN=id_token), capture_output=True, text=True, timeout=90)
+            if result.returncode:
+                match = re.search(r'Recovery probe (/[a-z-]+) HTTP (\d{3}) expected (\d{3})', result.stderr)
+                detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
+                raise RuntimeError('Recovery completion probe failed at ' + stage + detail)
+            require(result.stdout.strip() == 'PASS: recovery completion ' + stage,
+                    'Missing recovery completion evidence')
+            print(result.stdout.strip(), flush=True)
+
+        if owner_otp is not None:
+            # Fresh signed MFA after the server-owned designation. Wait for
+            # a different TOTP counter from earlier owner fixture logins.
+            time.sleep(31)
+            _, _, tokens = browser_login(metadata, base, user, password, otp_secret=owner_otp)
+            complete_probe('owner-before', tokens['access_token'], tokens['id_token'])
+            require(state() == '0|0|0|1', 'Original owner MFA session not established')
+            begin_recovery()
         # Actual separate maintenance process receives no case ID. The
         # dedicated fixture DB login cannot invoke the manual claim function.
         def probe(expected):
@@ -105,23 +133,6 @@ def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, pas
             raise RuntimeError('Recovery action email dispatched twice')
         print('PASS: real Keycloak password-update action link received by isolated SMTP mailbox; exact replay denied', flush=True)
         print('PASS: separate recovery maintenance process selected realm-scoped case without caller ID and refused duplicate dispatch', flush=True)
-        # Actual bearer verification, provider liveness and dedicated DB
-        # capabilities are exercised through the application adapters.
-        def complete_probe(stage, access, id_token):
-            result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
-                '-c', 'Release', '--no-build', '--no-restore', '--', 'recovery-completion'],
-                cwd=root, env=dict(os.environ, **db, PROBE_AUTHORITY=metadata['issuer'],
-                    PROBE_RECOVERY_PROVIDER_SECRET=secret, PROBE_INTROSPECTION_SECRET=introspection_secret,
-                    PROBE_RECOVERY_STAGE=stage, PROBE_RECOVERY_ACCESS=access,
-                    PROBE_RECOVERY_ID_TOKEN=id_token), capture_output=True, text=True, timeout=90)
-            if result.returncode:
-                match = re.search(r'Recovery probe (/[a-z-]+) HTTP (\d{3}) expected (\d{3})', result.stderr)
-                detail = ('; ' + match[1] + ' HTTP ' + match[2] + ' expected ' + match[3]) if match else ''
-                raise RuntimeError('Recovery completion probe failed at ' + stage + detail)
-            require(result.stdout.strip() == 'PASS: recovery completion ' + stage,
-                    'Missing recovery completion evidence')
-            print(result.stdout.strip(), flush=True)
-
         complete_probe('pending', tokens['access_token'], tokens['id_token'])
         require(state() == '1|1|0|0', 'Pending recovery unexpectedly completed')
         # Redeem the captured provider action link in a separate disposable
@@ -135,14 +146,22 @@ def verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, pas
             require('invalid_credentials' in str(error), 'Old password failure was not invalid credentials')
         else:
             raise RuntimeError('Old password accepted after provider recovery')
-        _, _, recovered = browser_login(metadata, base, user, replacement_password)
+        if owner_otp is not None:
+            _, _, password_only = browser_login(metadata, base, user, replacement_password, requested_acr='1')
+            complete_probe('owner-low', password_only['access_token'], password_only['id_token'])
+            require(state() == '1|1|0|0', 'Password-only owner recovered without MFA')
+            # Keycloak rejects reused TOTP counters. Do not relax provider OTP policy.
+            time.sleep(31)
+        _, _, recovered = browser_login(metadata, base, user, replacement_password, otp_secret=owner_otp)
         complete_probe('complete', recovered['access_token'], recovered['id_token'])
         require(state() == '1|1|1|0', 'Completion failed or reused the completing token')
-        time.sleep(1.2)
-        _, _, fresh = browser_login(metadata, base, user, replacement_password)
+        time.sleep(31 if owner_otp is not None else 1.2)
+        _, _, fresh = browser_login(metadata, base, user, replacement_password, otp_secret=owner_otp)
         complete_probe('fresh', fresh['access_token'], fresh['id_token'])
         require(state() == '1|1|1|1', 'Fresh login failed after recovery')
         print('PASS: actual recovery action link password replacement, old password denial and fresh sign-in', flush=True)
+    # Private in-memory fixture configuration, never printed or persisted.
+    return secret
 
 
 def redeem_action(base, body, password):

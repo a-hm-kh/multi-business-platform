@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None, recovery_owner=False):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -135,6 +135,7 @@ SELECT request_id,organization_id,gen_random_uuid(),issuer,approved_by,approved_
  FROM control.approved_enrollments WHERE request_id=:'historical_request';
 COMMIT;""")
                 dispatch_password = secrets.token_hex(32)
+                owner_writer_password = secrets.token_hex(32)
                 completion_password = secrets.token_hex(32)
                 issuance_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
@@ -144,6 +145,10 @@ CREATE ROLE platform_recovery_dispatch_runtime LOGIN NOSUPERUSER NOCREATEDB NOCR
 GRANT CONNECT ON DATABASE platform_control TO platform_recovery_dispatch_runtime;
 GRANT USAGE ON SCHEMA control TO platform_recovery_dispatch_runtime;
 GRANT EXECUTE ON FUNCTION control.claim_next_identity_recovery_dispatch(text),control.observe_identity_recovery_dispatch(uuid,text,text) TO platform_recovery_dispatch_runtime;
+CREATE ROLE platform_owner_session_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{owner_writer_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_owner_session_runtime;
+GRANT USAGE ON SCHEMA control TO platform_owner_session_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_owner_customer_session(text,text,text,uuid,timestamptz) TO platform_owner_session_runtime;
 CREATE ROLE platform_recovery_completion_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{completion_password}';
 CREATE ROLE platform_account_management_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{issuance_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_recovery_completion_runtime,platform_account_management_runtime;
@@ -159,9 +164,15 @@ COMMIT;""")
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_account_management_runtime;Password={issuance_password};SSL Mode=Disable')
                 recovery = str(uuid.uuid4())
                 admin_issuer = issuer.removesuffix('/business') + '/platform-admin'
+                config['PROBE_RECOVERY_OWNER'] = '1' if recovery_owner else '0'
+                config['PROBE_OWNER_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_owner_session_runtime;Password={owner_writer_password};SSL Mode=Disable')
+                if recovery_owner:
+                    sql("UPDATE control.identity_accounts SET owner_mfa_required_since=clock_timestamp() WHERE id=:'account';")
                 # Scoped actor/session and verified contact are seeded by trusted
                 # fixture SQL only; actual provider dispatch uses its own role.
-                result = sql("""BEGIN;
+                def begin_recovery():
+                    result = sql("""BEGIN;
 INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'admin_issuer','fixture-recovery-operator',true);
 INSERT INTO control.platform_recovery_operator_grants(grant_id,scope_id)
  SELECT id,:'org'::uuid FROM control.platform_administrator_grants WHERE issuer=:'admin_issuer' AND subject='fixture-recovery-operator';
@@ -170,9 +181,11 @@ SELECT control.record_initial_verified_security_contact(:'issuer',:'subject',:'e
 SELECT control.begin_identity_recovery(:'recovery',:'admin_issuer','fixture-recovery-operator','fixture-recovery-device',
  date_trunc('second',transaction_timestamp()),:'issuer',:'subject',:'baseline');
 COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
-                    '-v', 'recovery=' + recovery, '-v', 'baseline=' + baseline)
-                if result != 't\nt\nt':
-                    raise RuntimeError('Scoped recovery fixture setup failed')
+                        '-v', 'recovery=' + recovery, '-v', 'baseline=' + baseline)
+                    if result != 't\nt\nt':
+                        raise RuntimeError('Scoped recovery fixture setup failed')
+                if not recovery_owner:
+                    begin_recovery()
                 config['PROBE_RECOVERY_ID'] = recovery
                 def state():
                     return sql("""SELECT
@@ -180,7 +193,7 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
  (SELECT count(*) FROM control.identity_recovery_cases WHERE dispatch_observed_at IS NOT NULL),
  (SELECT count(*) FROM control.identity_recovery_cases WHERE completed_at IS NOT NULL),
  (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""")
-                yield config, state
+                yield config, state, begin_recovery
                 if state() != '1|1|1|1':
                     raise RuntimeError('Recovery completion evidence mismatch')
                 exact = sql("""SELECT
@@ -193,6 +206,17 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
  (SELECT count(*) FROM control.identity_security_notifications);""")
                 if exact != '1|1|2|2':
                     raise RuntimeError('Recovery final cutoff, audit or notification evidence mismatch')
+                if recovery_owner:
+                    owner_exact = sql("""SELECT
+ (SELECT count(*) FROM control.customer_sessions s WHERE s.account_id=:'account' AND s.owner_mfa_verified AND s.revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.customer_sessions s JOIN control.identity_accounts a ON a.id=s.account_id
+ WHERE s.account_id=:'account' AND s.owner_mfa_verified AND s.revoked_at IS NULL
+ AND s.authenticated_at>a.owner_mfa_required_since AND s.authenticated_at>a.credential_reauthenticate_after
+ AND s.expires_at=s.authenticated_at+interval '12 hours'),
+ (SELECT count(*) FROM control.customer_sessions WHERE account_id=:'account' AND NOT owner_mfa_verified AND revoked_at IS NULL);""")
+                    if owner_exact != '1|1|0':
+                        raise RuntimeError('Owner recovery assurance or prior-session revocation evidence mismatch')
+                    print('PASS: actual owner recovery revoked prior MFA session and issued only fresh MFA session with exact deadline and notices', flush=True)
                 print('PASS: actual provider recovery completion, fresh local session, exact security audit and durable notices', flush=True)
                 return
             if notification_test:

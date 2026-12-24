@@ -20,6 +20,8 @@ internal static class RecoveryCompletionProbe
         using var introspection = new ProviderTokenIntrospection(authority, Required("PROBE_INTROSPECTION_SECRET"));
         var completion = new VerifiedRecoveryCompletion(Required("PROBE_RECOVERY_COMPLETION_CONNECTION"), provider, introspection);
         var management = new VerifiedAccountManagement(Required("PROBE_ACCOUNT_MANAGEMENT_CONNECTION"), introspection);
+        var ownerMode = Required("PROBE_RECOVERY_OWNER") == "1";
+        var owner = new VerifiedOwnerSessionIssuer(Required("PROBE_OWNER_CONNECTION"), introspection);
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         { EnvironmentName = "Development", Args = Array.Empty<string>() });
         builder.Logging.ClearProviders();
@@ -37,10 +39,17 @@ internal static class RecoveryCompletionProbe
             Result(await completion.CompleteAsync(context, Guid.NewGuid(), context.RequestAborted))))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/issue", (Func<HttpContext, Task<IResult>>)(async context =>
+            Result(ownerMode
+                ? (await owner.IssueAsync(context, organization, context.RequestAborted)).Outcome
+                : (await management.IssueAsync(context, organization, context.RequestAborted)).Outcome)))
+            .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+        app.MapPost("/ordinary-issue", (Func<HttpContext, Task<IResult>>)(async context =>
             Result((await management.IssueAsync(context, organization, context.RequestAborted)).Outcome)))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapPost("/wrong-org", (Func<HttpContext, Task<IResult>>)(async context =>
-            Result((await management.IssueAsync(context, Guid.Parse(Required("PROBE_OTHER_ORGANIZATION")), context.RequestAborted)).Outcome)))
+            Result(ownerMode
+                ? (await owner.IssueAsync(context, Guid.Parse(Required("PROBE_OTHER_ORGANIZATION")), context.RequestAborted)).Outcome
+                : (await management.IssueAsync(context, Guid.Parse(Required("PROBE_OTHER_ORGANIZATION")), context.RequestAborted)).Outcome)))
             .RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         await app.StartAsync();
         try
@@ -66,7 +75,18 @@ internal static class RecoveryCompletionProbe
             await Expect("/complete", null, HttpStatusCode.Unauthorized);
             await Expect("/complete", Required("PROBE_RECOVERY_ID_TOKEN"), HttpStatusCode.Unauthorized);
             await Expect("/wrong-org", access, HttpStatusCode.Forbidden);
-            if (stage == "pending")
+            if (ownerMode) await Expect("/ordinary-issue", access, HttpStatusCode.Forbidden);
+            if (stage == "owner-before" && ownerMode)
+            {
+                await Expect("/issue", access, HttpStatusCode.NoContent);
+                await Expect("/issue", access, HttpStatusCode.NoContent);
+            }
+            else if (stage == "owner-low" && ownerMode)
+            {
+                await Expect("/complete", access, HttpStatusCode.Forbidden);
+                await Expect("/issue", access, HttpStatusCode.Forbidden);
+            }
+            else if (stage == "pending")
             {
                 await Expect("/issue", access, HttpStatusCode.Forbidden);
                 // Imported fixture credential metadata may lack a creation
