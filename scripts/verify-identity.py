@@ -363,7 +363,9 @@ def main():
             verify_security_notification(base, ROOT, business, username, password, subject)
             from contact_proof_fixture import verify_initial_contact_proof
             verify_initial_contact_proof(base, ROOT, business, username, password, subject,
-                                         second_user, second_password, username + '@example.invalid', introspection_secret)
+                                         second_user, second_password, username + '@example.invalid', introspection_secret,
+                                         admin, admin_user, admin_password, admin_otp, admin_introspection_secret,
+                                         passwords['IDENTITY_ADMIN_PASSWORD'])
             from recovery_dispatch_fixture import verify_recovery_dispatch
             mail_address = run('port', 'recovery-mail', '8080').stdout.strip()
             require(mail_address.startswith('127.0.0.1:') and mail_address.rsplit(':', 1)[1].isdecimal(), 'Unexpected recovery mail binding')

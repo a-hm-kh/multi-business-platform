@@ -197,3 +197,5 @@ Verified both c2fe719 workflows (301/44/177); 8700b257 run 50802785728 passed 30
 Submitted actual initial contact proof SMTP/signed bearer fixture with separate recipient mailbox read and private stdin code, independently bound sessions, wrong code/same-email cross-subject rejection, actual SMTP refusal and no replay. CI pending. No human identity proof or production route.
 
 24 December: 553d3e6c2f4546701d1b30b07407a518bbada587 builds 309/47 with no failures, skips, warnings or errors; live pending. Submitted 0044 approval capability rollback tests and read-only provider contact reader unit tests. Explicit scoped approval role, current admin session, no self-approval/replacement, no direct contact verification. New CI pending.
+
+28 December: both b03105c193c355a5845e5ed115a37bcb2d70a782 workflows verified 317/48/208, both 553d3e6 workflows 309/47/208. Submitted actual initial contact approval and SMTP workflow replacing synthetic candidate rows with real administrator MFA session and provider read-only adapter. Explicit fixture scope grants remain synthetic; no production roles. New CI pending.

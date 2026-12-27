@@ -53,6 +53,12 @@ if (args is ["recovery-dispatch"])
     return;
 }
 
+if (args is ["initial-contact-approval"])
+{
+    await Platform.LiveIdentity.Probe.InitialContactApprovalProbe.RunAsync();
+    return;
+}
+
 if (args is ["initial-contact-proof"])
 {
     await Platform.LiveIdentity.Probe.InitialContactProofProbe.RunAsync();

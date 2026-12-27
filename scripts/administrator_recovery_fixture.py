@@ -1,4 +1,5 @@
 """Reopen only the disposable administrator client with its tested minimum MFA."""
+from contextlib import contextmanager
 import json
 import urllib.parse
 import urllib.request
@@ -7,8 +8,8 @@ from live_identity_login import require, NoRedirect
 from recovery_dispatch_fixture import verify_recovery_dispatch
 
 
-def verify_administrator_recovery(base, root, metadata, bootstrap_password, user, password, subject, otp,
-                                  mailbox, introspection_secret, operator):
+@contextmanager
+def disposable_administrator_client(base, bootstrap_password):
     require(base.startswith('http://127.0.0.1:'), 'Administrator recovery requires loopback')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     def request(method, path, token=None, fields=None, form=False):
@@ -46,8 +47,7 @@ def verify_administrator_recovery(base, root, metadata, bootstrap_password, user
     client['enabled'] = True
     require(request('PUT', path, token, client)[0] == 204, 'Disposable administrator recovery enable failed')
     try:
-        verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, password, subject,
-                                 mailbox, introspection_secret, administrator=(otp, *operator))
+        yield request, bootstrap
     finally:
         token = bootstrap()
         status, payload = request('GET', path, token)
@@ -60,4 +60,10 @@ def verify_administrator_recovery(base, root, metadata, bootstrap_password, user
         status, payload = request('GET', path, token)
         require(status == 200 and json.loads(payload).get('enabled') is False,
                 'Administrator recovery disabled client readback failed')
+    
+def verify_administrator_recovery(base, root, metadata, bootstrap_password, user, password, subject, otp,
+                                  mailbox, introspection_secret, operator):
+    with disposable_administrator_client(base, bootstrap_password):
+        verify_recovery_dispatch(base, root, metadata, bootstrap_password, user, password, subject,
+                                 mailbox, introspection_secret, administrator=(otp, *operator))
     print('PASS: disposable administrator recovery client disabled again after verified minimum MFA', flush=True)

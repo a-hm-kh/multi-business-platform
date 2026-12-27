@@ -127,3 +127,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Submitted live initial contact proof acceptance with actual SMTP, exact signed session and independent same-email subject isolation; candidate approval remains fixture-only.
 
 - Added separate development-only initial contact approval boundary (0044) with explicit scoped grant, actor-session evidence, exact provider profile readback and replay isolation. No production authorization; live acceptance pending.
+
+- Verified 0044 database and adapter tests and live SMTP proof (317/48/208). Submitted actual administrator contact approval and mailbox confirmation integration; new CI pending.

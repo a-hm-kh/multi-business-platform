@@ -298,7 +298,7 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
                 print('PASS: actual provider recovery completion, fresh local session, exact security audit and durable notices', flush=True)
                 return
             if contact_proof is not None:
-                email, peer_token, other_token = contact_proof
+                email, peer_token, other_token, actor_token, actor_issuer = contact_proof
                 seed()
                 def fixture_claims(value):
                     part = value.split('.')[1]
@@ -307,13 +307,27 @@ COMMIT;""", '-v', 'admin_issuer=' + admin_issuer, '-v', 'email=' + email,
                         raise RuntimeError('Invalid contact proof fixture token')
                     return data
                 peer, other = fixture_claims(peer_token), fixture_claims(other_token)
+                part = actor_token.split('.')[1]
+                actor = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+                if actor.get('iss') != actor_issuer or not actor_issuer.endswith('/realms/platform-admin') or actor.get('acr') != 'enrollment-mfa':
+                    raise RuntimeError('Invalid contact approval actor fixture')
                 if peer.get('sub') != subject or peer['sid'] == sid or other.get('sub') == subject:
                     raise RuntimeError('Contact proof fixture requires independent sessions and subjects')
                 candidate, other_candidate, other_account = (str(uuid.uuid4()) for _ in range(3))
                 proof_password = secrets.token_hex(32)
+                approval_password = secrets.token_hex(32)
+                admin_session_password = secrets.token_hex(32)
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
                     input_text=f"""BEGIN;
+CREATE ROLE platform_admin_session_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{admin_session_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_admin_session_runtime;
+GRANT USAGE ON SCHEMA control TO platform_admin_session_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_platform_administrator_session(text,text,text,timestamptz),control.resolve_platform_administrator_session(text,text,text,timestamptz) TO platform_admin_session_runtime;
+CREATE ROLE platform_contact_approval_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{approval_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_contact_approval_runtime;
+GRANT USAGE ON SCHEMA control TO platform_contact_approval_runtime;
+GRANT EXECUTE ON FUNCTION control.resolve_initial_contact_approver(text,text,text,timestamptz,text,text),control.approve_initial_security_contact(uuid,text,text,text,timestamptz,text,text,text) TO platform_contact_approval_runtime;
 CREATE ROLE platform_contact_proof_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{proof_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_contact_proof_runtime;
 GRANT USAGE ON SCHEMA control TO platform_contact_proof_runtime;
@@ -327,10 +341,11 @@ INSERT INTO control.organization_memberships(account_id,organization_id,is_activ
 INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(:'issuer',:'other_subject',:'other_account',true);
 SELECT control.issue_customer_session(:'issuer',:'subject',:'peer_sid',:'org',to_timestamp(:'peer_auth'::double precision)) IS NOT NULL;
 SELECT control.issue_customer_session(:'issuer',:'other_subject',:'other_sid',:'other_org',to_timestamp(:'other_auth'::double precision)) IS NOT NULL;
-INSERT INTO control.initial_security_contact_candidates(id,issuer,subject,email,approval_evidence)
- VALUES(:'candidate',:'issuer',:'subject',:'email',gen_random_uuid()),
- (:'other_candidate',:'issuer',:'other_subject',:'email',gen_random_uuid());
-COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + other['sub'],
+INSERT INTO control.platform_administrator_grants(issuer,subject,is_active) VALUES(:'actor_issuer',:'actor_subject',true);
+INSERT INTO control.initial_contact_approver_grants(grant_id,scope_id)
+ SELECT id,:'org' FROM control.platform_administrator_grants WHERE issuer=:'actor_issuer' AND subject=:'actor_subject';
+COMMIT;""", '-v', 'actor_issuer=' + actor_issuer, '-v', 'actor_subject=' + actor['sub'],
+                    '-v', 'other_account=' + other_account, '-v', 'other_subject=' + other['sub'],
                     '-v', 'peer_sid=' + peer['sid'], '-v', 'peer_auth=' + str(peer['auth_time']),
                     '-v', 'other_sid=' + other['sid'], '-v', 'other_auth=' + str(other['auth_time']),
                     '-v', 'candidate=' + candidate, '-v', 'other_candidate=' + other_candidate, '-v', 'email=' + email)
@@ -340,13 +355,28 @@ COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + oth
                     f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_contact_proof_runtime;Password={proof_password};SSL Mode=Disable')
                 config['PROBE_CONTACT_CANDIDATE'] = candidate
                 config['PROBE_CONTACT_OTHER_CANDIDATE'] = other_candidate
+                config['PROBE_CONTACT_OTHER_SUBJECT'] = other['sub']
+                config['PROBE_APPROVAL_SUBJECT'] = subject
+                config['PROBE_ADMIN_SESSION_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_admin_session_runtime;Password={admin_session_password};SSL Mode=Disable')
+                config['PROBE_CONTACT_APPROVAL_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_contact_approval_runtime;Password={approval_password};SSL Mode=Disable')
+                def grant_other():
+                    sql("""INSERT INTO control.initial_contact_approver_grants(grant_id,scope_id)
+ SELECT id,:'other_org' FROM control.platform_administrator_grants WHERE issuer=:'actor_issuer' AND subject=:'actor_subject';""",
+                        '-v', 'actor_issuer=' + actor_issuer, '-v', 'actor_subject=' + actor['sub'])
+                def approval_state():
+                    return sql("""SELECT
+ (SELECT count(*) FROM control.initial_security_contact_candidates WHERE approved_by_session_id IS NOT NULL),
+ (SELECT count(*) FROM control.platform_administrator_sessions WHERE revoked_at IS NULL),
+ (SELECT count(*) FROM control.identity_security_contacts);""")
                 def state():
                     return sql("""SELECT
  (SELECT count(*) FROM control.initial_security_contact_challenges),
  (SELECT count(*) FROM control.initial_security_contact_challenges WHERE delivered_at IS NOT NULL),
  (SELECT count(*) FROM control.initial_security_contact_challenges WHERE confirmed_at IS NOT NULL),
  (SELECT count(*) FROM control.identity_security_contacts);""")
-                yield config, state
+                yield config, state, grant_other, approval_state
                 if state() != '2|1|1|1':
                     raise RuntimeError('Contact proof final evidence mismatch')
                 exact = sql("""SELECT
@@ -356,9 +386,14 @@ COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + oth
  AND q.session_id=:'session' AND q.confirmed_at IS NOT NULL AND octet_length(q.digest)=32),
  (SELECT count(*) FROM control.initial_security_contact_challenges q WHERE q.candidate_id=:'other_candidate'
  AND q.delivered_at IS NULL AND q.confirmed_at IS NULL),
- (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL);""",
-                    '-v', 'candidate=' + candidate, '-v', 'other_candidate=' + other_candidate, '-v', 'email=' + email)
-                if exact != '1|1|1|3':
+ (SELECT count(*) FROM control.customer_sessions WHERE revoked_at IS NULL),
+ (SELECT count(*) FROM control.initial_security_contact_candidates c
+ JOIN control.platform_administrator_sessions s ON s.id=c.approved_by_session_id
+ JOIN control.platform_administrator_grants g ON g.id=s.grant_id
+ WHERE g.issuer=:'actor_issuer' AND g.subject=:'actor_subject' AND s.revoked_at IS NULL AND c.email=:'email');""",
+                    '-v', 'candidate=' + candidate, '-v', 'other_candidate=' + other_candidate, '-v', 'email=' + email,
+                    '-v', 'actor_issuer=' + actor_issuer, '-v', 'actor_subject=' + actor['sub'])
+                if exact != '1|1|1|3|2':
                     raise RuntimeError('Contact proof exact account, session or failed-delivery isolation mismatch')
                 print('PASS: actual contact proof binds only preapproved exact subject; failed SMTP remains unconfirmed and independent sessions preserved', flush=True)
                 return
