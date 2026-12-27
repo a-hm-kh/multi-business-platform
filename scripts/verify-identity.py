@@ -369,6 +369,10 @@ def main():
             from recovery_dispatch_fixture import verify_recovery_dispatch
             mail_address = run('port', 'recovery-mail', '8080').stdout.strip()
             require(mail_address.startswith('127.0.0.1:') and mail_address.rsplit(':', 1)[1].isdecimal(), 'Unexpected recovery mail binding')
+            from provider_security_event_fixture import verify_provider_security_event
+            verify_provider_security_event(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
+                                           second_user, second_password, second_subject, username, password,
+                                           'http://' + mail_address)
             recovery_secret = verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
                                      username, password, subject, 'http://' + mail_address, introspection_secret)
             verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],

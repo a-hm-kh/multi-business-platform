@@ -131,3 +131,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Verified 0044 database and adapter tests and live SMTP proof (317/48/208). Submitted actual administrator contact approval and mailbox confirmation integration; new CI pending.
 
 - Added bounded development provider security event reader and durable atomic receipt prerequisite (0045) for password/email changes. No production exposure, no completeness assertion; CI pending.
+
+- Verified 0045 unit/database tests (330/49); submitted actual provider password event, view-events-only reader, replay after restart and SMTP notice acceptance. Live CI pending.

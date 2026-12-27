@@ -15,7 +15,7 @@ from independent_recovery_fixture import verify_independent_recovery
 
 
 @contextmanager
-def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None, recovery_owner=False, recovery_admin=None, contact_proof=None):
+def control_fixture(root, issuer, subject, token, with_receipt_writer=False, with_enrollment_writer=False, enrollment_actor_token=None, enrollment_low_actor_token=None, with_reservation_writer=False, admin_grant=None, admin_reactivated=False, admin_logout=False, admin_management=False, owner_mfa=False, notification_test=False, recovery_dispatch=None, recovery_owner=False, recovery_admin=None, contact_proof=None, security_event=None):
     # Decoding here is solely to construct fixture records. The API independently
     # verifies signatures, claims, lifetime and audience before using any identity.
     part = token.split('.')[1]
@@ -396,6 +396,74 @@ COMMIT;""", '-v', 'actor_issuer=' + actor_issuer, '-v', 'actor_subject=' + actor
                 if exact != '1|1|1|3|2':
                     raise RuntimeError('Contact proof exact account, session or failed-delivery isolation mismatch')
                 print('PASS: actual contact proof binds only preapproved exact subject; failed SMTP remains unconfirmed and independent sessions preserved', flush=True)
+                return
+            if security_event is not None:
+                email, peer_token, other_token = security_event
+                seed()
+                def claims_for(value):
+                    part = value.split('.')[1]
+                    c = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+                    if c.get('iss') != issuer or not isinstance(c.get('sid'), str) or type(c.get('auth_time')) is not int:
+                        raise RuntimeError('Unexpected security event fixture identity')
+                    return c
+                peer, other = claims_for(peer_token), claims_for(other_token)
+                if peer.get('sub') != subject or peer['sid'] == sid or other.get('sub') == subject:
+                    raise RuntimeError('Security event fixture requires independent sessions and subjects')
+                other_account = str(uuid.uuid4())
+                reader_password, notice_password = secrets.token_hex(32), secrets.token_hex(32)
+                run('exec', '-T', 'postgres', 'sh', '-ec',
+                    'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
+                    input_text=f"""BEGIN;
+CREATE ROLE platform_security_event_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{reader_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_security_event_runtime;
+GRANT USAGE ON SCHEMA control TO platform_security_event_runtime;
+GRANT EXECUTE ON FUNCTION control.receive_provider_security_event(text,text,text,text,timestamptz) TO platform_security_event_runtime;
+CREATE ROLE platform_notification_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{notice_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_notification_runtime;
+GRANT USAGE ON SCHEMA control TO platform_notification_runtime;
+GRANT EXECUTE ON FUNCTION control.claim_identity_security_notification(),control.ack_identity_security_notification(uuid,uuid) TO platform_notification_runtime;
+COMMIT;""")
+                result = sql("""BEGIN;
+INSERT INTO control.identity_accounts(id,organization_id,is_active) VALUES(:'other_account',:'other_org',true);
+INSERT INTO control.organization_memberships(account_id,organization_id,is_active) VALUES(:'other_account',:'other_org',true);
+INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(:'issuer',:'other_subject',:'other_account',true);
+SELECT control.issue_customer_session(:'issuer',:'subject',:'peer_sid',:'org',to_timestamp(:'peer_auth'::double precision)) IS NOT NULL;
+SELECT control.issue_customer_session(:'issuer',:'other_subject',:'other_sid',:'other_org',to_timestamp(:'other_auth'::double precision)) IS NOT NULL;
+SELECT control.record_initial_verified_security_contact(:'issuer',:'subject',:'email',gen_random_uuid());
+COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + other['sub'],
+                    '-v', 'peer_sid=' + peer['sid'], '-v', 'peer_auth=' + str(peer['auth_time']),
+                    '-v', 'other_sid=' + other['sid'], '-v', 'other_auth=' + str(other['auth_time']), '-v', 'email=' + email)
+                if result != 't\nt\nt':
+                    raise RuntimeError('Security event fixture setup failed')
+                config['PROBE_SECURITY_EVENT_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_security_event_runtime;Password={reader_password};SSL Mode=Disable')
+                config['PROBE_NOTIFICATION_CONNECTION'] = (
+                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_notification_runtime;Password={notice_password};SSL Mode=Disable')
+                def state():
+                    return sql("""SELECT
+ (SELECT count(*) FROM control.provider_security_event_receipts),
+ (SELECT count(*) FROM control.identity_security_audit),
+ (SELECT count(*) FROM control.identity_security_notifications),
+ (SELECT count(*) FROM control.identity_security_notifications WHERE delivered_at IS NOT NULL),
+ (SELECT count(*) FROM control.customer_sessions WHERE account_id=:'account' AND revoked_at IS NOT NULL),
+ (SELECT count(*) FROM control.customer_sessions WHERE account_id=:'other_account' AND revoked_at IS NULL);""", '-v', 'other_account=' + other_account)
+                def receipt():
+                    return json.loads(sql("""SELECT coalesce(json_agg(json_build_object(
+ 'event',r.event_id,'subject',r.subject,'kind',r.kind,'occurred_ms',floor(extract(epoch FROM r.provider_occurred_at)*1000)::bigint,
+ 'cutoff',i.credential_reauthenticate_after,'audit',r.audit_id,'recipient',n.email)),'[]'::json)
+ FROM control.provider_security_event_receipts r JOIN control.identity_security_audit e ON e.id=r.audit_id
+ JOIN control.identity_security_notifications n ON n.audit_id=e.id
+ JOIN control.identity_accounts i ON i.id=:'account'
+ WHERE r.issuer=:'issuer' AND r.subject=:'subject' AND e.subject=r.subject AND e.kind=r.kind;"""))
+                def restart_events():
+                    run('restart', 'postgres', timeout=180)
+                    run('up', '-d', '--wait', 'postgres', timeout=180)
+                yield config, state, receipt, restart_events
+                if state() != '1|1|1|1|2|1':
+                    raise RuntimeError('Provider security event final state mismatch')
+                if sql("""SELECT control.issue_customer_session(:'issuer',:'subject','old-auth-replay',:'org',to_timestamp(:'auth'::double precision)) IS NULL;""") != 't':
+                    raise RuntimeError('Old authentication accepted after provider security event')
+                print('PASS: actual provider password event revoked two local sessions, preserved other account, and blocked old authentication', flush=True)
                 return
             if notification_test:
                 seed()

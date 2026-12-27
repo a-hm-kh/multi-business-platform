@@ -1,0 +1,168 @@
+"""Actual provider user-event read, atomic local denial and security email."""
+import json
+import os
+import secrets
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from live_identity_login import browser_login, require, NoRedirect
+from live_session_fixture import control_fixture
+from recovery_dispatch_fixture import redeem_action
+from security_mail_capture import mail_capture
+
+
+def verify_provider_security_event(base, root, metadata, bootstrap_password,
+                                   user, password, subject, other_user, other_password, mailbox):
+    require(base.startswith('http://127.0.0.1:') and metadata['issuer'] == base + '/realms/business',
+            'Security event fixture requires exact disposable business realm')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    realm = '/admin/realms/business'
+    def request(method, path, token=None, fields=None, form=False):
+        headers = {'Authorization': 'Bearer ' + token} if token else {}
+        body = None
+        if fields is not None:
+            body = urllib.parse.urlencode(fields).encode('ascii') if form else json.dumps(fields).encode('utf-8')
+            headers['Content-Type'] = 'application/x-www-form-urlencoded' if form else 'application/json'
+        try:
+            response = opener.open(urllib.request.Request(base + path, method=method, headers=headers, data=body), timeout=20)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            payload = response.read(1048577)
+            require(len(payload) <= 1048576, 'Security event fixture response too large')
+            return response.status, payload
+    def bootstrap():
+        status, payload = request('POST', '/realms/master/protocol/openid-connect/token', fields={
+            'grant_type': 'password', 'client_id': 'admin-cli', 'username': 'local-bootstrap',
+            'password': bootstrap_password}, form=True)
+        require(status == 200, 'Security event fixture authentication failed')
+        return json.loads(payload)['access_token']
+    admin = bootstrap()
+    def read(path, token):
+        status, payload = request('GET', realm + path, token)
+        require(status == 200, 'Security event fixture read failed (HTTP ' + str(status) + ')')
+        return json.loads(payload)
+    profile = read('/users/' + subject, admin)
+    email = profile.get('email')
+    require(profile.get('id') == subject and profile.get('emailVerified') is True
+            and isinstance(email, str) and email.endswith('@example.invalid'), 'Unexpected security event fixture profile')
+    realm_config = read('', admin)
+    realm_id = realm_config.get('id')
+    require(isinstance(realm_id, str) and realm_id, 'Missing disposable provider realm ID')
+    realm_config['smtpServer'] = {'host': 'recovery-mail', 'port': '2525', 'from': 'security@example.invalid',
+                                  'auth': 'false', 'ssl': 'false', 'starttls': 'false'}
+    require(request('PUT', realm, admin, realm_config)[0] == 204, 'Disposable SMTP configuration failed')
+    old_events = read('/events/config', admin)
+    enabled = dict(old_events, eventsEnabled=True, enabledEventTypes=['UPDATE_PASSWORD', 'UPDATE_EMAIL'])
+    require(request('PUT', realm + '/events/config', admin, enabled)[0] == 204,
+            'Disposable user events configuration failed')
+    try:
+        secret = secrets.token_hex(32)
+        client_id = 'platform-security-event-reader'
+        require(request('POST', realm + '/clients', admin, {
+            'clientId': client_id, 'protocol': 'openid-connect', 'enabled': True, 'publicClient': False,
+            'clientAuthenticatorType': 'client-secret', 'secret': secret, 'standardFlowEnabled': False,
+            'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False, 'serviceAccountsEnabled': True,
+            'fullScopeAllowed': True, 'redirectUris': [], 'webOrigins': []})[0] == 201,
+            'Disposable event reader client creation failed')
+        def client_uuid(name):
+            matches = read('/clients?' + urllib.parse.urlencode({'clientId': name}), admin)
+            require(len(matches) == 1 and matches[0]['clientId'] == name, 'Unexpected event reader client')
+            return matches[0]['id']
+        client, manager = client_uuid(client_id), client_uuid('realm-management')
+        service = read('/clients/' + client + '/service-account-user', admin)['id']
+        role = read('/clients/' + manager + '/roles/view-events', admin)
+        require(request('POST', realm + '/users/' + service + '/role-mappings/clients/' + manager, admin, [role])[0] == 204,
+                'Disposable event reader view role failed')
+        scopes = [s for s in read('/client-scopes', admin) if s.get('name') == 'kc-admin-api']
+        require(len(scopes) == 1 and request('PUT', realm + '/clients/' + client + '/optional-client-scopes/' + scopes[0]['id'], admin)[0] == 204,
+                'Disposable event reader audience scope failed')
+        def reader_token():
+            status, payload = request('POST', '/realms/business/protocol/openid-connect/token',
+                fields={'grant_type': 'client_credentials', 'client_id': client_id, 'client_secret': secret,
+                        'scope': 'kc-admin-api'}, form=True)
+            require(status == 200, 'Disposable event reader authentication failed')
+            return json.loads(payload)['access_token']
+        require(request('GET', realm + '/users/' + subject, reader_token())[0] == 403,
+                'Event reader unexpectedly has user-profile privileges')
+        # The fixture has not yet produced any password/email change after
+        # enabling event storage. Do not clear provider history to force a pass.
+        query = '/events?type=UPDATE_PASSWORD&type=UPDATE_EMAIL&first=0&max=101'
+        require(read(query, reader_token()) == [], 'Unexpected pre-existing security event history')
+        _, _, tokens = browser_login(metadata, base, user, password)
+        _, _, peer = browser_login(metadata, base, user, password)
+        _, _, other = browser_login(metadata, base, other_user, other_password)
+        with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
+                security_event=(email, peer['access_token'], other['access_token'])) as (config, state, receipt, restart):
+            def ingest(expected, supplied_secret=secret):
+                result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                    '-c', 'Release', '--no-build', '--no-restore', '--', 'provider-security-event'],
+                    cwd=root, env=dict(os.environ, **config, PROBE_AUTHORITY=metadata['issuer'],
+                        PROBE_SECURITY_EVENT_REALM=realm_id, PROBE_SECURITY_EVENT_SECRET=supplied_secret),
+                    capture_output=True, text=True, timeout=90)
+                actual = result.stdout.strip()
+                # Only bounded fixed outcome/count diagnostics; never raw subprocess output.
+                allowed = actual in ('Observed|0|0','Observed|1|0','Pending|0|0','Pending|0|1','Overflow|0|0')
+                require(result.returncode == 0 and actual == expected,
+                        'Event ingest expected ' + expected + '; actual ' + (actual if allowed else 'unexpected'))
+            require(state() == '0|0|0|0|0|1', 'Unexpected initial security event state')
+            ingest('Observed|0|0')
+            ingest('Pending|0|0', secrets.token_hex(32))
+            require(state() == '0|0|0|0|0|1', 'Provider refusal created event evidence')
+            # Actual provider-owned password update action, issued only by
+            # disposable setup. The event reader cannot issue this action.
+            admin = bootstrap()
+            path = '/users/' + subject + '/execute-actions-email?client_id=business-native&lifespan=900'
+            require(request('PUT', realm + path, admin, ['UPDATE_PASSWORD'])[0] == 204,
+                    'Disposable password action dispatch failed')
+            with opener.open(mailbox + '/provider-recovery', timeout=10) as response:
+                mail = json.loads(response.read(65536))
+            require(mail.get('recipient') == email and 'login-actions/action-token' in mail.get('body', ''),
+                    'Unexpected disposable password action mail')
+            replacement = secrets.token_hex(32)
+            redeem_action(base, mail['body'], replacement)
+            time.sleep(1.2)
+            try:
+                browser_login(metadata, base, user, password)
+            except RuntimeError as error:
+                require('invalid_credentials' in str(error), 'Old password failure was not invalid credentials')
+            else:
+                raise RuntimeError('Old password accepted after actual event')
+            browser_login(metadata, base, user, replacement)
+            events = read(query, reader_token())
+            require(len(events) == 1 and events[0].get('type') == 'UPDATE_PASSWORD' and events[0].get('userId') == subject
+                    and events[0].get('realmId') == realm_id and isinstance(events[0].get('id'), str)
+                    and type(events[0].get('time')) is int and not events[0].get('error'),
+                    'Actual provider event shape or stable ID not supported')
+            ingest('Observed|1|0')
+            require(state() == '1|1|1|0|2|1', 'Actual provider event did not atomically deny sessions and queue notice')
+            recorded = receipt()
+            require(len(recorded) == 1 and recorded[0]['event'] == events[0]['id'] and recorded[0]['subject'] == subject
+                    and recorded[0]['kind'] == 'password_changed' and recorded[0]['occurred_ms'] == events[0]['time']
+                    and recorded[0]['recipient'] == email and recorded[0]['cutoff'], 'Exact event evidence mismatch')
+            restart()
+            require(receipt() == recorded, 'Event receipt lost after database restart')
+            ingest('Observed|1|0')
+            require(state() == '1|1|1|0|2|1' and receipt() == recorded, 'Event replay altered cutoff or duplicated notice')
+            with mail_capture() as (port, _, messages, refused):
+                def notify(expected):
+                    result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
+                        '-c', 'Release', '--no-build', '--no-restore', '--', 'security-notification'],
+                        cwd=root, env=dict(os.environ, **config, PROBE_MAIL_PORT=str(port)),
+                        capture_output=True, text=True, timeout=90)
+                    require(result.returncode == 0 and result.stdout.strip() == expected,
+                            'Actual event notification outcome mismatch')
+                notify('Delivered')
+                recipient, subject_line, body = messages.get(timeout=5)
+                require(recipient == email and subject_line == 'SHIFT account security notice'
+                        and 'Your account password was changed.' in body, 'Actual provider event notification mismatch')
+                notify('Empty')
+                require(messages.empty() and state() == '1|1|1|1|2|1', 'Actual provider event notification replay')
+            print('PASS: actual Keycloak password event read with view-events, durable exact replay after restart and actual SMTP notice', flush=True)
+    finally:
+        # Restore only disposable event configuration; never delete events.
+        require(request('PUT', realm + '/events/config', bootstrap(), old_events)[0] == 204,
+                'Disposable user event configuration restoration failed')

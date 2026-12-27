@@ -65,6 +65,18 @@ if (args is ["initial-contact-proof"])
     return;
 }
 
+if (args is ["provider-security-event"])
+{
+    string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException("Missing security event fixture configuration.");
+    using var provider = new ProviderSecurityEventReader(Required("PROBE_AUTHORITY"),
+        Required("PROBE_SECURITY_EVENT_REALM"), Required("PROBE_SECURITY_EVENT_SECRET"));
+    var worker = new ProviderSecurityEventIngestor(Required("PROBE_SECURITY_EVENT_CONNECTION"), provider);
+    var result = await worker.RunOnceAsync(CancellationToken.None);
+    Console.WriteLine($"{result.Outcome}|{result.Acknowledged}|{result.Unresolved}");
+    return;
+}
+
 if (args is ["security-notification"])
 {
     string Required(string name) => Environment.GetEnvironmentVariable(name)

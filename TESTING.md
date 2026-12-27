@@ -201,3 +201,5 @@ Submitted actual initial contact proof SMTP/signed bearer fixture with separate 
 28 December: both b03105c193c355a5845e5ed115a37bcb2d70a782 workflows verified 317/48/208, both 553d3e6 workflows 309/47/208. Submitted actual initial contact approval and SMTP workflow replacing synthetic candidate rows with real administrator MFA session and provider read-only adapter. Explicit fixture scope grants remain synthetic; no production roles. New CI pending.
 
 28 December: submitted 0045 provider security event receipt, exact replay/conflict and isolated revocation/audit/notice SQL tests, bounded reader HTTP tests and dedicated ingestor role tests. Actual provider events and completeness not yet verified. New CI pending.
+
+28 December: 5b691d7311e5dac9ce63ee42d05c0a4461b6f25b both builds 330/49, zero failed/skipped unit cases or compiler warnings/errors. Submitted actual Keycloak password action and view-events ingestion, exact receipt/restart/replay, session isolation and SMTP notice. No claim of live success or history completeness; new CI pending.
