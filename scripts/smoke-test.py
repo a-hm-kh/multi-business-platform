@@ -464,6 +464,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'initial_security_contact_proof'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=44")
     assert result.returncode == 0 and result.stdout.strip() == 'initial_contact_approval'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=45")
+    assert result.returncode == 0 and result.stdout.strip() == 'provider_security_event_receipts'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -540,6 +542,15 @@ def administrator_session_checks():
     result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_contact_approval_fixture'")
     assert result.returncode == 0 and result.stdout.strip() == '0'
     print('PASS: separate scoped contact approval, exact current administrator session, no self-approval or destination replacement')
+    fixture = (ROOT / 'database/platform/tests/provider_security_event_receipts.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Provider security event fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_security_event_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: atomic provider security event receipt, scoped session revocation, exact replay and durable audit/notification')
 
 
 def main():

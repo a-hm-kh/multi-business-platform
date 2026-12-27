@@ -129,3 +129,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Added separate development-only initial contact approval boundary (0044) with explicit scoped grant, actor-session evidence, exact provider profile readback and replay isolation. No production authorization; live acceptance pending.
 
 - Verified 0044 database and adapter tests and live SMTP proof (317/48/208). Submitted actual administrator contact approval and mailbox confirmation integration; new CI pending.
+
+- Added bounded development provider security event reader and durable atomic receipt prerequisite (0045) for password/email changes. No production exposure, no completeness assertion; CI pending.
