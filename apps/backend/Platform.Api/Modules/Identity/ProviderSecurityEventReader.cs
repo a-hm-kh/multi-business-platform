@@ -15,7 +15,9 @@ internal sealed record SecurityEventRead(SecurityEventReadOutcome Outcome, IRead
 internal sealed class ProviderSecurityEventReader : IDisposable
 {
     internal const string ClientId = "platform-security-event-reader";
-    internal const int BatchLimit = 100;
+    internal const int PageSize = 100;
+    internal const int MaxPages = 5;
+    internal const int BatchLimit = PageSize * MaxPages;
     internal string Authority { get; }
     private readonly string realmId;
     private readonly string endpoint;
@@ -35,7 +37,7 @@ internal sealed class ProviderSecurityEventReader : IDisposable
         Authority = authority;
         realmId = configuredRealmId;
         endpoint = uri.GetLeftPart(UriPartial.Authority) + "/admin" + uri.AbsolutePath +
-            "/events?type=UPDATE_PASSWORD&type=UPDATE_EMAIL&first=0&max=101";
+            "/events?type=UPDATE_PASSWORD&type=UPDATE_EMAIL";
         authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes(ClientId + ":" + secret)));
         http = new HttpClient(testHandler ?? new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 1024 * 1024 };
@@ -59,35 +61,63 @@ internal sealed class ProviderSecurityEventReader : IDisposable
             using var token = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(timeout.Token));
             if (!Text(token.RootElement,"access_token",out var bearer) || bearer.Length > 16384 ||
                 !Text(token.RootElement,"token_type",out var type) || type != "Bearer") return Pending();
-            using var request = new HttpRequestMessage(HttpMethod.Get,endpoint);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer",bearer);
-            request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
-            using var result = await http.SendAsync(request,timeout.Token);
-            if (result.StatusCode != HttpStatusCode.OK || result.Content.Headers.ContentType?.MediaType != "application/json") return Pending();
-            using var events = JsonDocument.Parse(await result.Content.ReadAsByteArrayAsync(timeout.Token));
-            if (events.RootElement.ValueKind != JsonValueKind.Array) return Pending();
-            if (events.RootElement.GetArrayLength() > BatchLimit) return new(SecurityEventReadOutcome.Overflow, []);
             var found = new Dictionary<string,ProviderSecurityEvent>(StringComparer.Ordinal);
-            var now = clock.GetUtcNow().ToUnixTimeMilliseconds();
-            foreach (var item in events.RootElement.EnumerateArray())
+            ProviderSecurityEvent? boundary = null;
+            for (var page = 0; page < MaxPages; page++)
             {
-                if (!Text(item,"realmId",out var realm) || realm != realmId ||
-                    !Text(item,"id",out var id) || !SafeId(id) ||
-                    !Text(item,"userId",out var subject) || !Guid.TryParseExact(subject,"D",out var uid) || uid == Guid.Empty ||
-                    !Text(item,"type",out var eventType) ||
-                    !Single(item,"time",out var time) || time.ValueKind != JsonValueKind.Number ||
-                    !time.TryGetInt64(out var millis) || millis <= 0 || millis > now ||
-                    !AbsentOrNull(item,"error")) return Pending();
-                var kind = eventType switch
-                { "UPDATE_PASSWORD" => "password_changed", "UPDATE_EMAIL" => "recovery_contact_changed", _ => null };
-                if (kind is null) return Pending();
-                var evidence = new ProviderSecurityEvent(id,subject,kind,DateTimeOffset.FromUnixTimeMilliseconds(millis));
-                if (found.TryGetValue(id,out var prior) && prior != evidence) return Pending();
-                found[id] = evidence;
+                // Request one extra row and overlap that row with the next
+                // page. Offset paging is not a snapshot: reject detectable
+                // movement, truncation or inconsistency; never advance a
+                // watermark or assert completeness even after matching edges.
+                var offset = (page * PageSize).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                using var request = new HttpRequestMessage(HttpMethod.Get,endpoint + "&first=" + offset + "&max=101");
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer",bearer);
+                request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+                using var result = await http.SendAsync(request,timeout.Token);
+                if (result.StatusCode != HttpStatusCode.OK || result.Content.Headers.ContentType?.MediaType != "application/json") return Pending();
+                using var events = JsonDocument.Parse(await result.Content.ReadAsByteArrayAsync(timeout.Token));
+                if (events.RootElement.ValueKind != JsonValueKind.Array) return Pending();
+                var length = events.RootElement.GetArrayLength();
+                if (length > PageSize + 1) return new(SecurityEventReadOutcome.Overflow, []);
+                if (boundary is not null && length == 0) return Pending();
+                var now = clock.GetUtcNow().ToUnixTimeMilliseconds();
+                var index = 0;
+                ProviderSecurityEvent? last = null;
+                foreach (var item in events.RootElement.EnumerateArray())
+                {
+                    if (!Text(item,"realmId",out var realm) || realm != realmId ||
+                        !Text(item,"id",out var id) || !SafeId(id) ||
+                        !Text(item,"userId",out var subject) || !Guid.TryParseExact(subject,"D",out var uid) || uid == Guid.Empty ||
+                        !Text(item,"type",out var eventType) ||
+                        !Single(item,"time",out var time) || time.ValueKind != JsonValueKind.Number ||
+                        !time.TryGetInt64(out var millis) || millis <= 0 || millis > now ||
+                        !AbsentOrNull(item,"error")) return Pending();
+                    var kind = eventType switch
+                    { "UPDATE_PASSWORD" => "password_changed", "UPDATE_EMAIL" => "recovery_contact_changed", _ => null };
+                    if (kind is null) return Pending();
+                    var evidence = new ProviderSecurityEvent(id,subject,kind,DateTimeOffset.FromUnixTimeMilliseconds(millis));
+                    if (index == 0 && boundary is not null && evidence != boundary) return Pending();
+                    // Across a paged response, the only permitted repeated
+                    // ID is the exact overlap. Preserve single-response exact
+                    // deduplication but reject duplicate positions in full pages.
+                    if (found.TryGetValue(id,out var prior) &&
+                        (prior != evidence || ((page > 0 || length > PageSize) && !(index == 0 && evidence == boundary))))
+                        return Pending();
+                    found[id] = evidence;
+                    last = evidence;
+                    index++;
+                }
+                if (length <= PageSize)
+                {
+                    // No raw event details, IP addresses, emails or tokens
+                    // retained. A short page is only a bounded observation.
+                    return new(SecurityEventReadOutcome.Observed,found.Values.OrderBy(e => e.OccurredAt)
+                        .ThenBy(e => e.Id,StringComparer.Ordinal).ToArray());
+                }
+                if (page == MaxPages - 1) return new(SecurityEventReadOutcome.Overflow, []);
+                boundary = last;
             }
-            // Never retain details, IP address, username, email or session
-            // data from the raw event representation.
-            return new(SecurityEventReadOutcome.Observed,found.Values.OrderBy(e => e.OccurredAt).ThenBy(e => e.Id,StringComparer.Ordinal).ToArray());
+            return new(SecurityEventReadOutcome.Overflow, []);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException or ArgumentException)
         { return Pending(); }
