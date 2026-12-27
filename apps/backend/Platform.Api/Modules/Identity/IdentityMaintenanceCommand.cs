@@ -110,6 +110,22 @@ internal static class IdentityMaintenanceCommand
                         _ => MaintenanceStep.Pending
                     });
                 }
+                case "provider-security-event":
+                {
+                    using var provider = new ProviderSecurityEventReader(Required("AUTHORITY"), Required("REALM_ID"), Required("PROVIDER_SECRET"));
+                    var worker = new ProviderSecurityEventIngestor(connection, provider);
+                    var poll = new SecurityEventPollingRunner(worker.RunOnceAsync);
+                    static void ReportEvent(SecurityEventIngestResult result) =>
+                        Console.WriteLine(SecurityEventPollingRunner.ReportLine(result));
+                    if (!once)
+                    {
+                        await poll.RunAsync(ReportEvent, stop.Token);
+                        return 0;
+                    }
+                    var result = await poll.RunOnceAsync(stop.Token);
+                    ReportEvent(result);
+                    return SecurityEventPollingRunner.ExitCode(result);
+                }
                 case "security-notification":
                 {
                     if (!int.TryParse(Required("SMTP_PORT"), out var port))

@@ -147,6 +147,30 @@ def verify_provider_security_event(base, root, metadata, bootstrap_password,
             require(receipt() == recorded, 'Event receipt lost after database restart')
             ingest('Observed|1|0')
             require(state() == '1|1|1|0|2|1' and receipt() == recorded, 'Event replay altered cutoff or duplicated notice')
+            # Exercise the actual separate opt-in development process as
+            # well as the probe. An exact replay is still acknowledged,
+            # but it must not cause a drain loop or repeated revocation.
+            maintenance_env = dict(os.environ, DOTNET_ENVIRONMENT='Development', ASPNETCORE_ENVIRONMENT='Development',
+                SHIFT_IDENTITY_MAINTENANCE_ENABLED='1', SHIFT_IDENTITY_MAINTENANCE_KIND='provider-security-event',
+                SHIFT_IDENTITY_MAINTENANCE_CONNECTION=config['PROBE_SECURITY_EVENT_CONNECTION'],
+                SHIFT_IDENTITY_MAINTENANCE_AUTHORITY=metadata['issuer'],
+                SHIFT_IDENTITY_MAINTENANCE_REALM_ID=realm_id, SHIFT_IDENTITY_MAINTENANCE_PROVIDER_SECRET=secret)
+            def maintenance_once(env, code, line, stderr=False):
+                result = subprocess.run(['dotnet', 'run', '--project', str(root / 'apps/backend/Platform.Api'),
+                    '-c', 'Release', '--no-build', '--no-restore', '--no-launch-profile', '--', '--identity-maintenance-once'],
+                    cwd=root, env=env, capture_output=True, text=True, timeout=90)
+                output = result.stderr.strip() if stderr else result.stdout.strip()
+                require(result.returncode == code and output == line, 'Actual security event maintenance outcome mismatch')
+            maintenance_once(dict(maintenance_env, SHIFT_IDENTITY_MAINTENANCE_ENABLED='0'),
+                2, 'Identity maintenance is disabled.', stderr=True)
+            maintenance_once(dict(maintenance_env, DOTNET_ENVIRONMENT='Production'),
+                2, 'Identity maintenance is disabled.', stderr=True)
+            maintenance_once(dict(maintenance_env, SHIFT_IDENTITY_MAINTENANCE_PROVIDER_SECRET=secrets.token_hex(32)),
+                1, 'security-event observation=Pending acknowledged=0 unresolved=0')
+            maintenance_once(maintenance_env, 0, 'security-event observation=Observed acknowledged=1 unresolved=0')
+            require(state() == '1|1|1|0|2|1' and receipt() == recorded,
+                    'Event maintenance retry altered exact receipt or cutoff')
+            print('PASS: actual opt-in event maintenance one-shot reports observed or pending without duplicate audit; production refused', flush=True)
             with mail_capture() as (port, _, messages, refused):
                 def notify(expected):
                     result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
