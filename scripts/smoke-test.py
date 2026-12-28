@@ -466,6 +466,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'initial_contact_approval'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=45")
     assert result.returncode == 0 and result.stdout.strip() == 'provider_security_event_receipts'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=46")
+    assert result.returncode == 0 and result.stdout.strip() == 'provider_event_reconciliation'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
@@ -551,6 +553,15 @@ def administrator_session_checks():
     result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_security_event_fixture'")
     assert result.returncode == 0 and result.stdout.strip() == '0'
     print('PASS: atomic provider security event receipt, scoped session revocation, exact replay and durable audit/notification')
+    fixture = (ROOT / 'database/platform/tests/provider_event_reconciliation.sql').read_text(encoding='utf-8')
+    result = subprocess.run(
+        ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',
+         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1'],
+        cwd=ROOT, input=fixture, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, 'Provider event reconciliation fixture failed: ' + result.stderr
+    result = runtime_sql("SELECT count(*) FROM pg_roles WHERE rolname='platform_security_gap_fixture'")
+    assert result.returncode == 0 and result.stdout.strip() == '0'
+    print('PASS: reported provider history gap durably quarantines exact issuer, denies old/fresh sessions and never clears on late receipt')
 
 
 def main():

@@ -21,12 +21,13 @@ internal sealed class ProviderSecurityEventReader : IDisposable
     internal string Authority { get; }
     private readonly string realmId;
     private readonly string endpoint;
+    private readonly bool administrativeEvents;
     private readonly HttpClient http;
     private readonly AuthenticationHeaderValue authorization;
     private readonly TimeProvider clock;
 
     internal ProviderSecurityEventReader(string authority, string configuredRealmId, string secret,
-        HttpMessageHandler? testHandler = null, TimeProvider? clock = null)
+        HttpMessageHandler? testHandler = null, TimeProvider? clock = null, bool administrativeEvents = false)
     {
         if (!Uri.TryCreate(authority, UriKind.Absolute, out var uri) || uri.Scheme != "http" || uri.Host != "127.0.0.1" ||
             uri.AbsolutePath is not ("/realms/business" or "/realms/platform-admin") ||
@@ -36,8 +37,11 @@ internal sealed class ProviderSecurityEventReader : IDisposable
             throw new InvalidOperationException("Invalid development security event reader configuration.");
         Authority = authority;
         realmId = configuredRealmId;
+        this.administrativeEvents = administrativeEvents;
         endpoint = uri.GetLeftPart(UriPartial.Authority) + "/admin" + uri.AbsolutePath +
-            "/events?type=UPDATE_PASSWORD&type=UPDATE_EMAIL";
+            (administrativeEvents
+                ? "/admin-events?resourceTypes=USER&operationTypes=UPDATE&operationTypes=ACTION&operationTypes=DELETE"
+                : "/events?type=UPDATE_PASSWORD&type=UPDATE_EMAIL");
         authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes(ClientId + ":" + secret)));
         http = new HttpClient(testHandler ?? new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 1024 * 1024 };
@@ -87,14 +91,35 @@ internal sealed class ProviderSecurityEventReader : IDisposable
                 {
                     if (!Text(item,"realmId",out var realm) || realm != realmId ||
                         !Text(item,"id",out var id) || !SafeId(id) ||
-                        !Text(item,"userId",out var subject) || !Guid.TryParseExact(subject,"D",out var uid) || uid == Guid.Empty ||
-                        !Text(item,"type",out var eventType) ||
                         !Single(item,"time",out var time) || time.ValueKind != JsonValueKind.Number ||
                         !time.TryGetInt64(out var millis) || millis <= 0 || millis > now ||
                         !AbsentOrNull(item,"error")) return Pending();
-                    var kind = eventType switch
-                    { "UPDATE_PASSWORD" => "password_changed", "UPDATE_EMAIL" => "recovery_contact_changed", _ => null };
-                    if (kind is null) return Pending();
+                    string subject;
+                    string? kind;
+                    if (administrativeEvents)
+                    {
+                        if (!Guid.TryParseExact(id,"D",out var eventId) || eventId==Guid.Empty ||
+                            !Text(item,"resourceType",out var resource) || resource!="USER" ||
+                            !Text(item,"operationType",out var operation) || operation is not ("UPDATE" or "ACTION" or "DELETE") ||
+                            !Text(item,"resourcePath",out var path)) return Pending();
+                        var segments=path.Split('/');
+                        if (segments.Length<2 || segments[0]!="users" ||
+                            segments.Any(s=>string.IsNullOrEmpty(s) || s is "." or ".." || s.Contains('%') || s.Contains('?') || s.Contains('#')))
+                            return Pending();
+                        subject=segments[1];
+                        // An administrative profile UPDATE does not prove which field changed.
+                        kind=segments.Length==3 && segments[2]=="reset-password"
+                            ? "password_changed" : "provider_account_changed";
+                        id="admin-"+id;
+                    }
+                    else
+                    {
+                        if (!Text(item,"userId",out subject) || !Text(item,"type",out var eventType) ||
+                            id.StartsWith("admin-",StringComparison.Ordinal)) return Pending();
+                        kind=eventType switch
+                        { "UPDATE_PASSWORD"=>"password_changed", "UPDATE_EMAIL"=>"recovery_contact_changed", _=>null };
+                    }
+                    if (kind is null || !Guid.TryParseExact(subject,"D",out var uid) || uid==Guid.Empty) return Pending();
                     var evidence = new ProviderSecurityEvent(id,subject,kind,DateTimeOffset.FromUnixTimeMilliseconds(millis));
                     if (index == 0 && boundary is not null && evidence != boundary) return Pending();
                     // Across a paged response, the only permitted repeated

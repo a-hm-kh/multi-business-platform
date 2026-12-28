@@ -107,11 +107,13 @@ BEGIN
  fresh:=date_trunc('second',clock_timestamp());
  new_session:=control.issue_customer_session(business,'recover-target','new-login',org,fresh);
  IF new_session IS NULL THEN RAISE EXCEPTION 'Fresh login after recovery denied'; END IF;
- IF NOT control.apply_verified_identity_security_event(business,'recover-target','password-event','password_changed')
+ IF NOT control.receive_provider_security_event(business,'password-event','recover-target','password_changed',created)
  THEN RAISE EXCEPTION 'Verified security event failed'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM control.provider_event_recovery_candidates c WHERE c.issuer=business AND c.event_id='password-event' AND c.recovery_id=recovery)
+ THEN RAISE EXCEPTION 'Temporal recovery candidate evidence missing'; END IF;
  SELECT credential_reauthenticate_after INTO old_cutoff FROM control.identity_accounts WHERE id=account;
- IF NOT control.apply_verified_identity_security_event(business,'recover-target','password-event','password_changed')
- OR control.apply_verified_identity_security_event(business,'recover-other','password-event','password_changed')
+ IF NOT control.receive_provider_security_event(business,'password-event','recover-target','password_changed',created)
+ OR control.receive_provider_security_event(business,'password-event','recover-other','password_changed',created)
  OR (SELECT credential_reauthenticate_after FROM control.identity_accounts WHERE id=account) IS DISTINCT FROM old_cutoff
  OR NOT EXISTS(SELECT 1 FROM control.customer_sessions WHERE id=new_session AND revoked_at IS NOT NULL)
  THEN RAISE EXCEPTION 'Security event retry or isolation failed'; END IF;

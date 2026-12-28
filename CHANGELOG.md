@@ -145,3 +145,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Actual provider-event failure localized to opening the dedicated database connection, before SQL. Added bounded transient connection-open retry and fixed diagnostic classifications, not receipt-command retry. Root cause and exact-head integration acceptance remain pending.
 
 - Corrected disposable security-event restart connection handling: rediscover ephemeral loopback endpoint and update all scoped credentials' connection strings. Both older traces show first receipt committed and second ingest after restart failing; no acceptance assertion weakened. Full replay CI pending.
+
+- Verified both previous full workflows (363/49/217). Submitted grouped event reconciliation candidate: administrative user event reader, conservative notices, durable issuer gap quarantine and non-authorizing recovery correlation view, real admin mutation tests and rollback gate. Full regression pending; no operational completeness claim.

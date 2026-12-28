@@ -411,6 +411,8 @@ COMMIT;""", '-v', 'actor_issuer=' + actor_issuer, '-v', 'actor_subject=' + actor
                     raise RuntimeError('Security event fixture requires independent sessions and subjects')
                 other_account = str(uuid.uuid4())
                 reader_password, notice_password = secrets.token_hex(32), secrets.token_hex(32)
+                gap_password = secrets.token_hex(32)
+                gap_evidence = str(uuid.uuid4())
                 run('exec', '-T', 'postgres', 'sh', '-ec',
                     'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 -U platform_bootstrap -d platform_control -v ON_ERROR_STOP=1',
                     input_text=f"""BEGIN;
@@ -418,6 +420,10 @@ CREATE ROLE platform_security_event_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREAT
 GRANT CONNECT ON DATABASE platform_control TO platform_security_event_runtime;
 GRANT USAGE ON SCHEMA control TO platform_security_event_runtime;
 GRANT EXECUTE ON FUNCTION control.receive_provider_security_event(text,text,text,text,timestamptz) TO platform_security_event_runtime;
+CREATE ROLE platform_security_gap_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{gap_password}';
+GRANT CONNECT ON DATABASE platform_control TO platform_security_gap_runtime;
+GRANT USAGE ON SCHEMA control TO platform_security_gap_runtime;
+GRANT EXECUTE ON FUNCTION control.quarantine_provider_event_gap(text,uuid,text) TO platform_security_gap_runtime;
 CREATE ROLE platform_notification_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{notice_password}';
 GRANT CONNECT ON DATABASE platform_control TO platform_notification_runtime;
 GRANT USAGE ON SCHEMA control TO platform_notification_runtime;
@@ -438,11 +444,14 @@ COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + oth
                 def bind_event_connections(p):
                     config['PROBE_SECURITY_EVENT_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_security_event_runtime;Password={reader_password};SSL Mode=Disable')
+                    config['PROBE_SECURITY_GAP_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_security_gap_runtime;Password={gap_password};SSL Mode=Disable')
                     config['PROBE_NOTIFICATION_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_notification_runtime;Password={notice_password};SSL Mode=Disable')
                     config['PROBE_CONTROL_CONNECTION'] = (
                         f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_runtime;Password={passwords["PLATFORM_RUNTIME_PASSWORD"]};SSL Mode=Disable')
                 bind_event_connections(port)
+                config['PROBE_SECURITY_GAP_EVIDENCE'] = gap_evidence
                 def state():
                     return sql("""SELECT
  (SELECT count(*) FROM control.provider_security_event_receipts),
@@ -454,7 +463,7 @@ COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + oth
                 def receipt():
                     return json.loads(sql("""SELECT coalesce(json_agg(json_build_object(
  'event',r.event_id,'subject',r.subject,'kind',r.kind,'occurred_ms',floor(extract(epoch FROM r.provider_occurred_at)*1000)::bigint,
- 'cutoff',i.credential_reauthenticate_after,'audit',r.audit_id,'recipient',n.email)),'[]'::json)
+ 'cutoff',i.credential_reauthenticate_after,'audit',r.audit_id,'recipient',n.email) ORDER BY r.event_id),'[]'::json)
  FROM control.provider_security_event_receipts r JOIN control.identity_security_audit e ON e.id=r.audit_id
  JOIN control.identity_security_notifications n ON n.audit_id=e.id
  JOIN control.identity_accounts i ON i.id=:'account'
@@ -472,11 +481,17 @@ COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + oth
                     bind_event_connections(new_port)
                     print('PASS: security event fixture database restarted and dedicated connection endpoints refreshed', flush=True)
                 yield config, state, receipt, restart_events
-                if state() != '1|1|1|1|2|1':
+                if state() != '3|3|3|3|2|0':
                     raise RuntimeError('Provider security event final state mismatch')
+                if sql("""SELECT count(*) FROM control.provider_event_gap_quarantines
+ WHERE issuer=:'issuer' AND evidence_id=:'gap' AND reason='history_lost';""", '-v', 'gap=' + gap_evidence) != '1':
+                    raise RuntimeError('Durable incident quarantine evidence missing')
+                if sql("""SELECT control.issue_customer_session(:'issuer',:'subject','fresh-after-gap',:'org',date_trunc('second',clock_timestamp())) IS NULL;""") != 't':
+                    raise RuntimeError('Issuer quarantine permitted fresh session')
+                print('PASS: explicit incident command durably quarantined exact issuer; fresh issuance denied despite successful scans', flush=True)
                 if sql("""SELECT control.issue_customer_session(:'issuer',:'subject','old-auth-replay',:'org',to_timestamp(:'auth'::double precision)) IS NULL;""") != 't':
                     raise RuntimeError('Old authentication accepted after provider security event')
-                print('PASS: actual provider password event revoked two local sessions, preserved other account, and blocked old authentication', flush=True)
+                print('PASS: actual provider password event revoked two local sessions, preserved other account until separate issuer incident, and blocked old authentication', flush=True)
                 return
             if notification_test:
                 seed()

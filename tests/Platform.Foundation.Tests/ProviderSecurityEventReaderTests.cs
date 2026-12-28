@@ -8,7 +8,7 @@ namespace Platform.Foundation.Tests;
 
 public sealed class ProviderSecurityEventReaderTests
 {
-    private sealed class Handler(string data,HttpStatusCode status=HttpStatusCode.OK):HttpMessageHandler
+    private sealed class Handler(string data,HttpStatusCode status=HttpStatusCode.OK,bool admin=false):HttpMessageHandler
     {
         internal int Calls {get;private set;}
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
@@ -22,7 +22,7 @@ public sealed class ProviderSecurityEventReaderTests
             }
             Assert.Equal(2,Calls);
             Assert.Equal(HttpMethod.Get,request.Method);
-            Assert.Equal("/admin/realms/business/events",request.RequestUri!.AbsolutePath);
+            Assert.Equal(admin?"/admin/realms/business/admin-events":"/admin/realms/business/events",request.RequestUri!.AbsolutePath);
             Assert.Contains("max=101",request.RequestUri.Query);
             Assert.Equal("Bearer",request.Headers.Authorization?.Scheme);
             return Task.FromResult(Json(status,data));
@@ -153,6 +153,39 @@ public sealed class ProviderSecurityEventReaderTests
         Assert.Equal(SecurityEventReadOutcome.Pending,result.Outcome);
         Assert.Empty(result.Events);
         Assert.Equal(3,handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("UPDATE","", "provider_account_changed")]
+    [InlineData("ACTION","/reset-password","password_changed")]
+    [InlineData("DELETE","","provider_account_changed")]
+    [InlineData("UPDATE","/credentials/opaque","provider_account_changed")]
+    [InlineData("CREATE","",null)]
+    [InlineData("ACTION","/../other",null)]
+    [InlineData("ACTION","/%2f",null)]
+    public async Task AdminEventUsesExactTargetPathAndConservativeKind(string operation,string suffix,string? expected)
+    {
+        var subject=Guid.NewGuid().ToString("D");
+        var id=Guid.NewGuid().ToString("D");
+        var row=JsonSerializer.Serialize(new {id,realmId="realm-id",resourceType="USER",operationType=operation,
+            resourcePath="users/"+subject+suffix,time=DateTimeOffset.UtcNow.AddSeconds(-1).ToUnixTimeMilliseconds(),
+            authDetails=new {userId=Guid.NewGuid().ToString("D")},representation="ignored"});
+        using var h=new Handler("["+row+"]",admin:true);
+        using var reader=new ProviderSecurityEventReader("http://127.0.0.1:5081/realms/business","realm-id",new string('a',64),h,administrativeEvents:true);
+        var result=await reader.ReadAsync(default);
+        if(expected is null)
+        {
+            Assert.Equal(SecurityEventReadOutcome.Pending,result.Outcome);
+            Assert.Empty(result.Events);
+        }
+        else
+        {
+            Assert.Equal(SecurityEventReadOutcome.Observed,result.Outcome);
+            var e=Assert.Single(result.Events);
+            Assert.Equal("admin-"+id,e.Id);
+            Assert.Equal(subject,e.Subject);
+            Assert.Equal(expected,e.Kind);
+        }
     }
 
     [Theory]

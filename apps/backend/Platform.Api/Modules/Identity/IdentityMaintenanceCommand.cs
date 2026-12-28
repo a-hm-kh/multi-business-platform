@@ -110,9 +110,20 @@ internal static class IdentityMaintenanceCommand
                         _ => MaintenanceStep.Pending
                     });
                 }
-                case "provider-security-event":
+                case "provider-event-gap":
                 {
-                    using var provider = new ProviderSecurityEventReader(Required("AUTHORITY"), Required("REALM_ID"), Required("PROVIDER_SECRET"));
+                    if (!once) throw new InvalidOperationException("Explicit incident invocation required.");
+                    var worker=new ProviderEventGapQuarantine(connection);
+                    var evidence=Guid.Parse(Required("EVIDENCE_ID"));
+                    var accepted=await worker.QuarantineAsync(Required("AUTHORITY"),evidence,Required("GAP_REASON"),stop.Token);
+                    Console.WriteLine(accepted?"provider-gap quarantined":"provider-gap rejected");
+                    return accepted?0:1;
+                }
+                case "provider-security-event":
+                case "provider-administrative-event":
+                {
+                    using var provider = new ProviderSecurityEventReader(Required("AUTHORITY"), Required("REALM_ID"), Required("PROVIDER_SECRET"),
+                        administrativeEvents: kind=="provider-administrative-event");
                     var worker = new ProviderSecurityEventIngestor(connection, provider);
                     var poll = new SecurityEventPollingRunner(worker.RunOnceAsync);
                     static void ReportEvent(SecurityEventIngestResult result) =>

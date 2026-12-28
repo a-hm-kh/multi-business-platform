@@ -99,15 +99,16 @@ def verify_provider_security_event(base, root, metadata, bootstrap_password,
         _, _, other = browser_login(metadata, base, other_user, other_password)
         with control_fixture(root, metadata['issuer'], subject, tokens['access_token'],
                 security_event=(email, peer['access_token'], other['access_token'])) as (config, state, receipt, restart):
-            def ingest(expected, supplied_secret=secret):
+            def ingest(expected, supplied_secret=secret, administrative=False):
                 result = subprocess.run(['dotnet', 'run', '--project', str(root / 'tests/Platform.LiveIdentity.Probe'),
-                    '-c', 'Release', '--no-build', '--no-restore', '--', 'provider-security-event'],
+                    '-c', 'Release', '--no-build', '--no-restore', '--',
+                    'provider-administrative-event' if administrative else 'provider-security-event'],
                     cwd=root, env=dict(os.environ, **config, PROBE_AUTHORITY=metadata['issuer'],
                         PROBE_SECURITY_EVENT_REALM=realm_id, PROBE_SECURITY_EVENT_SECRET=supplied_secret),
                     capture_output=True, text=True, timeout=90)
                 actual = result.stdout.strip()
                 # Only bounded fixed outcome/count diagnostics; never raw subprocess output.
-                allowed = actual in ('Observed|0|0','Observed|1|0','Pending|0|0','Pending|0|1','Overflow|0|0')
+                allowed = bool(re.fullmatch(r'(Observed|Pending|Overflow)\|[0-9]{1,3}\|[0-9]{1,3}', actual))
                 stage = re.search(r'SECURITY_EVENT_STAGE:([a-zA-Z0-9-]{1,80})', result.stderr)
                 require(result.returncode == 0 and actual == expected,
                         'Event ingest expected ' + expected + '; actual ' + (actual if allowed else 'unexpected')
@@ -195,6 +196,64 @@ def verify_provider_security_event(base, root, metadata, bootstrap_password,
                 notify('Empty')
                 require(messages.empty() and state() == '1|1|1|1|2|1', 'Actual provider event notification replay')
             print('PASS: actual Keycloak password event read with view-events, durable exact replay after restart and actual SMTP notice', flush=True)
+
+            # Enable admin audit only for these disposable mutations. No
+            # representation (which may contain private credentials) stored.
+            admin = bootstrap()
+            config_now = read('/events/config', admin)
+            require(request('PUT', realm + '/events/config', admin,
+                            dict(config_now, adminEventsEnabled=True, adminEventsDetailsEnabled=False))[0] == 204,
+                    'Disposable administrative event configuration failed')
+            admin_query = '/admin-events?resourceTypes=USER&operationTypes=UPDATE&operationTypes=ACTION&operationTypes=DELETE&first=0&max=101'
+            require(read(admin_query, reader_token()) == [], 'Unexpected initial administrative user events')
+            ingest('Observed|0|0', administrative=True)
+            new_email = 'changed-' + secrets.token_hex(8) + '@example.invalid'
+            require(request('PUT', realm + '/users/' + subject, admin,
+                            {'email':new_email,'emailVerified':True})[0] == 204,
+                    'Disposable provider contact change failed')
+            require(read('/users/' + subject, admin).get('email') == new_email,
+                    'Actual provider changed contact not observed')
+            final_password = secrets.token_hex(32)
+            require(request('PUT', realm + '/users/' + subject + '/reset-password', admin,
+                            {'type':'password','value':final_password,'temporary':False})[0] == 204,
+                    'Disposable administrative password reset failed')
+            admin_events = read(admin_query, reader_token())
+            require(len(admin_events) == 2 and all(e.get('realmId') == realm_id and e.get('resourceType') == 'USER'
+                    and isinstance(e.get('id'),str) and not e.get('error') for e in admin_events),
+                    'Actual administrative event shape unsupported')
+            require({e.get('resourcePath') for e in admin_events} == {'users/'+subject,'users/'+subject+'/reset-password'},
+                    'Unexpected administrative event target')
+            ingest('Observed|2|0', administrative=True)
+            require(state() == '3|3|3|1|2|1','Administrative receipt, audit, notice or isolation mismatch')
+            admin_recorded = receipt()
+            require({e['event'] for e in admin_recorded} == {recorded[0]['event'], *('admin-'+e['id'] for e in admin_events)}
+                    and sorted(e['kind'] for e in admin_recorded) == ['password_changed','password_changed','provider_account_changed']
+                    and all(e['recipient'] == email for e in admin_recorded),
+                    'Administrative event identity, kind or original verified recipient mismatch')
+            ingest('Observed|2|0', administrative=True)
+            require(receipt() == admin_recorded, 'Administrative replay changed receipt or cutoff')
+            with mail_capture() as (port, _, messages, refused):
+                notify('Delivered')
+                notify('Delivered')
+                notify('Empty')
+                mail = [messages.get(timeout=5),messages.get(timeout=5)]
+                require(all(m[0]==email and m[1]=='SHIFT account security notice' for m in mail)
+                        and any('administrative change' in m[2] for m in mail)
+                        and any('password was changed' in m[2] for m in mail)
+                        and messages.empty() and state()=='3|3|3|3|2|1',
+                        'Administrative change notices not delivered to original verified contact')
+            print('PASS: actual administrative provider email and password changes, independent event IDs, exact replay and original-contact notices', flush=True)
+            # Known lost-history evidence comes from an explicit independent
+            # disposable incident, not from a successful/empty poll.
+            gap_env = dict(maintenance_env, SHIFT_IDENTITY_MAINTENANCE_KIND='provider-event-gap',
+                SHIFT_IDENTITY_MAINTENANCE_CONNECTION=config['PROBE_SECURITY_GAP_CONNECTION'],
+                SHIFT_IDENTITY_MAINTENANCE_EVIDENCE_ID=config['PROBE_SECURITY_GAP_EVIDENCE'],
+                SHIFT_IDENTITY_MAINTENANCE_GAP_REASON='history_lost')
+            maintenance_once(gap_env, 0, 'provider-gap quarantined')
+            require(state()=='3|3|3|3|2|0','Issuer incident failed to revoke remaining local peer account')
+            maintenance_once(gap_env, 0, 'provider-gap quarantined')
+            ingest('Observed|2|0', administrative=True)
+            require(state()=='3|3|3|3|2|0','Successful late observation incorrectly lifted issuer incident')
     finally:
         # Restore only disposable event configuration; never delete events.
         cleanup_token = bootstrap()

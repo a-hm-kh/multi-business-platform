@@ -44,6 +44,7 @@ internal sealed class SecurityMailTransport
             "recovery_completed" => "An administrative account recovery was completed.",
             "password_changed" => "Your account password was changed.",
             "recovery_contact_changed" => "Your account recovery contact was changed.",
+            "provider_account_changed" => "An administrative change to your identity-provider account was recorded.",
             _ => null
         };
         return text is null ? Task.FromResult(false) : SendAsync(email, "SHIFT account security notice",
