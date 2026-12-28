@@ -7,7 +7,10 @@ namespace Platform.Api.Modules.Identity;
 
 internal enum RecoveryDispatchOutcome { Denied, Unavailable, Accepted }
 
-internal sealed record RecoveryDispatchTarget(string Issuer, string Subject, string Email, Guid BaselineCredential);
+internal sealed record RecoveryDispatchTarget(string Issuer, string Subject, string Email, Guid BaselineCredential)
+{
+    public override string ToString()=>"[REDACTED]";
+}
 internal sealed record RecoveryCredentialEvidence(string Email, Guid CredentialId, DateTimeOffset CreatedAt);
 
 // Dedicated confidential recovery service, not the general enrollment client.
@@ -18,7 +21,6 @@ internal sealed class ProviderRecoveryDispatcher : IDisposable
     internal const string ClientId = "platform-recovery-provider";
     private readonly string origin;
     private readonly string realm;
-    private readonly string nativeClient;
     private readonly AuthenticationHeaderValue authorization;
     private readonly HttpClient http;
     internal string Authority { get; }
@@ -33,71 +35,38 @@ internal sealed class ProviderRecoveryDispatcher : IDisposable
         Authority = authority;
         origin = uri.GetLeftPart(UriPartial.Authority);
         realm = uri.AbsolutePath == "/realms/business" ? "business" : "platform-admin";
-        nativeClient = realm == "business" ? "business-native" : "platform-admin-native";
         authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes(ClientId + ":" + secret)));
         http = new HttpClient(testHandler ?? new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 65536 };
     }
 
-    internal async Task<RecoveryDispatchOutcome> DispatchAsync(RecoveryDispatchTarget target, CancellationToken ct)
+    // The old administrative endpoint selected a mutable profile address at
+    // send time. Never use it, even when the guarded provider is unavailable.
+    internal Task<RecoveryDispatchOutcome> DispatchAsync(RecoveryDispatchTarget target,CancellationToken ct)=>
+        Task.FromResult(RecoveryDispatchOutcome.Denied);
+
+    internal async Task<RecoveryDispatchOutcome> DispatchAsync(RecoveryDispatchTarget target,Guid recovery,byte[] permit,CancellationToken ct)
     {
-        if (target.Issuer != Authority || !Guid.TryParseExact(target.Subject, "D", out var subject) || subject == Guid.Empty ||
-            target.BaselineCredential == Guid.Empty || string.IsNullOrWhiteSpace(target.Email) || target.Email.Length > 254)
+        if(target.Issuer!=Authority || recovery==Guid.Empty || permit.Length!=32 ||
+           !Guid.TryParseExact(target.Subject,"D",out var subject) || subject==Guid.Empty ||
+           target.BaselineCredential==Guid.Empty || string.IsNullOrWhiteSpace(target.Email) || target.Email.Length>254)
             return RecoveryDispatchOutcome.Denied;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(45));
         try
         {
-            using var login = new HttpRequestMessage(HttpMethod.Post, Authority + "/protocol/openid-connect/token");
-            login.Headers.Authorization = authorization;
-            login.Content = new FormUrlEncodedContent(new Dictionary<string, string>
-            { ["grant_type"] = "client_credentials", ["scope"] = "kc-admin-api" });
-            using var response = await http.SendAsync(login, timeout.Token);
-            if (response.StatusCode != HttpStatusCode.OK) return RecoveryDispatchOutcome.Unavailable;
-            using var token = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(timeout.Token));
-            if (!Read(token.RootElement, "access_token", out var bearer) || bearer.Length > 16384 ||
-                !Read(token.RootElement, "token_type", out var type) || type != "Bearer")
-                return RecoveryDispatchOutcome.Unavailable;
-
-            var path = origin + "/admin/realms/" + realm + "/users/" + subject.ToString("D");
-            HttpRequestMessage Request(HttpMethod method, string url)
-            {
-                var req = new HttpRequestMessage(method, url);
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
-                return req;
-            }
-            using var userRequest = Request(HttpMethod.Get, path);
-            using var userResponse = await http.SendAsync(userRequest, timeout.Token);
-            if (userResponse.StatusCode != HttpStatusCode.OK) return RecoveryDispatchOutcome.Unavailable;
-            using var user = JsonDocument.Parse(await userResponse.Content.ReadAsByteArrayAsync(timeout.Token));
-            var profile = user.RootElement;
-            if (!Read(profile, "id", out var id) || id != target.Subject ||
-                !Read(profile, "email", out var email) || email != target.Email ||
-                !Single(profile, "emailVerified", out var verified) || verified.ValueKind != JsonValueKind.True ||
-                !Single(profile, "enabled", out var enabled) || enabled.ValueKind != JsonValueKind.True)
-                return RecoveryDispatchOutcome.Denied;
-
-            using var credentialRequest = Request(HttpMethod.Get, path + "/credentials");
-            using var credentialResponse = await http.SendAsync(credentialRequest, timeout.Token);
-            if (credentialResponse.StatusCode != HttpStatusCode.OK) return RecoveryDispatchOutcome.Unavailable;
-            using var credentials = JsonDocument.Parse(await credentialResponse.Content.ReadAsByteArrayAsync(timeout.Token));
-            if (credentials.RootElement.ValueKind != JsonValueKind.Array) return RecoveryDispatchOutcome.Unavailable;
-            var passwords = credentials.RootElement.EnumerateArray()
-                .Where(row => Read(row, "type", out var kind) && kind == "password").ToArray();
-            if (passwords.Length != 1 || !Read(passwords[0], "id", out var credential) ||
-                !Guid.TryParseExact(credential, "D", out var actual) || actual != target.BaselineCredential)
-                return RecoveryDispatchOutcome.Denied;
-
-            // Provider issues its own short-lived action token to the already
-            // verified address. No reset secret or link leaves the provider API.
-            // One dispatch, never retry on timeout/ambiguous response.
-            using var dispatch = Request(HttpMethod.Put, path + "/execute-actions-email?client_id=" + nativeClient + "&lifespan=900");
-            dispatch.Content = new StringContent("[\"UPDATE_PASSWORD\"]", Encoding.UTF8, "application/json");
-            using var sent = await http.SendAsync(dispatch, timeout.Token);
-            return sent.StatusCode == HttpStatusCode.NoContent ? RecoveryDispatchOutcome.Accepted : RecoveryDispatchOutcome.Unavailable;
+            // Extension only. If absent or disabled, no message is sent. The
+            // provider resolves the exact subject, mailbox and credential from
+            // the committed permit, not the mutable HTTP input or profile.
+            using var request=new HttpRequestMessage(HttpMethod.Post,Authority+"/shift-recovery/dispatch");
+            request.Headers.Authorization=new AuthenticationHeaderValue("ShiftRecovery",Convert.ToHexString(permit));
+            request.Headers.Add("X-Shift-Recovery-Case",recovery.ToString("D"));
+            request.Headers.CacheControl=new CacheControlHeaderValue{NoStore=true};
+            using var response=await http.SendAsync(request,limit.Token);
+            return response.StatusCode==HttpStatusCode.NoContent?RecoveryDispatchOutcome.Accepted:RecoveryDispatchOutcome.Unavailable;
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException)
-        { return RecoveryDispatchOutcome.Unavailable; }
+        catch(Exception ex) when(ex is HttpRequestException or IOException or OperationCanceledException or InvalidOperationException)
+        {return RecoveryDispatchOutcome.Unavailable;}
     }
 
     // Readback only. No mutation, password access or event assertion. The

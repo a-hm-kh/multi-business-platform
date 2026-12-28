@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -41,6 +42,12 @@ internal sealed class IdentityRecoveryDispatchWorker
         {
             await using var db = new NpgsqlConnection(connection);
             await db.OpenAsync(ct);
+            if(!requestedId.HasValue)
+            {
+                await using var reconcile=new NpgsqlCommand("SELECT control.reconcile_provider_recovery_delivery(@iss)",db);
+                reconcile.Parameters.AddWithValue("iss",NpgsqlDbType.Text,provider.Authority);
+                if(await reconcile.ExecuteScalarAsync(ct) is true) return RecoveryWorkOutcome.Dispatched;
+            }
             RecoveryDispatchTarget target;
             Guid id;
             await using (var claim = new NpgsqlCommand(requestedId.HasValue
@@ -55,8 +62,24 @@ internal sealed class IdentityRecoveryDispatchWorker
                 target = new(row.GetString(1), row.GetString(2), row.GetString(3), row.GetGuid(4));
                 if (await row.ReadAsync(ct)) throw new InvalidOperationException("Unexpected recovery claim count.");
             }
-            if (await provider.DispatchAsync(target, ct) != RecoveryDispatchOutcome.Accepted)
-                return RecoveryWorkOutcome.Pending;
+            if(target.Issuer!=provider.Authority) return RecoveryWorkOutcome.Pending;
+            var permit=RandomNumberGenerator.GetBytes(32);
+            var digest=SHA256.HashData(permit);
+            try
+            {
+                await using var issue=new NpgsqlCommand("SELECT control.issue_provider_recovery_delivery(@id,@iss,@digest)",db);
+                issue.Parameters.AddWithValue("id",NpgsqlDbType.Uuid,id);
+                issue.Parameters.AddWithValue("iss",NpgsqlDbType.Text,target.Issuer);
+                issue.Parameters.AddWithValue("digest",NpgsqlDbType.Bytea,digest);
+                if(await issue.ExecuteScalarAsync(ct) is not true) return RecoveryWorkOutcome.Pending;
+                if(await provider.DispatchAsync(target,id,permit,ct)!=RecoveryDispatchOutcome.Accepted)
+                    return RecoveryWorkOutcome.Pending;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(permit);
+                CryptographicOperations.ZeroMemory(digest);
+            }
             await using var observe = new NpgsqlCommand("SELECT control.observe_identity_recovery_dispatch(@id,@iss,@sub)", db);
             observe.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
             observe.Parameters.AddWithValue("iss", NpgsqlDbType.Text, target.Issuer);
