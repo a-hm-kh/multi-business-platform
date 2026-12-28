@@ -15,6 +15,7 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
     internal const string ClientId="platform-owner-mfa-provisioner";
     internal const string RoleName="shift-owner-mfa-required";
     private readonly string connection,authority,root;
+    internal string Authority => authority;
     private readonly AuthenticationHeaderValue authorization;
     private readonly HttpClient http;
 

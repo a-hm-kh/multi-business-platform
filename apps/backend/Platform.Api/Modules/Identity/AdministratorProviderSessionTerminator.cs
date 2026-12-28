@@ -11,6 +11,7 @@ namespace Platform.Api.Modules.Identity;
 internal sealed class AdministratorProviderSessionTerminator : IDisposable
 {
     internal const string ClientId = "platform-admin-reconciliation";
+    internal const string CustomerClientId = "platform-customer-reconciliation";
     private readonly HttpClient http;
     private readonly AuthenticationHeaderValue authorization;
     private readonly string adminPath;
@@ -20,15 +21,21 @@ internal sealed class AdministratorProviderSessionTerminator : IDisposable
     internal string Authority { get; }
 
     internal AdministratorProviderSessionTerminator(string authority, string secret, HttpMessageHandler? testHandler = null)
+        : this(authority,secret,false,testHandler) { }
+    internal static AdministratorProviderSessionTerminator ForCustomer(string authority,string secret,HttpMessageHandler? testHandler=null)=>
+        new(authority,secret,true,testHandler);
+
+    private AdministratorProviderSessionTerminator(string authority,string secret,bool customer,HttpMessageHandler? testHandler)
     {
+        var realm=customer?"business":"platform-admin";
         if (!Uri.TryCreate(authority, UriKind.Absolute, out var uri) || uri.Scheme != "http" || uri.Host != "127.0.0.1" ||
-            uri.AbsolutePath != "/realms/platform-admin" || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
+            uri.AbsolutePath != "/realms/"+realm || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
             authority.EndsWith('/') || secret.Length is < 32 or > 512 ||
             secret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.' or '~')))
             throw new InvalidOperationException("Invalid development administrative reconciliation configuration.");
         Authority = authority;
-        adminPath = uri.GetLeftPart(UriPartial.Authority) + "/admin/realms/platform-admin";
-        authorization = new("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes(ClientId + ":" + secret)));
+        adminPath = uri.GetLeftPart(UriPartial.Authority) + "/admin/realms/"+realm;
+        authorization = new("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes((customer?CustomerClientId:ClientId) + ":" + secret)));
         http = new HttpClient(testHandler ?? new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 262144 };
     }

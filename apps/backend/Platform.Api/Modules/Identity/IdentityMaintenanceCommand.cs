@@ -89,6 +89,17 @@ internal static class IdentityMaintenanceCommand
                         _ => MaintenanceStep.Pending
                     });
                 }
+                case "customer-revocation":
+                {
+                    using var provider=AdministratorProviderSessionTerminator.ForCustomer(Required("AUTHORITY"),Required("PROVIDER_SECRET"));
+                    var worker=new CustomerRevocationWorker(connection,provider);
+                    return await Execute(async ct=>(await worker.RunOnceAsync(ct)) switch
+                    {
+                        CustomerRevocationWorkOutcome.Empty=>MaintenanceStep.Empty,
+                        CustomerRevocationWorkOutcome.Observed=>MaintenanceStep.Completed,
+                        _=>MaintenanceStep.Pending
+                    });
+                }
                 case "queued-suspension":
                 {
                     using var provider = new ProviderEnrollmentProvisioner(Required("AUTHORITY"), Required("PROVIDER_SECRET"));
