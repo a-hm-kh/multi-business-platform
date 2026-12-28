@@ -135,13 +135,50 @@ $fn$;
 
 
 
+CREATE FUNCTION control.list_owner_sessions(p_org uuid,p_issuer text,p_subject text,p_sid text,p_auth timestamptz)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+DECLARE v_actor uuid; v_session uuid; v_result jsonb;
+BEGIN
+ SELECT account_id,session_id INTO v_actor,v_session FROM control.resolve_owner_session_actor(p_org,p_issuer,p_subject,p_sid,p_auth);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY q.issued_at DESC,q.session_id),'[]'::jsonb) INTO v_result
+ FROM (SELECT id AS session_id,issued_at,expires_at,id=v_session AS is_current
+ FROM control.customer_sessions WHERE account_id=v_actor AND organization_id=p_org
+ AND revoked_at IS NULL AND issued_at<=clock_timestamp() AND (expires_at IS NULL OR expires_at>clock_timestamp())
+ ORDER BY issued_at DESC,id LIMIT 100) q;
+ RETURN v_result;
+END
+$fn$;
+
+CREATE FUNCTION control.revoke_owner_session(p_org uuid,p_issuer text,p_subject text,p_sid text,p_auth timestamptz,p_target_session uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+DECLARE v_actor uuid; v_session uuid; v_row control.customer_sessions%ROWTYPE; v_now timestamptz;
+BEGIN
+ IF p_org IS NULL OR p_target_session IS NULL THEN RETURN false; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_org::text,52404));
+ SELECT account_id,session_id INTO v_actor,v_session FROM control.resolve_owner_session_actor(p_org,p_issuer,p_subject,p_sid,p_auth);
+ IF NOT FOUND THEN RETURN false; END IF;
+ SELECT * INTO v_row FROM control.customer_sessions
+ WHERE id=p_target_session AND account_id=v_actor AND organization_id=p_org FOR UPDATE;
+ IF NOT FOUND THEN RETURN false; END IF;
+ IF v_row.revoked_at IS NOT NULL THEN RETURN true; END IF;
+ v_now:=greatest(clock_timestamp(),v_row.issued_at);
+ UPDATE control.customer_sessions SET revoked_at=v_now WHERE id=p_target_session;
+ INSERT INTO control.session_lifecycle_audit(session_id,event_type,occurred_at)
+ VALUES(p_target_session,'revoked',v_now);
+ INSERT INTO control.account_management_audit(organization_id,actor_account_id,actor_session_id,target_account_id,target_session_id,action,occurred_at)
+ VALUES(p_org,v_actor,v_session,v_actor,p_target_session,'session_revoked',v_now);
+ RETURN true;
+END
+$fn$;
+
 REVOKE ALL ON FUNCTION control.resolve_owner_session_actor(uuid,text,text,text,timestamptz),
  control.list_owner_sessions(uuid,text,text,text,timestamptz),
  control.revoke_owner_session(uuid,text,text,text,timestamptz,uuid)
  FROM PUBLIC,platform_runtime,platform_session_writer,platform_enrollment_writer;
 
--- All locally revoked customer sessions with an immutable provider binding
--- create a durable obligation to reconcile the exact upstream session.
+-- All locally revoked customer sessions create a durable obligation; an immutable binding
+-- is required for upstream reconciliation to reconcile the exact upstream session.
 -- Signed receipts and verified absence are separate types of evidence.
 CREATE TABLE control.customer_revocation_reconciliation (
  session_id uuid PRIMARY KEY REFERENCES control.customer_sessions(id) ON DELETE RESTRICT,
@@ -158,34 +195,23 @@ REVOKE ALL ON TABLE control.customer_revocation_reconciliation
 
 INSERT INTO control.customer_revocation_reconciliation(session_id,queued_at)
  SELECT s.id,s.revoked_at FROM control.customer_sessions s
- JOIN control.customer_session_bindings b ON b.session_id=s.id AND b.account_id=s.account_id
  WHERE s.revoked_at IS NOT NULL ON CONFLICT DO NOTHING;
 
+-- Queue on the session's actual denial transition, even before a binding
+-- exists. A worker cannot claim an unbound row. This avoids a lost queue
+-- obligation when revocation and binding creation race.
 CREATE FUNCTION control.queue_customer_revocation() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
 BEGIN
- IF NEW.event_type='revoked' AND EXISTS(SELECT 1 FROM control.customer_session_bindings b WHERE b.session_id=NEW.session_id) THEN
+ IF NEW.revoked_at IS NOT NULL THEN
   INSERT INTO control.customer_revocation_reconciliation(session_id,queued_at)
-  VALUES(NEW.session_id,NEW.occurred_at) ON CONFLICT(session_id) DO NOTHING;
+  VALUES(NEW.id,NEW.revoked_at) ON CONFLICT(session_id) DO NOTHING;
  END IF;
  RETURN NEW;
 END
 $fn$;
-CREATE TRIGGER customer_revocation_reconciliation_after_audit AFTER INSERT ON control.session_lifecycle_audit
+CREATE TRIGGER customer_revocation_reconciliation_after_denial AFTER INSERT OR UPDATE OF revoked_at ON control.customer_sessions
  FOR EACH ROW EXECUTE FUNCTION control.queue_customer_revocation();
-
--- Also handle a binding added to an already denied historical session.
-CREATE FUNCTION control.queue_customer_revocation_on_binding() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
-BEGIN
- INSERT INTO control.customer_revocation_reconciliation(session_id,queued_at)
- SELECT s.id,s.revoked_at FROM control.customer_sessions s WHERE s.id=NEW.session_id AND s.account_id=NEW.account_id
- AND s.revoked_at IS NOT NULL ON CONFLICT(session_id) DO NOTHING;
- RETURN NEW;
-END
-$fn$;
-CREATE TRIGGER customer_revocation_reconciliation_after_binding AFTER INSERT ON control.customer_session_bindings
- FOR EACH ROW EXECUTE FUNCTION control.queue_customer_revocation_on_binding();
 
 -- Dedicated worker may claim only a committed denied session from its
 -- configured issuer. Signed logout receipts close the need for a worker
@@ -247,7 +273,7 @@ BEGIN
  RETURN v_row.id;
 END
 $fn$;
-REVOKE ALL ON FUNCTION control.queue_customer_revocation(),control.queue_customer_revocation_on_binding(),
+REVOKE ALL ON FUNCTION control.queue_customer_revocation(),
  control.claim_customer_revocation(text),control.observe_customer_provider_absence(uuid,uuid,text,text,text),
  control.logout_own_customer_session(text,text,text,uuid,timestamptz)
  FROM PUBLIC,platform_runtime,platform_session_writer,platform_enrollment_writer;
