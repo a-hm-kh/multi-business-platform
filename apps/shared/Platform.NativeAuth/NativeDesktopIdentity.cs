@@ -98,7 +98,8 @@ public sealed class NativeDesktopIdentity : IDisposable
         { return false; }
         finally
         {
-            listener.Close();
+            try { listener.Close(); }
+            catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException) { }
             lock (sync)
             {
                 if (!completed) flow.Cancel();
@@ -145,7 +146,11 @@ public sealed class NativeDesktopIdentity : IDisposable
             response.OutputStream.Write(bytes);
         }
         catch (Exception ex) when (ex is IOException or HttpListenerException or ObjectDisposedException) { }
-        finally { response.Close(); }
+        finally
+        {
+            try { response.Close(); }
+            catch (Exception ex) when (ex is IOException or HttpListenerException or ObjectDisposedException) { }
+        }
     }
 
     public void Dispose()

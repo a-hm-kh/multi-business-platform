@@ -48,3 +48,5 @@ A: internal end-to-end enrollment transition service; bound channel/independent 
 B: actual native desktop system-browser/loopback composition added; owner-policy observation invalidation and alternate binding guard implemented in SQL. Owner designation/flow drift adapter, runtime permissions and real OS evidence remain open.
 C: initial recovery contact approval reads exact bound enrollment address; current SMTP proof retained. Atomic provider recovery destination and provider contact assignment still block operational recovery.
 D/E: independent event continuity and reviewed reconstruction/release remain unresolved; no production enablement, no merge. No tests initiated on this candidate.
+
+- Coding update (untested): owner provider browser-policy verification, explicit drift audit, prior observation invalidation before re-enforcement, and migration 0049 exact audit comparison implemented. Actual scoped grants, provider readback contract, integrated invocation, central owner designation transport and full regression remain open. No acceptance or deployment claimed.

@@ -112,10 +112,13 @@ internal static class IdentityMaintenanceCommand
                     });
                 }
                 case "owner-provider-mfa":
+                case "owner-provider-mfa-audit":
                 {
                     if(!once) throw new InvalidOperationException("Explicit owner policy invocation required.");
                     using var worker=new OwnerProviderMfaProvisioner(connection,Required("AUTHORITY"),Required("PROVIDER_SECRET"));
-                    var accepted=await worker.EnforceAsync(Guid.Parse(Required("ORGANIZATION_ID")),Guid.Parse(Required("ACCOUNT_ID")),stop.Token);
+                    var organization=Guid.Parse(Required("ORGANIZATION_ID"));
+                    var account=Guid.Parse(Required("ACCOUNT_ID"));
+                    var accepted=kind=="owner-provider-mfa-audit"?await worker.AuditAsync(organization,account,stop.Token):await worker.EnforceAsync(organization,account,stop.Token);
                     Console.WriteLine(accepted?"owner-provider-mfa observed":"owner-provider-mfa pending");
                     return accepted?0:1;
                 }

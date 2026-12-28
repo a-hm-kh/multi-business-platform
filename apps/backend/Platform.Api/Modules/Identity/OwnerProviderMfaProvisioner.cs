@@ -28,7 +28,7 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
            issuer.EndsWith('/') || secret.Length is <32 or >512 ||
            secret.Any(c=>!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.' or '~')))
             throw new InvalidOperationException("Dedicated owner MFA policy configuration required.");
-        settings.Enlist=false;settings.IncludeErrorDetail=false;settings.PersistSecurityInfo=false;
+        settings.Pooling=false;settings.Enlist=false;settings.IncludeErrorDetail=false;settings.PersistSecurityInfo=false;
         settings.Timeout=10;settings.CommandTimeout=15;connection=settings.ConnectionString;
         authority=issuer;root=uri.GetLeftPart(UriPartial.Authority)+"/admin/realms/business";
         authorization=new("Basic",Convert.ToBase64String(Encoding.ASCII.GetBytes(ClientId+":"+secret)));
@@ -36,15 +36,24 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
         {Timeout=TimeSpan.FromSeconds(10),MaxResponseContentBufferSize=1024*1024};
     }
 
-    internal async Task<bool> EnforceAsync(Guid organization,Guid account,CancellationToken ct)
+    internal Task<bool> EnforceAsync(Guid organization,Guid account,CancellationToken ct)=>ExecuteAsync(organization,account,false,ct);
+    internal Task<bool> AuditAsync(Guid organization,Guid account,CancellationToken ct)=>ExecuteAsync(organization,account,true,ct);
+
+    private async Task<bool> ExecuteAsync(Guid organization,Guid account,bool auditOnly,CancellationToken ct)
     {
         if(organization==Guid.Empty || account==Guid.Empty) return false;
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(TimeSpan.FromSeconds(45));
+        limit.CancelAfter(TimeSpan.FromSeconds(90));
         try
         {
             await using var db=new NpgsqlConnection(connection);
             await db.OpenAsync(limit.Token);
+            // Serialize explicitly invoked owner policy workers for this account, without holding a transaction across HTTP.
+            await using(var gate=new NpgsqlCommand("SELECT pg_advisory_lock(hashtextextended(@account::text,52448))",db))
+            {
+                gate.Parameters.AddWithValue("account",NpgsqlDbType.Uuid,account);
+                await gate.ExecuteNonQueryAsync(limit.Token);
+            }
             void Bind(NpgsqlCommand command)
             {
                 command.Parameters.AddWithValue("org",NpgsqlDbType.Uuid,organization);
@@ -61,6 +70,20 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
                 subject=reader.GetString(0);designation=reader.GetFieldValue<DateTimeOffset>(1);
                 if(await reader.ReadAsync(limit.Token) || !Guid.TryParseExact(subject,"D",out var id) || id==Guid.Empty) return false;
             }
+            async Task<bool> Invalidate(string reason,CancellationToken cancellation)
+            {
+                await using var command=new NpgsqlCommand("SELECT control.invalidate_owner_provider_mfa_observation(@org,@account,@iss,@sub,@designation,@reason)",db);
+                Bind(command);
+                command.Parameters.AddWithValue("sub",NpgsqlDbType.Text,subject);
+                command.Parameters.AddWithValue("designation",NpgsqlDbType.TimestampTz,designation.ToUniversalTime());
+                command.Parameters.AddWithValue("reason",NpgsqlDbType.Text,reason);
+                return await command.ExecuteScalarAsync(cancellation) is true;
+            }
+            // Never leave an old observation in force while re-enforcing a distributed policy.
+            if(!auditOnly && !await Invalidate("policy_reenforcement",limit.Token)) return false;
+            var accepted=false;
+            try
+            {
             using var login=new HttpRequestMessage(HttpMethod.Post,authority+"/protocol/openid-connect/token");
             login.Headers.Authorization=authorization;
             login.Content=new FormUrlEncodedContent(new Dictionary<string,string>{{"grant_type","client_credentials"},{"scope","kc-admin-api"}});
@@ -84,6 +107,7 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
                 if(result.StatusCode!=HttpStatusCode.OK || result.Content.Headers.ContentType?.MediaType!="application/json") return null;
                 return JsonDocument.Parse(await result.Content.ReadAsByteArrayAsync(limit.Token));
             }
+            if(!await VerifyBrowserPolicyAsync(root,Read)) return false;
             using var user=await Read(userPath);
             if(user is null || !Text(user.RootElement,"id",out var observedSubject) || observedSubject!=subject ||
                !Single(user.RootElement,"enabled",out var enabled) || enabled.ValueKind!=JsonValueKind.True) return false;
@@ -103,6 +127,17 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
             }
             var present=await HasDirectRole();
             if(present is null) return false;
+            if(auditOnly)
+            {
+                if(present!=true) return false;
+                await using var existing=new NpgsqlCommand("SELECT control.matches_owner_provider_mfa_observation(@org,@account,@iss,@sub,@designation,@role)",db);
+                Bind(existing);
+                existing.Parameters.AddWithValue("sub",NpgsqlDbType.Text,subject);
+                existing.Parameters.AddWithValue("designation",NpgsqlDbType.TimestampTz,designation.ToUniversalTime());
+                existing.Parameters.AddWithValue("role",NpgsqlDbType.Uuid,roleUuid);
+                accepted=await existing.ExecuteScalarAsync(limit.Token) is true;
+                return accepted;
+            }
             if(present==false)
             {
                 using var assign=Request(HttpMethod.Post,userPath+"/role-mappings/realm");
@@ -118,16 +153,97 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
                 if(ended.StatusCode!=HttpStatusCode.NoContent) return false;
             using var sessions=await Read(userPath+"/sessions");
             if(sessions is null || sessions.RootElement.ValueKind!=JsonValueKind.Array || sessions.RootElement.GetArrayLength()!=0 ||
-               await HasDirectRole()!=true) return false;
+               await HasDirectRole()!=true || !await VerifyBrowserPolicyAsync(root,Read)) return false;
             await using var observe=new NpgsqlCommand("SELECT control.record_owner_provider_mfa_observation(@org,@account,@iss,@sub,@designation,@role)",db);
             Bind(observe);
             observe.Parameters.AddWithValue("sub",NpgsqlDbType.Text,subject);
             observe.Parameters.AddWithValue("designation",NpgsqlDbType.TimestampTz,designation.ToUniversalTime());
             observe.Parameters.AddWithValue("role",NpgsqlDbType.Uuid,roleUuid);
-            return await observe.ExecuteScalarAsync(limit.Token) is true;
+            accepted=await observe.ExecuteScalarAsync(limit.Token) is true;
+            return accepted;
+            }
+            finally
+            {
+                if(auditOnly && !accepted)
+                {
+                    // Independent bounded cleanup even if the HTTP/read attempt was cancelled.
+                    using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    if(!await Invalidate("policy_drift_or_unavailable",cleanup.Token))
+                        throw new InvalidOperationException("Owner policy denial could not be recorded.");
+                }
+            }
         }
         catch(Exception ex) when(ex is NpgsqlException or HttpRequestException or IOException or JsonException or TimeoutException or OperationCanceledException or InvalidOperationException)
         {return false;}
+    }
+    // Validate the active provider flow, not just the presence of the owner role.
+    // Unknown or changed provider representations fail closed; this is a
+    // point-in-time maintenance observation, not a continuous-monitor guarantee.
+    private static async Task<bool> VerifyBrowserPolicyAsync(string root,Func<string,Task<JsonDocument?>> read)
+    {
+        static bool Eq(JsonElement obj,string name,string expected)=>Text(obj,name,out var value)&&value==expected;
+        static bool Flag(JsonElement obj,string name,bool expected)=>Single(obj,name,out var value)&&value.ValueKind==(expected?JsonValueKind.True:JsonValueKind.False);
+        static bool Number(JsonElement obj,string name,int expected)=>Single(obj,name,out var value)&&value.ValueKind==JsonValueKind.Number&&value.TryGetInt32(out var n)&&n==expected;
+        using var realm=await read(root);
+        if(realm is null || !Eq(realm.RootElement,"realm","business") || !Flag(realm.RootElement,"enabled",true) ||
+           !Eq(realm.RootElement,"browserFlow","shift business browser") ||
+           !Number(realm.RootElement,"accessTokenLifespan",300) || !Number(realm.RootElement,"ssoSessionMaxLifespan",43200) ||
+           !Number(realm.RootElement,"ssoSessionIdleTimeout",43200) || !Number(realm.RootElement,"clientSessionMaxLifespan",43200) ||
+           !Number(realm.RootElement,"clientSessionIdleTimeout",43200) || !Flag(realm.RootElement,"revokeRefreshToken",true) ||
+           !Number(realm.RootElement,"refreshTokenMaxReuse",0) ||
+           !Single(realm.RootElement,"attributes",out var realmAttrs) || !Text(realmAttrs,"acr.loa.map",out var map)) return false;
+        using var acr=JsonDocument.Parse(map);
+        if(!Number(acr.RootElement,"enrollment-mfa",2)) return false;
+        using var clients=await read(root+"/clients?clientId=business-native");
+        if(clients is null || clients.RootElement.ValueKind!=JsonValueKind.Array || clients.RootElement.GetArrayLength()!=1) return false;
+        var client=clients.RootElement[0];
+        if(!Eq(client,"clientId","business-native") || !Flag(client,"enabled",true) || !Flag(client,"publicClient",true) ||
+           !Flag(client,"standardFlowEnabled",true) || !Flag(client,"implicitFlowEnabled",false) ||
+           !Flag(client,"directAccessGrantsEnabled",false) || !Flag(client,"serviceAccountsEnabled",false) ||
+           !Single(client,"attributes",out var attrs) || !Eq(attrs,"pkce.code.challenge.method","S256") ||
+           (Single(client,"authenticationFlowBindingOverrides",out var overrides) &&
+            (overrides.ValueKind!=JsonValueKind.Object || overrides.EnumerateObject().Any())) ||
+           !Single(client,"redirectUris",out var redirects) || redirects.ValueKind!=JsonValueKind.Array ||
+           redirects.GetArrayLength()!=1 || redirects[0].ValueKind!=JsonValueKind.String ||
+           redirects[0].GetString()!="http://127.0.0.1:49152/callback") return false;
+        var flows=new (string Alias,(string Name,string Requirement,bool Subflow,string? Config)[] Steps)[]
+        {
+            ("shift business browser",new[]{("shift browser authentication","REQUIRED",true,(string?)null),("shift reject owner without fresh otp","CONDITIONAL",true,(string?)null)}),
+            ("shift browser authentication",new[]{("auth-cookie","ALTERNATIVE",false,(string?)null),("shift authentication forms","ALTERNATIVE",true,(string?)null)}),
+            ("shift authentication forms",new[]{("shift password assurance","CONDITIONAL",true,(string?)null),("shift otp assurance","CONDITIONAL",true,(string?)null)}),
+            ("shift password assurance",new[]{("conditional-level-of-authentication","REQUIRED",false,(string?)"shift-password-loa"),("auth-username-password-form","REQUIRED",false,(string?)null)}),
+            ("shift otp assurance",new[]{("conditional-level-of-authentication","REQUIRED",false,(string?)"shift-otp-loa"),("auth-otp-form","REQUIRED",false,(string?)null)}),
+            ("shift reject owner without fresh otp",new[]{("conditional-user-role","REQUIRED",false,(string?)"shift-owner-role"),("conditional-sub-flow-executed","REQUIRED",false,(string?)"shift-owner-otp-not-executed"),("deny-access-authenticator","REQUIRED",false,(string?)null)})
+        };
+        var configs=new Dictionary<string,Dictionary<string,string>>
+        {
+            ["shift-password-loa"]=new(){{"loa-condition-level","1"},{"loa-max-age","43200"}},
+            ["shift-otp-loa"]=new(){{"loa-condition-level","2"},{"loa-max-age","0"}},
+            ["shift-owner-role"]=new(){{"condUserRole",RoleName},{"negate","false"}},
+            ["shift-owner-otp-not-executed"]=new(){{"flow_to_check","shift otp assurance"},{"check_result","not-executed"}}
+        };
+        foreach(var flow in flows)
+        {
+            using var executions=await read(root+"/authentication/flows/"+Uri.EscapeDataString(flow.Alias)+"/executions");
+            if(executions is null || executions.RootElement.ValueKind!=JsonValueKind.Array) return false;
+            var direct=executions.RootElement.EnumerateArray().Where(e=>Number(e,"level",0)).ToArray();
+            if(direct.Length!=flow.Steps.Length) return false;
+            for(var i=0;i<direct.Length;i++)
+            {
+                var step=flow.Steps[i];var observed=direct[i];
+                if(!Number(observed,"index",i) || !Eq(observed,"requirement",step.Requirement) ||
+                   !Flag(observed,"authenticationFlow",step.Subflow) ||
+                   !Eq(observed,step.Subflow?"displayName":"providerId",step.Name)) return false;
+                if(step.Config is null) continue;
+                if(!Text(observed,"authenticationConfig",out var configId) ||
+                   !Guid.TryParseExact(configId,"D",out var parsed) || parsed==Guid.Empty) return false;
+                using var config=await read(root+"/authentication/config/"+configId);
+                if(config is null || !Eq(config.RootElement,"alias",step.Config) ||
+                   !Single(config.RootElement,"config",out var values) || values.ValueKind!=JsonValueKind.Object ||
+                   !configs[step.Config].All(p=>Eq(values,p.Key,p.Value))) return false;
+            }
+        }
+        return true;
     }
     private static bool Single(JsonElement obj,string name,out JsonElement value)
     {
