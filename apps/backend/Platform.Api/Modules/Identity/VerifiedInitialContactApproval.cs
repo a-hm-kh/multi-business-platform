@@ -60,7 +60,16 @@ internal sealed class VerifiedInitialContactApproval
                 if (await preflight.ExecuteScalarAsync(ct) is not Guid session || session == Guid.Empty)
                     return CredentialSetupOutcome.Denied;
             }
-            var email = await reader.ReadAsync(reader.Authority, subject, ct);
+            string? email;
+            await using (var enrolled = new NpgsqlCommand("SELECT control.resolve_enrolled_contact_email(@actorIss,@actorSub,@actorSid,@auth,@iss,@sub)", db))
+            {
+                Bind(enrolled);
+                email = await enrolled.ExecuteScalarAsync(ct) as string;
+            }
+            // Existing accounts without an enrollment proof still require
+            // the independent provider profile read. The database rejects
+            // any different/missing bound channel for enrolled accounts.
+            email ??= await reader.ReadAsync(reader.Authority, subject, ct);
             if (email is null) return CredentialSetupOutcome.Unavailable;
             state = await actorProvider.CheckAdministratorAsync(header.Parameter, actor, ct);
             if (state != ProviderTokenState.Active) return Outcome(state);
