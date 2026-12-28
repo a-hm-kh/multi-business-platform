@@ -141,6 +141,10 @@ def verify_provider_security_event(base, root, metadata, bootstrap_password,
                     and events[0].get('realmId') == realm_id and isinstance(events[0].get('id'), str)
                     and type(events[0].get('time')) is int and not events[0].get('error'),
                     'Actual provider event shape or stable ID not supported')
+            # Independently verify the disposable PostgreSQL state before
+            # the worker opens its dedicated TCP connection. This is a
+            # read-only precondition, never an alternate receipt write.
+            require(state() == '0|0|0|0|0|1', 'Control database not intact before actual event receipt')
             ingest('Observed|1|0')
             require(state() == '1|1|1|0|2|1', 'Actual provider event did not atomically deny sessions and queue notice')
             recorded = receipt()

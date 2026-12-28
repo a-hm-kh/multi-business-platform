@@ -24,11 +24,60 @@ internal sealed class ProviderSecurityEventIngestor
         settings.Enlist=false;
         settings.IncludeErrorDetail=false;
         settings.PersistSecurityInfo=false;
-        settings.Timeout=5;
+        settings.Timeout=10;
         settings.CommandTimeout=15;
         connection=settings.ConnectionString;
         this.provider=provider;
     }
+    private async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
+    {
+        var db=new NpgsqlConnection(connection);
+        try
+        {
+            await db.OpenAsync(ct);
+            return db;
+        }
+        catch
+        {
+            await db.DisposeAsync();
+            throw;
+        }
+    }
+
+    // Three bounded connection attempts at most. Authentication failures,
+    // cancellation and permanent configuration errors are not retried.
+    // This is deliberately a connection-open helper, not a command retry.
+    internal static async Task<T> RetryDatabaseOpenAsync<T>(
+        Func<CancellationToken,Task<T>> open,CancellationToken ct,
+        Func<TimeSpan,CancellationToken,Task>? delay=null)
+    {
+        for (var attempt=1;;attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return await open(ct); }
+            catch (Exception ex) when (attempt<3 && !ct.IsCancellationRequested &&
+                (ex is TimeoutException || ex is NpgsqlException { IsTransient: true }))
+            {
+                var wait=TimeSpan.FromMilliseconds(attempt==1?250:1000);
+                if (delay is null) await Task.Delay(wait,ct);
+                else await delay(wait,ct);
+            }
+        }
+    }
+
+    private static string ClassifyFailure(Exception ex)
+    {
+        for (Exception? cause=ex;cause is not null;cause=cause.InnerException)
+        {
+            if (cause is PostgresException pg) return "sqlstate-"+pg.SqlState;
+            if (cause is System.Net.Sockets.SocketException socket) return "socket-"+socket.SocketErrorCode;
+            if (cause is TimeoutException) return "timeout";
+            if (cause is System.Security.Authentication.AuthenticationException) return "authentication";
+            if (cause is OperationCanceledException) return "cancelled";
+        }
+        return ex is NpgsqlException { IsTransient: true } ? "transient" : "unavailable";
+    }
+
     internal async Task<SecurityEventIngestResult> RunOnceAsync(CancellationToken ct)
     {
         LastOutcome="provider-read";
@@ -39,8 +88,10 @@ internal sealed class ProviderSecurityEventIngestor
         try
         {
             LastOutcome="database-open";
-            await using var db=new NpgsqlConnection(connection);
-            await db.OpenAsync(ct);
+            // Opening a connection has no receipt side effect. Only this
+            // step may be retried; never replay a command with an uncertain
+            // result within the same scan.
+            await using var db=await RetryDatabaseOpenAsync(OpenAsync,ct);
             foreach (var item in read.Events)
             {
                 ct.ThrowIfCancellationRequested();
@@ -59,7 +110,7 @@ internal sealed class ProviderSecurityEventIngestor
         }
         catch (Exception ex) when (ex is NpgsqlException or TimeoutException or OperationCanceledException)
         {
-            LastOutcome += ex is PostgresException pg ? "-sqlstate-"+pg.SqlState : "-unavailable";
+            LastOutcome += "-" + ClassifyFailure(ex);
             return new(SecurityEventReadOutcome.Pending,accepted,read.Events.Count-accepted);
         }
     }
