@@ -16,7 +16,7 @@ internal sealed class CustomerSessionBindingRecord
 }
 
 // An organization eligibility result, NOT a branch/permission/entitlement grant.
-internal sealed record ResolvedCustomerSession(Guid AccountId, Guid SessionId, Guid OrganizationId);
+internal sealed record ResolvedCustomerSession(Guid AccountId, Guid SessionId, Guid OrganizationId, bool OwnerMfaRequired = false);
 
 internal sealed class CustomerSessionResolver(ControlDbContext db, TimeProvider clock)
 {
@@ -51,6 +51,8 @@ internal sealed class CustomerSessionResolver(ControlDbContext db, TimeProvider 
         var s = context.session;
         var m = context.membership;
         var o = context.organization;
+        if (a.CredentialReauthenticateAfter is { } securitySince && external.AuthenticatedAt <= securitySince)
+            return null;
         if (a.OwnerMfaRequiredSince is { } ownerSince &&
             (!s.OwnerMfaVerified || external.AuthenticatedAt <= ownerSince ||
              !CustomerBearerAuthentication.HasOwnerMfa(principal, clock.GetUtcNow())))
@@ -63,6 +65,6 @@ internal sealed class CustomerSessionResolver(ControlDbContext db, TimeProvider 
                 requestedOrganizationId, clock.GetUtcNow()))
             return null;
 
-        return new(a.Id, s.Id, o.Id);
+        return new(a.Id, s.Id, o.Id, a.OwnerMfaRequiredSince is not null);
     }
 }

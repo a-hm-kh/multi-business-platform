@@ -72,6 +72,7 @@ internal sealed class ControlDbContext : DbContext
         accounts.Property(x => x.Id).HasColumnName("id").ValueGeneratedNever();
         accounts.Property(x => x.OrganizationId).HasColumnName("organization_id");
         accounts.Property(x => x.OwnerMfaRequiredSince).HasColumnName("owner_mfa_required_since");
+        accounts.Property(x => x.CredentialReauthenticateAfter).HasColumnName("credential_reauthenticate_after");
         accounts.Property(x => x.IsActive).HasColumnName("is_active");
         accounts.Property(x => x.CreatedAt).HasColumnName("created_at");
 

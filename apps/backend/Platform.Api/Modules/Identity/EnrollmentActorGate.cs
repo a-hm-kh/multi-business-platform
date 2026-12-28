@@ -16,10 +16,11 @@ internal static class EnrollmentActorGate
             !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrEmpty(header.Parameter))
             return (EnrollmentApprovalOutcome.Denied, null);
-        var state = await provider.CheckAsync(header.Parameter, actor, cancellationToken);
+        var state = await provider.CheckOwnerAsync(header.Parameter, actor, cancellationToken);
         if (state != ProviderTokenState.Active)
             return (state == ProviderTokenState.Inactive ? EnrollmentApprovalOutcome.Denied
                 : EnrollmentApprovalOutcome.ProviderUnavailable, null);
-        return (EnrollmentApprovalOutcome.Approved, actor);
+        return CustomerBearerAuthentication.HasEnrollmentMfa(context.User, DateTimeOffset.UtcNow)
+            ? (EnrollmentApprovalOutcome.Approved, actor) : (EnrollmentApprovalOutcome.Denied, null);
     }
 }

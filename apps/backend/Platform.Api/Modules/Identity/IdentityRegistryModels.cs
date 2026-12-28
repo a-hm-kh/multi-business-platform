@@ -7,6 +7,7 @@ internal sealed class IdentityAccountRecord
     public Guid Id { get; set; }
     public Guid? OrganizationId { get; set; }
     public DateTimeOffset? OwnerMfaRequiredSince { get; set; }
+    public DateTimeOffset? CredentialReauthenticateAfter { get; set; }
     public bool IsActive { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
 }

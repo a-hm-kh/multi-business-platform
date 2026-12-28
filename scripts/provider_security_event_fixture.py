@@ -1,6 +1,7 @@
 """Actual provider user-event read, atomic local denial and security email."""
 import json
 import os
+import re
 import secrets
 import subprocess
 import time
@@ -106,8 +107,10 @@ def verify_provider_security_event(base, root, metadata, bootstrap_password,
                 actual = result.stdout.strip()
                 # Only bounded fixed outcome/count diagnostics; never raw subprocess output.
                 allowed = actual in ('Observed|0|0','Observed|1|0','Pending|0|0','Pending|0|1','Overflow|0|0')
+                stage = re.search(r'SECURITY_EVENT_STAGE:([a-zA-Z0-9-]{1,80})', result.stderr)
                 require(result.returncode == 0 and actual == expected,
-                        'Event ingest expected ' + expected + '; actual ' + (actual if allowed else 'unexpected'))
+                        'Event ingest expected ' + expected + '; actual ' + (actual if allowed else 'unexpected')
+                        + ('; stage ' + stage[1] if stage else '') + '; exit ' + str(result.returncode))
             require(state() == '0|0|0|0|0|1', 'Unexpected initial security event state')
             ingest('Observed|0|0')
             ingest('Pending|0|0', secrets.token_hex(32))

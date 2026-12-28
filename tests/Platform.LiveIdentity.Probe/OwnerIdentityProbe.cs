@@ -64,14 +64,10 @@ internal static class OwnerIdentityProbe
         // Local eligibility alone is insufficient during delayed provider logout.
         app.MapGet("/owner-protected/{organization:guid}", async (HttpContext context, Guid organization, CustomerSessionResolver resolver) =>
         {
-            var identity = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
-            if (identity is null || !CustomerBearerAuthentication.HasOwnerMfa(context.User, DateTimeOffset.UtcNow) ||
-                await resolver.ResolveAsync(context.User, organization, context.RequestAborted) is not { } result ||
-                result.AccountId != account || result.OrganizationId != org)
-                return Results.StatusCode(403);
-            var token = AuthenticationHeaderValue.Parse(context.Request.Headers.Authorization.ToString()).Parameter!;
-            var state = await provider.CheckOwnerAsync(token, identity, context.RequestAborted);
-            return Results.StatusCode(state == ProviderTokenState.Active ? 204 : state == ProviderTokenState.Inactive ? 403 : 503);
+            var eligible=await ProviderBoundCustomerAccess.ResolveAsync(context,organization,resolver,provider,context.RequestAborted);
+            if (eligible.Outcome==CredentialSetupOutcome.Unavailable) return Results.StatusCode(503);
+            return Results.StatusCode(eligible.Session is { OwnerMfaRequired: true } result &&
+                result.AccountId==account && result.OrganizationId==org ? 204 : 403);
         }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
         app.MapGet("/unclassified", () => Results.NoContent());
         await app.StartAsync();

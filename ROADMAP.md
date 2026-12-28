@@ -9,6 +9,9 @@
 - Major commercial, financial, accounting, legal, hosting, security architecture or paid-service decisions still require founder approval as applicable. Professional reviews, real hardware testing and production release approval remain mandatory.
 - For scheduling, target one usable vertical slice at a time; at two hours/day prioritize accepted functionality over PR count. Estimates are planning ranges, not dates or guarantees.
 
+## Delivery cadence approved 28 December 2026
+The founder approved functional-package implementation, grouped code and regression tests, explicit stopping criteria and requirement-based progress rather than repeated micro-increments. Use [Phase 1B acceptance ledger](docs/PHASE_1B_ACCEPTANCE.md) as the controlling closure checklist for the current branch. Do not add optional refinements after a package meets its mandatory exit conditions; do not defer a security prerequisite to manufacture completion. Keep full production release and integrated tenant/restore gates at their approved milestones. No change to approved architecture, product requirements or phase dependencies.
+
 ## Revised execution sequence
 
 | Milestone | Work and exit gate | Status |

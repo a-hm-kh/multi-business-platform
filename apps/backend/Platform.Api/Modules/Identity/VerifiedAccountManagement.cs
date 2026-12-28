@@ -55,7 +55,7 @@ internal sealed class VerifiedAccountManagement
             return new(CredentialSetupOutcome.Denied);
         try
         {
-            var state = await provider.CheckAsync(header.Parameter, actor, ct);
+            var state = await provider.CheckRecoveryAsync(header.Parameter, actor, mfa, ct);
             if (state != ProviderTokenState.Active)
                 return new(state == ProviderTokenState.Inactive ? CredentialSetupOutcome.Denied : CredentialSetupOutcome.Unavailable);
             if (mfa && !CustomerBearerAuthentication.HasEnrollmentMfa(context.User, DateTimeOffset.UtcNow))

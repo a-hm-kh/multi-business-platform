@@ -74,6 +74,8 @@ if (args is ["provider-security-event"])
     var worker = new ProviderSecurityEventIngestor(Required("PROBE_SECURITY_EVENT_CONNECTION"), provider);
     var result = await worker.RunOnceAsync(CancellationToken.None);
     Console.WriteLine($"{result.Outcome}|{result.Acknowledged}|{result.Unresolved}");
+    if (result.Outcome != SecurityEventReadOutcome.Observed)
+        Console.Error.WriteLine("SECURITY_EVENT_STAGE:"+worker.LastOutcome);
     return;
 }
 
@@ -211,19 +213,11 @@ if (introspection is not null)
     app.MapGet("/provider-aware-probe/{organizationId:guid}", async (
         Guid organizationId, HttpContext context, CustomerSessionResolver resolver) =>
     {
-        if (await resolver.ResolveAsync(context.User, organizationId, context.RequestAborted) is null)
-            return Results.StatusCode(403);
-        var verified = CustomerBearerAuthentication.GetVerifiedIdentity(context.User);
-        if (verified is null ||
-            !AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization.ToString(), out var header) ||
-            !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrEmpty(header.Parameter))
-            return Results.Unauthorized();
-        var providerState = await introspection.CheckAsync(header.Parameter, verified, context.RequestAborted);
-        return Results.StatusCode(providerState switch
+        var eligible = await ProviderBoundCustomerAccess.ResolveAsync(context,organizationId,resolver,introspection,context.RequestAborted);
+        return Results.StatusCode(eligible.Outcome switch
         {
-            ProviderTokenState.Active => 204,
-            ProviderTokenState.Inactive => 403,
+            CredentialSetupOutcome.Claimed => 204,
+            CredentialSetupOutcome.Denied => 403,
             _ => 503
         });
     }).RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
