@@ -12,7 +12,6 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.time.Instant;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
@@ -20,6 +19,7 @@ import java.util.Properties;
 import java.util.UUID;
 
 import org.keycloak.authentication.actiontoken.execactions.ExecuteActionsActionToken;
+import org.keycloak.common.util.Time;
 import org.keycloak.email.EmailSenderProvider;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
@@ -73,7 +73,7 @@ public final class RecoveryGuardResource {
                 return status(409);
             String nativeClient=realm.getName().equals("business")?"business-native":"platform-admin-native";
             if(realm.getClientByClientId(nativeClient)==null) return status(409);
-            int expiration=Math.toIntExact(Instant.now().getEpochSecond()+900);
+            int expiration=Math.addExact(Time.currentTime(),900);
             // Keycloak's own signed execute-actions token, containing the
             // immutable approved email snapshot. Only UPDATE_PASSWORD; no
             // OTP removal, verification override, user enablement or custom
@@ -84,7 +84,7 @@ public final class RecoveryGuardResource {
                 .queryParam("key",token.serialize(session,realm,session.getContext().getUri()))
                 .build(realm.getName()).toString();
             EmailSenderProvider sender=session.getProvider(EmailSenderProvider.class);
-            if(sender==null) return status(503);
+            if(sender==null || "true".equalsIgnoreCase(realm.getSmtpConfig().get("debug"))) return status(503);
             // Crucial: use the literal-address overload, NOT the UserModel
             // overload. A concurrent profile edit cannot redirect the link.
             sender.send(realm.getSmtpConfig(),target.email(),"SHIFT account recovery",

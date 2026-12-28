@@ -1,5 +1,5 @@
 -- Explicit disposable development database provisioning only.
--- Run as the migration owner AFTER 0047–0054, in the intended throwaway
+-- Run as the migration owner AFTER 0047–0055, in the intended throwaway
 -- platform_control database, with -v confirm_disposable=1.
 -- The operator first creates distinct least-privilege LOGIN roles with
 -- random externally managed passwords; no credentials or real scope grants

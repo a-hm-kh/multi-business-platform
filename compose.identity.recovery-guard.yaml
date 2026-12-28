@@ -1,0 +1,20 @@
+# Optional isolated development overlay; never apply to production.
+# Requires a disposable control DB already migrated through 0055, and a
+# separate explicitly provisioned provider guard login (no table access).
+# Use with compose.identity.yaml. The base identity compose stays unchanged.
+services:
+  keycloak:
+    image: shift-keycloak-recovery-guard:26.8.3-dev
+    build:
+      context: .
+      dockerfile: infrastructure/keycloak/recovery-guard/Dockerfile
+    environment:
+      SHIFT_RECOVERY_GUARD_ENABLED: '1'
+      SHIFT_RECOVERY_GUARD_JDBC_URL: jdbc:postgresql://postgres:5432/platform_control
+      SHIFT_RECOVERY_GUARD_DB_PASSWORD: ${SHIFT_RECOVERY_GUARD_DB_PASSWORD:?Provision a disposable dedicated guard login}
+      KC_HTTP_ACCESS_LOG_ENABLED: 'false'
+    networks: [identity-db, identity-front, recovery-control]
+networks:
+  recovery-control:
+    external: true
+    name: ${SHIFT_RECOVERY_CONTROL_NETWORK:?Specify the isolated disposable control database network}

@@ -24,15 +24,22 @@ internal sealed class ProviderEventGuard
     internal async Task<SecurityEventIngestResult> ObserveAsync(
         Func<CancellationToken,Task<SecurityEventIngestResult>> read,CancellationToken ct)
     {
-        var result=await read(ct);
-        if(result.Outcome==SecurityEventReadOutcome.Observed && result.Unresolved==0) return result;
         ct.ThrowIfCancellationRequested();
+        SecurityEventIngestResult result;
+        try { result=await read(ct); }
+        catch(Exception ex) when(ex is HttpRequestException or IOException or NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        {result=new(SecurityEventReadOutcome.Pending,0,1);}
+        if(result.Outcome==SecurityEventReadOutcome.Observed && result.Unresolved==0 && !ct.IsCancellationRequested) return result;
+        // An interrupted or uncertain observation must not silently skip the
+        // durable denial. Use a separate bounded incident-write deadline,
+        // even when the observation token was cancelled during a scan.
+        using var incidentDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(40));
         await using var db=new NpgsqlConnection(connection);
-        await db.OpenAsync(ct);
+        await db.OpenAsync(incidentDeadline.Token);
         await using var command=new NpgsqlCommand("SELECT control.ensure_provider_event_gap(@iss,@reason)",db);
         command.Parameters.AddWithValue("iss",NpgsqlDbType.Text,issuer);
         command.Parameters.AddWithValue("reason",NpgsqlDbType.Text,result.Outcome==SecurityEventReadOutcome.Overflow?"overflow":"unverifiable_history");
-        if(await command.ExecuteScalarAsync(ct) is not true)
+        if(await command.ExecuteScalarAsync(incidentDeadline.Token) is not true)
             throw new InvalidOperationException("Unable to record provider gap; protected operation must remain disabled.");
         return result;
     }

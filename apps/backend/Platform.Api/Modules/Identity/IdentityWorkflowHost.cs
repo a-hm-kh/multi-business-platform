@@ -7,8 +7,8 @@ using Platform.Api.Modules.Authentication;
 namespace Platform.Api.Modules.Identity;
 
 // Explicit separate disposable identity host. It maps only the verified
-// session/owner/enrollment-preparation/contact boundaries below. No business
-// data, public registration, raw credential returns, recovery dispatch or
+// session/owner/enrollment/contact/recovery boundaries below. No business
+// data, public registration, raw credential returns, recovery-worker endpoint or
 // deployment. It deliberately refuses default/production startup.
 internal static class IdentityWorkflowHost
 {
@@ -64,6 +64,13 @@ internal static class IdentityWorkflowHost
             var adminContactApproval=new VerifiedInitialContactApproval(Required("CONTACT_APPROVAL_CONNECTION"),adminContactReader,administratorProvider);
             var businessContactProof=new VerifiedInitialSecurityContact(Required("CONTACT_PROOF_CONNECTION"),customerProvider,mail);
             var adminContactProof=new VerifiedInitialSecurityContact(Required("CONTACT_PROOF_CONNECTION"),administratorProvider,mail);
+
+            using var businessRecoveryProvider=new ProviderRecoveryDispatcher(business,Required("BUSINESS_RECOVERY_READER_SECRET"));
+            using var adminRecoveryProvider=new ProviderRecoveryDispatcher(central,Required("ADMIN_RECOVERY_READER_SECRET"));
+            var businessRecoveryStart=new VerifiedRecoveryStart(Required("RECOVERY_START_CONNECTION"),businessRecoveryProvider,administratorProvider);
+            var adminRecoveryStart=new VerifiedRecoveryStart(Required("RECOVERY_START_CONNECTION"),adminRecoveryProvider,administratorProvider);
+            var businessRecoveryCompletion=new VerifiedRecoveryCompletion(Required("RECOVERY_COMPLETION_CONNECTION"),businessRecoveryProvider,customerProvider);
+            var adminRecoveryCompletion=new VerifiedRecoveryCompletion(Required("RECOVERY_COMPLETION_CONNECTION"),adminRecoveryProvider,administratorProvider);
 
             var builder=WebApplication.CreateBuilder(new WebApplicationOptions{Args=[],EnvironmentName="Development"});
             // Discard external URL/endpoint/logging configuration. Fixed loopback
@@ -230,6 +237,23 @@ internal static class IdentityWorkflowHost
                 using var code=ReadCode(input.Code);
                 return code is null?Results.StatusCode(403):Outcome(await adminContactProof.ConfirmAsync(context,candidate,code,ct));
             });
+
+            // Scoped central fresh-MFA start, then a separate committed
+            // worker and provider-side delivery permit. The target's own
+            // fresh signed identity is mandatory for completion.
+            admins.MapPost("/recovery/business/{recovery:guid}/{subject:guid}/begin",
+                async (HttpContext context,Guid recovery,Guid subject,CancellationToken ct)=>
+                    Outcome(await businessRecoveryStart.BeginAsync(context,recovery,subject.ToString("D"),ct)));
+            admins.MapPost("/recovery/admin/{recovery:guid}/{subject:guid}/begin",
+                async (HttpContext context,Guid recovery,Guid subject,CancellationToken ct)=>
+                    Outcome(await adminRecoveryStart.BeginAsync(context,recovery,subject.ToString("D"),ct)));
+            admins.MapPost("/recovery/{recovery:guid}/complete",
+                async (HttpContext context,Guid recovery,CancellationToken ct)=>
+                    Outcome(await adminRecoveryCompletion.CompleteAsync(context,recovery,ct)));
+            var businessRecovery=app.MapGroup("/identity/business/recovery").RequireAuthorization(CustomerBearerAuthentication.IdentityOnlyPolicy);
+            businessRecovery.MapPost("/{recovery:guid}/complete",
+                async (HttpContext context,Guid recovery,CancellationToken ct)=>
+                    Outcome(await businessRecoveryCompletion.CompleteAsync(context,recovery,ct)));
 
             // Only cryptographically verified provider logout is anonymous
             // at HTTP level. It is not a user auth or business permission.
