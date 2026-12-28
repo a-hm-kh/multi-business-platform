@@ -139,3 +139,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Verified actual scoped administrator contact approval and SMTP possession in both disposable CI runs (317/48/211). Expanded bounded event read to five overlapping pages (500 rows); strict boundary/overflow checks and unit regressions submitted. No completeness claim or production enablement.
 
 - Founder-approved functional-package execution and explicit acceptance ledger; consolidated provider-bound customer eligibility, exact MFA/original-auth checks and sanitized actual event failure diagnostics. New regression pending; no production enablement or merge.
+
+- Reordered existing actual event acceptance to surface the known receipt blocker earlier in the full regression, with independent disposable identity and SMTP restoration; no product-policy change or test removal. Prior builds verified 359/49; root cause and live acceptance pending.

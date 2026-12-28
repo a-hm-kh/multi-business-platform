@@ -171,6 +171,15 @@ def main():
                            credentials=[{'type': 'password', 'value': owner_password, 'temporary': False}])
         owner_otp = add_fixture_otp(owner_actor)
         fixture['users'].append(owner_actor)
+        # Give the blocking security-event workflow its own disposable
+        # identity. Its actual password replacement must not mutate an
+        # account used later by the enrollment/contact/recovery regression.
+        event_subject = str(uuid.uuid4())
+        event_user = 'event-fixture-' + uuid.uuid4().hex[:12]
+        event_password = secrets.token_hex(32)
+        fixture['users'].append(dict(fixture['users'][0], id=event_subject, username=event_user,
+                                     email=event_user + '@example.invalid',
+                                     credentials=[{'type': 'password', 'value': event_password, 'temporary': False}]))
         fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
         # Actual admin realm, disposable import only. Keep the native client
         # disabled until the existing disabled-client assertion has passed.
@@ -251,7 +260,7 @@ def main():
             if check and result.returncode:
                 error = result.stderr
                 for secret in [*passwords.values(), password, second_password, renewal_password, introspection_secret, otp_secret,
-                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp, admin_introspection_secret, owner_password, owner_otp, recovery_admin_password, recovery_admin_otp]:
+                               coordinator_password, coordinator_otp, witness_password, witness_otp, admin_password, admin_otp, admin_introspection_secret, owner_password, owner_otp, recovery_admin_password, recovery_admin_otp, event_password]:
                     error = error.replace(secret, '[REDACTED]')
                 raise RuntimeError('Compose command failed: ' + args[0] + '\n' + error[-3000:])
             return result
@@ -343,6 +352,16 @@ def main():
             host, port = address.rsplit(':', 1)
             require(host == '127.0.0.1' and port.isdecimal(), 'Unexpected logout receiver binding')
             verify_live_logout(business, base, username, password, subject, ROOT, 'http://' + address, introspection_secret)
+            # Run the known blocking real event gate before the lengthy
+            # enrollment and recovery workflows, but after the dedicated
+            # backchannel receiver gate, to preserve its queue isolation.
+            # The complete regression still follows on success.
+            mail_address = run('port', 'recovery-mail', '8080').stdout.strip()
+            require(mail_address.startswith('127.0.0.1:') and mail_address.rsplit(':', 1)[1].isdecimal(), 'Unexpected recovery mail binding')
+            from provider_security_event_fixture import verify_provider_security_event
+            verify_provider_security_event(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
+                                           event_user, event_password, event_subject, username, password,
+                                           'http://' + mail_address)
             # The enrollment logout emits another backchannel event; run it
             # after the dedicated receiver test so its queue cannot contaminate that test.
             verify_live_enrollment(business, base, username, password, subject, second_user, second_password, ROOT, introspection_secret, otp_secret)
@@ -367,12 +386,6 @@ def main():
                                          admin, admin_user, admin_password, admin_otp, admin_introspection_secret,
                                          passwords['IDENTITY_ADMIN_PASSWORD'])
             from recovery_dispatch_fixture import verify_recovery_dispatch
-            mail_address = run('port', 'recovery-mail', '8080').stdout.strip()
-            require(mail_address.startswith('127.0.0.1:') and mail_address.rsplit(':', 1)[1].isdecimal(), 'Unexpected recovery mail binding')
-            from provider_security_event_fixture import verify_provider_security_event
-            verify_provider_security_event(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
-                                           second_user, second_password, second_subject, username, password,
-                                           'http://' + mail_address)
             recovery_secret = verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],
                                      username, password, subject, 'http://' + mail_address, introspection_secret)
             verify_recovery_dispatch(base, ROOT, business, passwords['IDENTITY_ADMIN_PASSWORD'],

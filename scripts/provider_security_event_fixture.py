@@ -53,6 +53,7 @@ def verify_provider_security_event(base, root, metadata, bootstrap_password,
     realm_config = read('', admin)
     realm_id = realm_config.get('id')
     require(isinstance(realm_id, str) and realm_id, 'Missing disposable provider realm ID')
+    old_smtp = realm_config.get('smtpServer') or {}
     realm_config['smtpServer'] = {'host': 'recovery-mail', 'port': '2525', 'from': 'security@example.invalid',
                                   'auth': 'false', 'ssl': 'false', 'starttls': 'false'}
     require(request('PUT', realm, admin, realm_config)[0] == 204, 'Disposable SMTP configuration failed')
@@ -191,5 +192,12 @@ def verify_provider_security_event(base, root, metadata, bootstrap_password,
             print('PASS: actual Keycloak password event read with view-events, durable exact replay after restart and actual SMTP notice', flush=True)
     finally:
         # Restore only disposable event configuration; never delete events.
-        require(request('PUT', realm + '/events/config', bootstrap(), old_events)[0] == 204,
+        cleanup_token = bootstrap()
+        require(request('PUT', realm + '/events/config', cleanup_token, old_events)[0] == 204,
                 'Disposable user event configuration restoration failed')
+        # Earlier execution must not leak the event fixture's SMTP settings
+        # into the subsequent enrollment/recovery acceptance.
+        current_realm = read('', cleanup_token)
+        current_realm['smtpServer'] = old_smtp
+        require(request('PUT', realm, cleanup_token, current_realm)[0] == 204,
+                'Disposable SMTP configuration restoration failed')
