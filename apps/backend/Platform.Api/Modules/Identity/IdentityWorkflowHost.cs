@@ -59,6 +59,7 @@ internal static class IdentityWorkflowHost
             var handoff=new VerifiedBoundRecipientHandoff(Required("BOUND_HANDOFF_CONNECTION"),customerProvider,provisioningProvider,mail);
             var activation=new VerifiedLocalActivation(Required("LOCAL_ACTIVATION_CONNECTION"),customerProvider,provisioningProvider);
             var enrollment=new VerifiedEnrollmentWorkflow(coordinator,credentials,handoff,activation);
+            using var recipientEnrollment=new RecipientOwnedEnrollment(Required("RECIPIENT_OWNED_SETUP_CONNECTION"),customerProvider,credentials,activation,mail);
             var businessContactApproval=new VerifiedInitialContactApproval(Required("CONTACT_APPROVAL_CONNECTION"),businessContactReader,administratorProvider);
             var adminContactApproval=new VerifiedInitialContactApproval(Required("CONTACT_APPROVAL_CONNECTION"),adminContactReader,administratorProvider);
             var businessContactProof=new VerifiedInitialSecurityContact(Required("CONTACT_PROOF_CONNECTION"),customerProvider,mail);
@@ -191,9 +192,24 @@ internal static class IdentityWorkflowHost
                 return result.Outcome==EnrollmentCancellationOutcome.Cancelled?Results.NoContent():
                     Results.StatusCode(result.Outcome==EnrollmentCancellationOutcome.Unavailable?503:403);
             });
-            // Do not map the recipient-secret write or final activation until
-            // the supervised recipient-owned transport is integrated. The
-            // host cannot manufacture an independent actor or mailbox proof.
+            customers.MapPost("/enrollments/{request:guid}/private-setup/issue",
+                async (HttpContext context,Guid organization,Guid request,CancellationToken ct)=>
+                    Outcome(await recipientEnrollment.IssueAsync(context,request,organization,ct)));
+            // Disposable loopback only. No bearer is accepted on the recipient
+            // credential request: possession of the second, exact mailbox
+            // challenge plus the separately captured verifier authorizes it.
+            app.MapPost("/identity/recipient/{organization:guid}/{request:guid}/private-setup",
+                async (HttpContext context,Guid organization,Guid request,PrivateRecipientSetup input,CancellationToken ct)=>
+                {
+                    if(context.Request.Headers.ContainsKey("Authorization")) return Results.StatusCode(403);
+                    using var code=ReadCode(input.Code);
+                    using var secret=ReadCode(input.Secret);
+                    return code is null || secret is null?Results.StatusCode(403):
+                        Outcome(await recipientEnrollment.RedeemAsync(request,organization,code,secret,ct));
+                }).AllowAnonymous();
+            customers.MapPost("/enrollments/{request:guid}/activate",
+                async (HttpContext context,Guid organization,Guid request,CancellationToken ct)=>
+                    Outcome(await recipientEnrollment.ActivateAsync(context,request,organization,ct)));
 
             admins.MapPost("/contacts/business/{candidate:guid}/{subject:guid}/approve",async (HttpContext context,Guid candidate,Guid subject,CancellationToken ct)=>
                 Outcome(await businessContactApproval.ApproveAsync(context,candidate,subject.ToString("D"),ct)));
@@ -236,6 +252,12 @@ internal static class IdentityWorkflowHost
     // session claim, passwords or token response. No body logging.
     public sealed record ReviewedRecipient(string ReviewedEmail,Guid IndependentEvidence);
     public sealed record ReturnedCode(string Code);
+    public sealed class PrivateRecipientSetup
+    {
+        public string? Code {get;init;}
+        public string? Secret {get;init;}
+        public override string ToString()=>"[REDACTED]";
+    }
     private static CredentialSetupTicket? ReadCode(string? text)
     {
         if(text is null || text.Length!=64 || !text.All(char.IsAsciiHexDigit)) return null;

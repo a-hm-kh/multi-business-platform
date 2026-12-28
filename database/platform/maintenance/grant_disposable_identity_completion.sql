@@ -1,5 +1,5 @@
 -- Explicit disposable development database provisioning only.
--- Run as the migration owner AFTER 0047–0051, in the intended throwaway
+-- Run as the migration owner AFTER 0047–0052, in the intended throwaway
 -- platform_control database, with -v confirm_disposable=1.
 -- The operator first creates distinct least-privilege LOGIN roles with
 -- random externally managed passwords; no credentials or real scope grants
@@ -19,7 +19,7 @@ BEGIN
  FOREACH name IN ARRAY ARRAY[
  'platform_owner_designation_runtime','platform_owner_mfa_policy_runtime',
  'platform_customer_session_controls_runtime','platform_customer_reconciliation_runtime',
- 'platform_bound_handoff_runtime','platform_contact_approval_runtime','platform_security_gap_runtime']
+ 'platform_bound_handoff_runtime','platform_contact_approval_runtime','platform_security_gap_runtime','platform_recipient_owned_setup_runtime']
  LOOP
   IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=name AND rolcanlogin AND NOT rolsuper
    AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolreplication AND NOT rolbypassrls)
@@ -30,7 +30,7 @@ END
 $role$;
 GRANT USAGE ON SCHEMA control TO platform_owner_designation_runtime,platform_owner_mfa_policy_runtime,
  platform_customer_session_controls_runtime,platform_customer_reconciliation_runtime,platform_bound_handoff_runtime,
- platform_contact_approval_runtime,platform_security_gap_runtime;
+ platform_contact_approval_runtime,platform_security_gap_runtime,platform_recipient_owned_setup_runtime;
 GRANT EXECUTE ON FUNCTION control.designate_owner_authentication(uuid,uuid,uuid,text,text,text,text,timestamptz)
  TO platform_owner_designation_runtime;
 GRANT EXECUTE ON FUNCTION control.resolve_owner_provider_mfa_target(uuid,uuid,text),
@@ -57,6 +57,10 @@ GRANT EXECUTE ON FUNCTION control.resolve_enrolled_contact_email(text,text,text,
 GRANT EXECUTE ON FUNCTION control.ensure_provider_event_gap(text,text),
  control.quarantine_provider_event_gap(text,uuid,text)
  TO platform_security_gap_runtime;
+GRANT EXECUTE ON FUNCTION control.issue_recipient_owned_setup(uuid,uuid,text,text,text,timestamptz,bytea),
+ control.ack_recipient_owned_setup(uuid,uuid,text,text,text,timestamptz,bytea),
+ control.claim_recipient_owned_setup(uuid,uuid,text,text,text,timestamptz,bytea)
+ TO platform_recipient_owned_setup_runtime;
 COMMIT;
 \else
 \echo 'Explicit disposable confirmation is required.'

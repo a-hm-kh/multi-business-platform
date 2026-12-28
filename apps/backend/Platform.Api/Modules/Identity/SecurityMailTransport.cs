@@ -58,6 +58,16 @@ internal sealed class SecurityMailTransport
             Convert.ToHexString(challenge.Bytes) + "\nReturn this code only through the authorized enrollment process.", ct);
     }
 
+    internal Task<bool> SendRecipientSetupAsync(string email,Guid organization,Guid request,CredentialSetupTicket challenge,CancellationToken ct)
+    {
+        if(organization==Guid.Empty || request==Guid.Empty || challenge.Bytes.Length!=32) return Task.FromResult(false);
+        var username=$"enroll-{organization:N}-{request:N}";
+        return SendAsync(email,"SHIFT private credential setup",
+            "Enter this one-time code only in your own SHIFT credential setup screen. Do not share it with the verifier.\n"+
+            "Organization: "+organization.ToString("D")+"\nRequest: "+request.ToString("D")+"\nUsername: "+username+
+            "\nCode: "+Convert.ToHexString(challenge.Bytes)+"\nChoose your own secret. This code expires shortly.",ct);
+    }
+
     internal Task<bool> SendInitialContactAsync(string email, CredentialSetupTicket challenge, CancellationToken ct)
     {
         if (challenge.Bytes.Length != 32) return Task.FromResult(false);
