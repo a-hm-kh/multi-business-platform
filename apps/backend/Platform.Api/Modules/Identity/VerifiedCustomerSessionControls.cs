@@ -22,6 +22,9 @@ internal sealed class VerifiedCustomerSessionControls
         settings.Timeout=5;settings.CommandTimeout=15;connection=settings.ConnectionString;this.provider=provider;
     }
 
+    internal Task<SessionManagementResult> IssueScopedOperatorAsync(HttpContext context,Guid organization,CancellationToken ct)=>
+        ExecuteAsync(context,organization,null,false,"SELECT control.issue_scoped_operator_customer_session(@org,@iss,@sub,@sid,@auth)",ct);
+
     internal Task<SessionManagementResult> ListOwnerAsync(HttpContext context,Guid organization,CancellationToken ct)=>
         ExecuteAsync(context,organization,null,false,"SELECT control.list_owner_sessions(@org,@iss,@sub,@sid,@auth)",ct);
     internal Task<SessionManagementResult> RevokeOwnerAsync(HttpContext context,Guid organization,Guid session,CancellationToken ct)=>
