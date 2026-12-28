@@ -151,6 +151,7 @@ def verify_provider_security_event(base, root, metadata, bootstrap_password,
             require(len(recorded) == 1 and recorded[0]['event'] == events[0]['id'] and recorded[0]['subject'] == subject
                     and recorded[0]['kind'] == 'password_changed' and recorded[0]['occurred_ms'] == events[0]['time']
                     and recorded[0]['recipient'] == email and recorded[0]['cutoff'], 'Exact event evidence mismatch')
+            print('PASS: actual provider password event committed exact receipt, two session revocations and one queued notice before restart', flush=True)
             restart()
             require(receipt() == recorded, 'Event receipt lost after database restart')
             ingest('Observed|1|0')

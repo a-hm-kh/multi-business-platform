@@ -143,3 +143,5 @@ Created documentation and source traceability register. Recorded founder develop
 - Reordered existing actual event acceptance to surface the known receipt blocker earlier in the full regression, with independent disposable identity and SMTP restoration; no product-policy change or test removal. Prior builds verified 359/49; root cause and live acceptance pending.
 
 - Actual provider-event failure localized to opening the dedicated database connection, before SQL. Added bounded transient connection-open retry and fixed diagnostic classifications, not receipt-command retry. Root cause and exact-head integration acceptance remain pending.
+
+- Corrected disposable security-event restart connection handling: rediscover ephemeral loopback endpoint and update all scoped credentials' connection strings. Both older traces show first receipt committed and second ingest after restart failing; no acceptance assertion weakened. Full replay CI pending.

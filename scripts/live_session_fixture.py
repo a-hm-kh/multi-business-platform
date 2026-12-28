@@ -435,10 +435,14 @@ COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + oth
                     '-v', 'other_sid=' + other['sid'], '-v', 'other_auth=' + str(other['auth_time']), '-v', 'email=' + email)
                 if result != 't\nt\nt':
                     raise RuntimeError('Security event fixture setup failed')
-                config['PROBE_SECURITY_EVENT_CONNECTION'] = (
-                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_security_event_runtime;Password={reader_password};SSL Mode=Disable')
-                config['PROBE_NOTIFICATION_CONNECTION'] = (
-                    f'Host=127.0.0.1;Port={port};Database=platform_control;Username=platform_notification_runtime;Password={notice_password};SSL Mode=Disable')
+                def bind_event_connections(p):
+                    config['PROBE_SECURITY_EVENT_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_security_event_runtime;Password={reader_password};SSL Mode=Disable')
+                    config['PROBE_NOTIFICATION_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_notification_runtime;Password={notice_password};SSL Mode=Disable')
+                    config['PROBE_CONTROL_CONNECTION'] = (
+                        f'Host=127.0.0.1;Port={p};Database=platform_control;Username=platform_runtime;Password={passwords["PLATFORM_RUNTIME_PASSWORD"]};SSL Mode=Disable')
+                bind_event_connections(port)
                 def state():
                     return sql("""SELECT
  (SELECT count(*) FROM control.provider_security_event_receipts),
@@ -456,8 +460,17 @@ COMMIT;""", '-v', 'other_account=' + other_account, '-v', 'other_subject=' + oth
  JOIN control.identity_accounts i ON i.id=:'account'
  WHERE r.issuer=:'issuer' AND r.subject=:'subject' AND e.subject=r.subject AND e.kind=r.kind;"""))
                 def restart_events():
-                    run('restart', 'postgres', timeout=180)
-                    run('up', '-d', '--wait', 'postgres', timeout=180)
+                    # Published ephemeral host ports may change when the
+                    # disposable container restarts. In-container psql
+                    # readback does not validate the old external endpoint.
+                    # Reuse the existing reservation fixture restart pattern.
+                    run('stop', 'postgres')
+                    run('up', '-d', '--wait', 'postgres', timeout=300)
+                    new_host, new_port = run('port', 'postgres', '5432').rsplit(':', 1)
+                    if new_host != '127.0.0.1' or not new_port.isdecimal():
+                        raise RuntimeError('Unexpected recovered security event database binding')
+                    bind_event_connections(new_port)
+                    print('PASS: security event fixture database restarted and dedicated connection endpoints refreshed', flush=True)
                 yield config, state, receipt, restart_events
                 if state() != '1|1|1|1|2|1':
                     raise RuntimeError('Provider security event final state mismatch')
