@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Mail;
 using System.Text;
 using System.Text.Json;
 
@@ -7,7 +8,10 @@ namespace Platform.Api.Modules.Identity;
 
 internal enum ProviderProvisioningState { Disabled, Conflict, Unavailable, Missing, InitialPasswordObserved, RecipientPasswordObserved, EnabledRecipientObserved }
 internal sealed record ProviderProvisioningResult(ProviderProvisioningState State, string? Subject = null,
-    string? DiagnosticStage = null, int? HttpStatus = null, Guid? CredentialId = null);
+    string? DiagnosticStage = null, int? HttpStatus = null, Guid? CredentialId = null, string? VerifiedEmail = null)
+{
+    public override string ToString()=>State.ToString();
+}
 // Fixed stage and numeric HTTP status only; never expose tokens or response bodies.
 
 // Server-owned reservation identity. Ownership nonce must be generated once and
@@ -199,10 +203,11 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
     // Only after a committed enablement intent. The account remains locally
     // inactive, even if the provider update succeeds or its outcome is uncertain.
     internal async Task<ProviderProvisioningResult> EnableRecipientAsync(ProviderEnrollmentReservation reservation,
-        Guid expectedSubject, Guid expectedCredential, CancellationToken cancellationToken)
+        Guid expectedSubject, Guid expectedCredential, CancellationToken cancellationToken, string? expectedEmail = null)
     {
         if (reservation.OrganizationId == Guid.Empty || reservation.RequestId == Guid.Empty ||
-            reservation.OwnershipNonce == Guid.Empty || expectedSubject == Guid.Empty || expectedCredential == Guid.Empty)
+            reservation.OwnershipNonce == Guid.Empty || expectedSubject == Guid.Empty || expectedCredential == Guid.Empty ||
+            !ValidEmail(expectedEmail))
             return new(ProviderProvisioningState.Conflict);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
@@ -226,11 +231,12 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             if (before?.State == ProviderProvisioningState.Unavailable) return before;
             if (before?.State != ProviderProvisioningState.RecipientPasswordObserved ||
                 !Guid.TryParseExact(before.Subject, "D", out var actual) || actual != expectedSubject ||
-                before.CredentialId != expectedCredential)
+                before.CredentialId != expectedCredential ||
+                (before.VerifiedEmail is not null && before.VerifiedEmail != expectedEmail))
                 return new(ProviderProvisioningState.Conflict);
             stage = "enable-dispatch";
             using var enable = Request(HttpMethod.Put, "/users/" + expectedSubject.ToString("D"), token);
-            enable.Content = new StringContent("{\"enabled\":true}", Encoding.UTF8, "application/json");
+            enable.Content = new StringContent(JsonSerializer.Serialize(new{enabled=true,email=expectedEmail,emailVerified=true}), Encoding.UTF8, "application/json");
             using var written = await client.SendAsync(enable, deadline.Token);
             if (written.StatusCode != HttpStatusCode.NoContent) return Unavailable(stage, written.StatusCode);
             stage = "enable-readback";
@@ -238,7 +244,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             if (after?.State == ProviderProvisioningState.Unavailable) return after;
             if (after?.State != ProviderProvisioningState.EnabledRecipientObserved ||
                 !Guid.TryParseExact(after.Subject, "D", out actual) || actual != expectedSubject ||
-                after.CredentialId != expectedCredential)
+                after.CredentialId != expectedCredential || after.VerifiedEmail != expectedEmail)
                 return new(ProviderProvisioningState.Conflict);
             return after;
         }
@@ -346,6 +352,15 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             !ExactAttribute(attributes, "platformEnrollmentOwner", reservation.OwnershipNonce.ToString("N")) ||
             !ExactAttribute(attributes, "platformEnrollmentOrganization", reservation.OrganizationId.ToString("N")))
             return new(ProviderProvisioningState.Conflict);
+        // Exact email is observed only when independently marked verified.
+        // Unverified/malformed profile values cannot satisfy contact binding.
+        string? verifiedEmail=null;
+        if(SingleProperty(user,"emailVerified",out var emailVerified) && emailVerified.ValueKind==JsonValueKind.True)
+        {
+            if(!ReadString(user,"email",out var email) || !ValidEmail(email))
+                return new(ProviderProvisioningState.Conflict);
+            verifiedEmail=email;
+        }
         using var credentials = Request(HttpMethod.Get, "/users/" + id + "/credentials", token);
         using var credentialResponse = await client.SendAsync(credentials, cancellationToken);
         if (credentialResponse.StatusCode != HttpStatusCode.OK) return Unavailable("read-credentials", credentialResponse.StatusCode);
@@ -361,7 +376,7 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
             actions.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String) ||
             actions.EnumerateArray().Any(a => a.GetString() == "UPDATE_PASSWORD") == expectRecipientPassword)
             return new(ProviderProvisioningState.Conflict);
-        return new(expectEnabled ? ProviderProvisioningState.EnabledRecipientObserved : expectRecipientPassword ? ProviderProvisioningState.RecipientPasswordObserved : ProviderProvisioningState.InitialPasswordObserved, id, CredentialId: credentialId);
+        return new(expectEnabled ? ProviderProvisioningState.EnabledRecipientObserved : expectRecipientPassword ? ProviderProvisioningState.RecipientPasswordObserved : ProviderProvisioningState.InitialPasswordObserved, id, CredentialId: credentialId,VerifiedEmail:verifiedEmail);
     }
 
     private HttpRequestMessage Request(HttpMethod method, string path, string token)
@@ -401,6 +416,10 @@ internal sealed class ProviderEnrollmentProvisioner : IDisposable
         SingleProperty(attributes, name, out var values) && values.ValueKind == JsonValueKind.Array &&
         values.GetArrayLength() == 1 && values[0].ValueKind == JsonValueKind.String &&
         string.Equals(values[0].GetString(), expected, StringComparison.Ordinal);
+
+    private static bool ValidEmail(string? value)=>value is {Length:>=3 and <=254} &&
+        !value.Any(c=>char.IsControl(c)||char.IsWhiteSpace(c)) &&
+        MailAddress.TryCreate(value,out var address) && address.Address==value && address.DisplayName.Length==0;
 
     public void Dispose() => client.Dispose();
 }

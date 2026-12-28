@@ -255,6 +255,9 @@ internal sealed class VerifiedCredentialSetup
             if (lookup is DBNull) return CredentialSetupOutcome.Denied;
             if (lookup is not Guid nonce || nonce == Guid.Empty)
                 throw new InvalidOperationException("Unexpected provider enablement lookup result.");
+            var destination=await QueryAsync("SELECT control.resolve_recipient_enablement_email(@request,@org,@issuer,@subject,@sid,@auth)",
+                request,organization,actor,null,null,null,cancellationToken,authenticationTime:true);
+            if(destination is not string email) return CredentialSetupOutcome.Denied;
             var reservation = new ProviderEnrollmentReservation(organization, request, nonce);
             var before = await provisioner.InspectRecipientPasswordAsync(reservation, cancellationToken);
             if (before.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
@@ -270,16 +273,16 @@ internal sealed class VerifiedCredentialSetup
                 request, organization, writeActor, nonce, subject, null, cancellationToken, credential);
             if (started is not bool accepted) throw new InvalidOperationException("Unexpected enablement dispatch result.");
             if (!accepted) return CredentialSetupOutcome.Denied;
-            var observed = await provisioner.EnableRecipientAsync(reservation, subject, credential, cancellationToken);
+            var observed = await provisioner.EnableRecipientAsync(reservation, subject, credential, cancellationToken,email);
             if (observed.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
-            if (observed.State != ProviderProvisioningState.EnabledRecipientObserved || observed.CredentialId != credential)
+            if (observed.State != ProviderProvisioningState.EnabledRecipientObserved || observed.CredentialId != credential || observed.VerifiedEmail != email)
                 return CredentialSetupOutcome.Conflict;
             var (finalGate, finalActor) = await EnrollmentActorGate.CheckAsync(context, actorProvider, cancellationToken);
             if (finalActor is null) return Map(finalGate);
             if (finalActor.Issuer != provisioner.Authority) return CredentialSetupOutcome.Denied;
             var result = await QueryAsync(
-                "SELECT control.observe_provider_enablement(@request,@org,@issuer,@subject,@sid,@nonce,@providerSubject,@credential)",
-                request, organization, finalActor, nonce, subject, null, cancellationToken, credential);
+                "SELECT control.observe_bound_provider_enablement(@request,@org,@issuer,@subject,@sid,@auth,@nonce,@providerSubject,@credential,@email)",
+                request, organization, finalActor, nonce, subject, null, cancellationToken, credential, authenticationTime:true,email:observed.VerifiedEmail);
             if (result is not bool recorded) throw new InvalidOperationException("Unexpected enablement observation result.");
             return recorded ? CredentialSetupOutcome.Claimed : CredentialSetupOutcome.Denied;
         }
@@ -403,7 +406,7 @@ internal sealed class VerifiedCredentialSetup
         outcome == EnrollmentApprovalOutcome.ProviderUnavailable ? CredentialSetupOutcome.Unavailable : CredentialSetupOutcome.Denied;
 
     private async Task<object?> QueryAsync(string statement, Guid request, Guid organization,
-        VerifiedExternalIdentity actor, Guid? nonce, Guid? subject, byte[]? digest, CancellationToken cancellationToken, Guid? credential = null, bool authenticationTime = false)
+        VerifiedExternalIdentity actor, Guid? nonce, Guid? subject, byte[]? digest, CancellationToken cancellationToken, Guid? credential = null, bool authenticationTime = false,string? email=null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -419,6 +422,7 @@ internal sealed class VerifiedCredentialSetup
         if (subject is Guid s) command.Parameters.AddWithValue("providerSubject", NpgsqlDbType.Uuid, s);
         if (authenticationTime) command.Parameters.AddWithValue("auth", NpgsqlDbType.TimestampTz, actor.AuthenticatedAt.ToUniversalTime());
         if (digest is not null) command.Parameters.AddWithValue("digest", NpgsqlDbType.Bytea, digest);
+        if(email is not null) command.Parameters.AddWithValue("email",NpgsqlDbType.Text,email);
         if (credential is Guid id) command.Parameters.AddWithValue("credential", NpgsqlDbType.Uuid, id);
         var result = await command.ExecuteScalarAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);

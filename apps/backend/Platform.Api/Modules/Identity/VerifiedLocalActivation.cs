@@ -85,15 +85,18 @@ internal sealed class VerifiedLocalActivation
                 request, organization, actor.Identity, target, null, null, ct);
             if (lookup is DBNull) return CredentialSetupOutcome.Denied;
             if (lookup is not Guid nonce || nonce == Guid.Empty) throw new InvalidOperationException("Unexpected local activation lookup result.");
+            var email=await QueryAsync("SELECT control.resolve_verified_local_activation_email(@request,@org,@issuer,@actor,@actorSid,@target,@targetSid,@auth)",
+                request,organization,actor.Identity,target,null,null,ct);
+            if(email is not string expectedEmail) return CredentialSetupOutcome.Denied;
             var observation = await provisioner.InspectEnabledRecipientAsync(new(organization, request, nonce), ct);
             if (observation.State == ProviderProvisioningState.Unavailable) return CredentialSetupOutcome.Unavailable;
             if (observation.State != ProviderProvisioningState.EnabledRecipientObserved || observation.Subject != target.Subject ||
-                observation.CredentialId is not Guid credential || credential == Guid.Empty)
+                observation.CredentialId is not Guid credential || credential == Guid.Empty || observation.VerifiedEmail!=expectedEmail)
                 return CredentialSetupOutcome.Conflict;
             gate = await CheckParticipantsAsync();
             if (gate != CredentialSetupOutcome.Claimed) return gate;
-            var result = await QueryAsync("SELECT control.activate_verified_provider_enrollment(@request,@org,@issuer,@actor,@actorSid,@target,@targetSid,@auth,@nonce,@credential)",
-                request, organization, actor.Identity, target, nonce, credential, ct);
+            var result = await QueryAsync("SELECT control.activate_bound_provider_enrollment(@request,@org,@issuer,@actor,@actorSid,@target,@targetSid,@auth,@nonce,@credential,@email)",
+                request, organization, actor.Identity, target, nonce, credential, ct,observation.VerifiedEmail);
             if (result is not bool accepted) throw new InvalidOperationException("Unexpected local activation result.");
             return accepted ? CredentialSetupOutcome.Claimed : CredentialSetupOutcome.Denied;
         }
@@ -119,7 +122,7 @@ internal sealed class VerifiedLocalActivation
     }
 
     private async Task<object?> QueryAsync(string sql, Guid request, Guid org, VerifiedExternalIdentity actor,
-        VerifiedExternalIdentity target, Guid? nonce, Guid? credential, CancellationToken ct)
+        VerifiedExternalIdentity target, Guid? nonce, Guid? credential, CancellationToken ct,string? email=null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(ct);
@@ -135,6 +138,7 @@ internal sealed class VerifiedLocalActivation
         command.Parameters.AddWithValue("auth", NpgsqlDbType.TimestampTz, target.AuthenticatedAt.ToUniversalTime());
         if (nonce is Guid n) command.Parameters.AddWithValue("nonce", NpgsqlDbType.Uuid, n);
         if (credential is Guid c) command.Parameters.AddWithValue("credential", NpgsqlDbType.Uuid, c);
+        if(email is not null) command.Parameters.AddWithValue("email",NpgsqlDbType.Text,email);
         var result = await command.ExecuteScalarAsync(ct);
         await transaction.CommitAsync(ct);
         return result;
