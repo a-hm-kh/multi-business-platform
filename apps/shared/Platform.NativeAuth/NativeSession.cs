@@ -23,6 +23,16 @@ public sealed class VerifiedNativeTokens(string issuer, string clientId, string 
     public override string ToString() => "[REDACTED]";
 }
 
+// A detached logout snapshot never restores a session or appears in logs.
+internal sealed class NativeLogoutMaterial(string issuer,string clientId,string? accessToken,string? refreshToken)
+{
+    internal string Issuer { get; }=issuer;
+    internal string ClientId { get; }=clientId;
+    internal string? AccessToken { get; }=accessToken;
+    internal string? RefreshToken { get; }=refreshToken;
+    public override string ToString()=>"[REDACTED]";
+}
+
 public interface INativeRefreshExchange
 {
     // One exchange only. The adapter verifies the returned access token with
@@ -106,6 +116,23 @@ public sealed class NativeSession
     // Logout, account switch or server revocation must call this immediately.
     // An in-flight exchange can never restore the invalidated generation.
     public void Invalidate() { lock (sync) ClearLocked(); }
+
+    internal NativeLogoutMaterial? DetachForLogout()
+    {
+        lock(sync)
+        {
+            var before=current;
+            // Do not dispatch a refresh token that may already be consumed
+            // by an in-flight rotating exchange. Exact signed access-token
+            // logout can still commit the server denial in that case.
+            var canUseRefresh=refreshGate.CurrentCount==1;
+            ClearLocked();
+            var now=clock.GetUtcNow();
+            if(before is null || !WithinSession(before,now)) return null;
+            return new(before.Issuer,before.ClientId,before.ExpiresAt>now?before.AccessToken:null,
+                canUseRefresh?before.RefreshToken:null);
+        }
+    }
 
     public async Task<NativeAccess?> GetAccessAsync(CancellationToken cancellationToken = default)
     {

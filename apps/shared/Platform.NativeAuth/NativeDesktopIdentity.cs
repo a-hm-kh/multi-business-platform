@@ -21,6 +21,7 @@ public sealed class NativeDesktopIdentity : IDisposable
     private readonly object sync = new();
     private CancellationTokenSource? active;
     private bool disposed;
+    private bool logoutInProgress;
 
     public NativeDesktopIdentity(string issuer, NativeIdentityRealm realm, bool allowDisposableLoopback = false)
     {
@@ -46,7 +47,7 @@ public sealed class NativeDesktopIdentity : IDisposable
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (active is not null) return false;
+            if (active is not null || logoutInProgress) return false;
             active = attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             attempt.CancelAfter(TimeSpan.FromMinutes(5));
         }
@@ -116,6 +117,28 @@ public sealed class NativeDesktopIdentity : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             return session.GetAccessAsync(cancellationToken);
         }
+    }
+
+    // Clear local eligibility synchronously, then attempt the configured
+    // server denial and provider end-session. The result distinguishes each
+    // acknowledgement; it never claims provider readback/receipt success.
+    public async Task<NativeSignOutResult> SignOutAsync(NativeIdentityLogoutClient logout,Guid? organization,
+        CancellationToken cancellationToken=default)
+    {
+        ArgumentNullException.ThrowIfNull(logout);
+        NativeLogoutMaterial? material;
+        lock(sync)
+        {
+            ObjectDisposedException.ThrowIf(disposed,this);
+            if(logoutInProgress) return new(false,false,false);
+            active?.Cancel();
+            material=session.DetachForLogout();
+            flow.Cancel();
+            if(material is null) return new(false,false,false);
+            logoutInProgress=true;
+        }
+        try { return await logout.SignOutAsync(material,organization,cancellationToken); }
+        finally { lock(sync) logoutInProgress=false; }
     }
 
     // Immediate local denial on logout, account switch or server revocation.
