@@ -30,9 +30,22 @@ internal sealed class ControlDbContext : DbContext
 
     public DbSet<CustomerSessionBindingRecord> CustomerSessionBindings => Set<CustomerSessionBindingRecord>();
 
+    public DbSet<ProviderEventDenialRecord> ProviderEventDenials => Set<ProviderEventDenialRecord>();
+    public DbSet<OwnerProviderMfaEligibilityRecord> OwnerProviderMfaEligibility => Set<OwnerProviderMfaEligibilityRecord>();
+
     protected override void OnModelCreating(ModelBuilder model)
     {
         model.HasDefaultSchema("control");
+        var ownerPolicy = model.Entity<OwnerProviderMfaEligibilityRecord>();
+        ownerPolicy.HasNoKey().ToView("owner_provider_mfa_eligibility");
+        ownerPolicy.Property(x => x.AccountId).HasColumnName("account_id");
+        ownerPolicy.Property(x => x.Issuer).HasColumnName("issuer");
+        ownerPolicy.Property(x => x.Subject).HasColumnName("subject");
+        ownerPolicy.Property(x => x.DesignationAt).HasColumnName("designation_at");
+        ownerPolicy.Property(x => x.ObservedAt).HasColumnName("observed_at");
+        var denials = model.Entity<ProviderEventDenialRecord>();
+        denials.HasNoKey().ToView("active_provider_event_denials");
+        denials.Property(x => x.Issuer).HasColumnName("issuer");
         var migrations = model.Entity<SchemaMigration>();
         migrations.ToTable("schema_migrations").HasKey(x => x.Version);
         migrations.Property(x => x.Version).HasColumnName("version").ValueGeneratedNever();

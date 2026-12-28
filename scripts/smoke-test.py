@@ -468,6 +468,8 @@ def administrator_session_checks():
     assert result.returncode == 0 and result.stdout.strip() == 'provider_security_event_receipts'
     result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=46")
     assert result.returncode == 0 and result.stdout.strip() == 'provider_event_reconciliation'
+    result = runtime_sql("SELECT name FROM control.schema_migrations WHERE version=47")
+    assert result.returncode == 0 and result.stdout.strip() == 'identity_integration_boundaries'
     fixture = (ROOT / 'database/platform/tests/platform_administrator_sessions.sql').read_text(encoding='utf-8')
     result = subprocess.run(
         ['docker', 'compose', 'exec', '-T', 'postgres', 'sh', '-ec',

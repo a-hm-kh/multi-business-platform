@@ -34,7 +34,7 @@ internal sealed class ActivationActorEvidence
         var now = DateTimeOffset.UtcNow;
         if (Identity.AuthenticatedAt > now || now - Identity.AuthenticatedAt >= TimeSpan.FromMinutes(5))
             return ProviderTokenState.Inactive;
-        return await provider.CheckAsync(token, Identity, ct);
+        return await provider.CheckOwnerAsync(token, Identity, ct);
     }
 
     public override string ToString() => "[REDACTED]";
@@ -108,7 +108,7 @@ internal sealed class VerifiedLocalActivation
             var actorState = await actor.CheckAsync(provider, ct);
             if (actorState != ProviderTokenState.Active)
                 return actorState == ProviderTokenState.Unavailable ? CredentialSetupOutcome.Unavailable : CredentialSetupOutcome.Denied;
-            var targetState = await provider.CheckAsync(header.Parameter, target, ct);
+            var targetState = await provider.CheckRecoveryAsync(header.Parameter, target, false, ct);
             return targetState switch
             {
                 ProviderTokenState.Active => CredentialSetupOutcome.Claimed,

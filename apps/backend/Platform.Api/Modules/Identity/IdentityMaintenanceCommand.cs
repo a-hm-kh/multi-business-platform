@@ -3,7 +3,8 @@ using System.Runtime.InteropServices;
 namespace Platform.Api.Modules.Identity;
 
 // Explicit separate development process. No HTTP routes or implicit service
-// registration. Exactly one worker credential per process, environment only.
+// registration. Dedicated credentials per capability, environment only;
+// guarded event observation explicitly uses a separate incident credential.
 // Deployment, secret distribution, real provider ACL and monitoring remain
 // separate acceptance gates. Existing API startup is unchanged.
 internal static class IdentityMaintenanceCommand
@@ -110,6 +111,14 @@ internal static class IdentityMaintenanceCommand
                         _ => MaintenanceStep.Pending
                     });
                 }
+                case "owner-provider-mfa":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit owner policy invocation required.");
+                    using var worker=new OwnerProviderMfaProvisioner(connection,Required("AUTHORITY"),Required("PROVIDER_SECRET"));
+                    var accepted=await worker.EnforceAsync(Guid.Parse(Required("ORGANIZATION_ID")),Guid.Parse(Required("ACCOUNT_ID")),stop.Token);
+                    Console.WriteLine(accepted?"owner-provider-mfa observed":"owner-provider-mfa pending");
+                    return accepted?0:1;
+                }
                 case "provider-event-gap":
                 {
                     if (!once) throw new InvalidOperationException("Explicit incident invocation required.");
@@ -121,11 +130,19 @@ internal static class IdentityMaintenanceCommand
                 }
                 case "provider-security-event":
                 case "provider-administrative-event":
+                case "guarded-provider-security-event":
+                case "guarded-provider-administrative-event":
                 {
                     using var provider = new ProviderSecurityEventReader(Required("AUTHORITY"), Required("REALM_ID"), Required("PROVIDER_SECRET"),
-                        administrativeEvents: kind=="provider-administrative-event");
+                        administrativeEvents: kind.EndsWith("administrative-event",StringComparison.Ordinal));
                     var worker = new ProviderSecurityEventIngestor(connection, provider);
-                    var poll = new SecurityEventPollingRunner(worker.RunOnceAsync);
+                    Func<CancellationToken,Task<SecurityEventIngestResult>> read=worker.RunOnceAsync;
+                    if(kind.StartsWith("guarded-",StringComparison.Ordinal))
+                    {
+                        var guard=new ProviderEventGuard(Required("GAP_CONNECTION"),Required("AUTHORITY"));
+                        read=ct=>guard.ObserveAsync(worker.RunOnceAsync,ct);
+                    }
+                    var poll = new SecurityEventPollingRunner(read);
                     static void ReportEvent(SecurityEventIngestResult result) =>
                         Console.WriteLine(SecurityEventPollingRunner.ReportLine(result));
                     if (!once)

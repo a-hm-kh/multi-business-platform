@@ -84,6 +84,25 @@ public sealed class NativeSession
         }
     }
 
+    // A one-shot interactive exchange must not revive a session invalidated
+    // while the external browser or token exchange was in flight.
+    internal long BeginInteractiveSignIn()
+    {
+        lock(sync) { ClearLocked(); return generation; }
+    }
+
+    internal bool CompleteInteractiveSignIn(long expectedGeneration, VerifiedNativeTokens verified)
+    {
+        lock(sync)
+        {
+            if(generation!=expectedGeneration || current is not null || !Valid(verified,clock.GetUtcNow())) return false;
+            current=verified;
+            seenRefreshes.Add(Digest(verified.RefreshToken));
+            generation++;
+            return true;
+        }
+    }
+
     // Logout, account switch or server revocation must call this immediately.
     // An in-flight exchange can never restore the invalidated generation.
     public void Invalidate() { lock (sync) ClearLocked(); }
