@@ -141,6 +141,34 @@ CREATE TRIGGER shift_journal_user_event AFTER INSERT ON public.event_entity FOR 
 CREATE TRIGGER shift_journal_role AFTER INSERT OR UPDATE OR DELETE ON public.user_role_mapping FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_role_mapping();
 CREATE TRIGGER shift_journal_admin_event AFTER INSERT ON public.admin_event_entity FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_admin_event();
 
+-- Direct configuration changes must be journaled even when admin events are off.
+CREATE FUNCTION shift_security_journal.capture_policy() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+DECLARE old_realm text; new_realm text;
+BEGIN
+ IF TG_OP<>'INSERT' THEN
+  IF TG_TABLE_NAME='realm' THEN old_realm:=OLD.id; ELSE old_realm:=OLD.realm_id; END IF;
+ END IF;
+ IF TG_OP<>'DELETE' THEN
+  IF TG_TABLE_NAME='realm' THEN new_realm:=NEW.id; ELSE new_realm:=NEW.realm_id; END IF;
+ END IF;
+ IF old_realm IS NOT NULL THEN PERFORM shift_security_journal.append_entry(old_realm,NULL,'policy_changed'); END IF;
+ IF new_realm IS NOT NULL AND new_realm IS DISTINCT FROM old_realm THEN
+  PERFORM shift_security_journal.append_entry(new_realm,NULL,'policy_changed');
+ END IF;
+ IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+ RETURN NEW;
+END
+$fn$;
+CREATE TRIGGER shift_journal_policy AFTER INSERT OR UPDATE OR DELETE ON public.realm FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_policy();
+CREATE TRIGGER shift_journal_policy AFTER INSERT OR UPDATE OR DELETE ON public.client FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_policy();
+CREATE TRIGGER shift_journal_policy AFTER INSERT OR UPDATE OR DELETE ON public.authentication_flow FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_policy();
+CREATE TRIGGER shift_journal_policy AFTER INSERT OR UPDATE OR DELETE ON public.authentication_execution FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_policy();
+CREATE TRIGGER shift_journal_policy AFTER INSERT OR UPDATE OR DELETE ON public.authenticator_config FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_policy();
+CREATE TRIGGER shift_journal_policy AFTER INSERT OR UPDATE OR DELETE ON public.keycloak_role FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_policy();
+CREATE TRIGGER shift_journal_policy AFTER INSERT OR UPDATE OR DELETE ON public.keycloak_group FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_policy();
+CREATE TRIGGER shift_journal_policy AFTER INSERT OR UPDATE OR DELETE ON public.required_action_provider FOR EACH ROW EXECUTE FUNCTION shift_security_journal.capture_policy();
+
 -- Guard against missing/disabled capture triggers and replacement of realms.
 -- The reader has no direct access to provider credentials, user tables or
 -- journal writes. Source snapshots are read in one repeatable-read transaction.
@@ -154,7 +182,15 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  ('credential','shift_journal_credential','shift_security_journal.capture_credential()'::regprocedure),
  ('event_entity','shift_journal_user_event','shift_security_journal.capture_user_event()'::regprocedure),
  ('user_role_mapping','shift_journal_role','shift_security_journal.capture_role_mapping()'::regprocedure),
- ('admin_event_entity','shift_journal_admin_event','shift_security_journal.capture_admin_event()'::regprocedure)))=5
+ ('admin_event_entity','shift_journal_admin_event','shift_security_journal.capture_admin_event()'::regprocedure),
+ ('realm','shift_journal_policy','shift_security_journal.capture_policy()'::regprocedure),
+ ('client','shift_journal_policy','shift_security_journal.capture_policy()'::regprocedure),
+ ('authentication_flow','shift_journal_policy','shift_security_journal.capture_policy()'::regprocedure),
+ ('authentication_execution','shift_journal_policy','shift_security_journal.capture_policy()'::regprocedure),
+ ('authenticator_config','shift_journal_policy','shift_security_journal.capture_policy()'::regprocedure),
+ ('keycloak_role','shift_journal_policy','shift_security_journal.capture_policy()'::regprocedure),
+ ('keycloak_group','shift_journal_policy','shift_security_journal.capture_policy()'::regprocedure),
+ ('required_action_provider','shift_journal_policy','shift_security_journal.capture_policy()'::regprocedure)))=13
  AND NOT EXISTS(SELECT 1 FROM shift_security_journal.streams s LEFT JOIN public.realm r
  ON r.id=s.realm_id AND r.name=s.realm_name WHERE r.id IS NULL)
  AND (SELECT count(*) FROM shift_security_journal.streams)=2
@@ -163,6 +199,8 @@ CREATE FUNCTION shift_security_journal.read_head(p_realm text)
 RETURNS TABLE(epoch uuid,head bigint,anchor uuid,healthy boolean)
 LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  SELECT s.epoch,s.head,s.anchor,shift_security_journal.capture_healthy()
+ AND (SELECT count(*) FROM shift_security_journal.entries e WHERE e.realm_id=s.realm_id)=s.head
+ AND (s.head=0 OR EXISTS(SELECT 1 FROM shift_security_journal.entries e WHERE e.realm_id=s.realm_id AND e.seq=s.head AND e.entry_id=s.anchor))
  FROM shift_security_journal.streams s WHERE s.realm_name=p_realm
 $fn$;
 CREATE FUNCTION shift_security_journal.read_entries(p_realm text,p_after bigint)
@@ -172,9 +210,15 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  FROM shift_security_journal.entries e JOIN shift_security_journal.streams s ON s.realm_id=e.realm_id
  WHERE s.realm_name=p_realm AND p_after>=0 AND e.seq>p_after ORDER BY e.seq LIMIT 128
 $fn$;
+CREATE FUNCTION shift_security_journal.read_anchor(p_realm text,p_seq bigint)
+RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT CASE WHEN p_seq=0 THEN '00000000-0000-0000-0000-000000000000'::uuid
+ ELSE (SELECT e.entry_id FROM shift_security_journal.entries e WHERE e.realm_id=s.realm_id AND e.seq=p_seq) END
+ FROM shift_security_journal.streams s WHERE s.realm_name=p_realm
+$fn$;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA shift_security_journal FROM PUBLIC,keycloak_runtime;
 GRANT CONNECT ON DATABASE platform_identity TO platform_identity_journal_reader;
 GRANT USAGE ON SCHEMA shift_security_journal TO platform_identity_journal_reader;
-GRANT EXECUTE ON FUNCTION shift_security_journal.read_head(text),shift_security_journal.read_entries(text,bigint)
+GRANT EXECUTE ON FUNCTION shift_security_journal.read_head(text),shift_security_journal.read_entries(text,bigint),shift_security_journal.read_anchor(text,bigint)
  TO platform_identity_journal_reader;
 COMMIT;

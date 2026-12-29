@@ -30,6 +30,29 @@ CREATE TABLE control.provider_journal_entries (
 REVOKE ALL ON TABLE control.provider_journal_checkpoints,control.provider_journal_entries
  FROM PUBLIC,platform_runtime,platform_session_writer,platform_enrollment_writer;
 
+-- Only a controlled bootstrap or journaled policy change can be reviewed
+-- for release by the exact-current-history procedure. Any actual uncertainty
+-- disqualifies that route and requires independent reconstruction.
+CREATE TABLE control.provider_journal_reviewable_incidents (
+ evidence_id uuid PRIMARY KEY REFERENCES control.provider_event_gap_quarantines(evidence_id) ON DELETE CASCADE,
+ issuer text COLLATE "C" NOT NULL UNIQUE,
+ reason text NOT NULL CHECK(reason IN ('bootstrap','journaled_policy')),
+ disqualified_at timestamptz
+);
+REVOKE ALL ON TABLE control.provider_journal_reviewable_incidents FROM PUBLIC,platform_runtime,platform_session_writer,platform_enrollment_writer;
+
+CREATE FUNCTION control.record_journal_continuity_fault(p_issuer text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+BEGIN
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_issuer,52446));
+ IF NOT control.ensure_provider_event_gap(p_issuer,'unverifiable_history') THEN RETURN false; END IF;
+ UPDATE control.provider_journal_reviewable_incidents SET disqualified_at=clock_timestamp()
+ WHERE issuer=p_issuer AND disqualified_at IS NULL;
+ UPDATE control.provider_journal_checkpoints SET observed_at=NULL WHERE issuer=p_issuer;
+ RETURN true;
+END
+$fn$;
+
 -- Bootstrap is explicit and independently scoped. It can only register a
 -- new empty checkpoint, never overwrite a restored or existing history.
 CREATE FUNCTION control.register_provider_journal(p_issuer text,p_epoch uuid)
@@ -41,7 +64,11 @@ BEGIN
  INSERT INTO control.provider_journal_checkpoints(issuer,epoch) VALUES(p_issuer,p_epoch) ON CONFLICT DO NOTHING;
  IF NOT FOUND THEN RETURN false; END IF;
  -- No pre-journal session may survive the bootstrap boundary.
- PERFORM control.ensure_provider_event_gap(p_issuer,'unverifiable_history');
+ IF NOT EXISTS(SELECT 1 FROM control.provider_event_gap_quarantines WHERE issuer=p_issuer) THEN
+  IF NOT control.ensure_provider_event_gap(p_issuer,'unverifiable_history') THEN RAISE EXCEPTION 'Cannot quarantine bootstrap'; END IF;
+  INSERT INTO control.provider_journal_reviewable_incidents(evidence_id,issuer,reason)
+  SELECT evidence_id,issuer,'bootstrap' FROM control.provider_event_gap_quarantines WHERE issuer=p_issuer;
+ END IF;
  RETURN true;
 END
 $fn$;
@@ -72,7 +99,11 @@ BEGIN
  END IF;
  IF p_seq<>c.head+1 OR c.anchor<>p_prior THEN RETURN false; END IF;
  IF p_kind='policy_changed' THEN
-  IF NOT control.ensure_provider_event_gap(p_issuer,'unverifiable_history') THEN RETURN false; END IF;
+  IF NOT EXISTS(SELECT 1 FROM control.provider_event_gap_quarantines WHERE issuer=p_issuer) THEN
+   IF NOT control.ensure_provider_event_gap(p_issuer,'unverifiable_history') THEN RETURN false; END IF;
+   INSERT INTO control.provider_journal_reviewable_incidents(evidence_id,issuer,reason)
+   SELECT evidence_id,issuer,'journaled_policy' FROM control.provider_event_gap_quarantines WHERE issuer=p_issuer;
+  END IF;
  ELSE
   -- Inactive enrolled subjects and service accounts are still retained in
   -- the journal. Only linked local identities get local notices/cutoffs.
@@ -114,7 +145,7 @@ RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  AND c.head=p_head AND c.anchor=p_anchor AND c.observed_at>clock_timestamp()-interval '30 seconds'
  AND NOT EXISTS(SELECT 1 FROM control.provider_event_gap_quarantines q WHERE q.issuer=p_issuer))
 $fn$;
-REVOKE ALL ON FUNCTION control.register_provider_journal(text,uuid),
+REVOKE ALL ON FUNCTION control.record_journal_continuity_fault(text),control.register_provider_journal(text,uuid),
  control.read_provider_journal_checkpoint(text),
  control.mirror_provider_journal_entry(text,uuid,bigint,uuid,uuid,text,text,timestamptz),
  control.observe_provider_journal_head(text,uuid,bigint,uuid),

@@ -133,6 +133,18 @@ internal static class IdentityMaintenanceCommand
                     Console.WriteLine(accepted?"owner-provider-mfa observed":"owner-provider-mfa pending");
                     return accepted?0:1;
                 }
+                case "provider-security-journal":
+                {
+                    var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),connection,Required("AUTHORITY"));
+                    do
+                    {
+                        var cycle=await journal.RunOnceAsync(stop.Token);
+                        Console.WriteLine("security-journal "+cycle.ToString());
+                        if(once) return cycle==JournalCycle.Current?0:1;
+                        await Task.Delay(TimeSpan.FromSeconds(cycle==JournalCycle.Backlog?2:10),stop.Token);
+                    }while(!stop.IsCancellationRequested);
+                    return 0;
+                }
                 case "provider-event-gap":
                 {
                     if (!once) throw new InvalidOperationException("Explicit incident invocation required.");
