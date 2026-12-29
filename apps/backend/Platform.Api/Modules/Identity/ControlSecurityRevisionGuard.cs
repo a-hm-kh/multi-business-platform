@@ -59,7 +59,9 @@ internal sealed class ControlSecurityRevisionGuard
             var retained=await HeadAsync(dest,null,true,timeout.Token);
             if(prior is null || retained is null || (!allowFenced&&retained.Fenced) || !prior.Same(retained)) return false;
             var final=await HeadAsync(source,null,false,timeout.Token);
-            return final is not null && final.Same(retained);
+            if(final is null || !final.Same(retained)) return false;
+            var finalWitness=await HeadAsync(dest,null,true,timeout.Token);
+            return finalWitness is not null && (allowFenced||!finalWitness.Fenced) && final.Same(finalWitness);
         }
         catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
         {return false;}

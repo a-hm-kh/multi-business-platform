@@ -405,6 +405,8 @@ def main():
             # cluster regression after the existing live provider gates.
             from independent_witness_fixture import verify_independent_witness
             verify_independent_witness(ROOT)
+            from control_revision_fixture import verify_control_revision_restore
+            verify_control_revision_restore(ROOT)
         finally:
             if started:
                 run('down', '-v', '--remove-orphans')

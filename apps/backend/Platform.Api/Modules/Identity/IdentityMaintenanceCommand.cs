@@ -176,6 +176,14 @@ internal static class IdentityMaintenanceCommand
                     Console.WriteLine("witness-prefix "+result.ToString()+"; quarantine retained");
                     return result==WitnessPrefixResult.RetainedPrefixReconciled?0:1;
                 }
+                case "control-revision-check":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit read-only control revision check required.");
+                    var guard=new ControlSecurityRevisionGuard(Required("JOURNAL_ACCESS_CONNECTION"),connection);
+                    var current=await guard.AccessReadyAsync(stop.Token);
+                    Console.WriteLine(current?"control revision current":"control revision denied");
+                    return current?0:1;
+                }
                 case "control-revision-register":
                 {
                     if(!once) throw new InvalidOperationException("Explicit independent control revision registration required.");
