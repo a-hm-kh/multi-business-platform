@@ -72,6 +72,11 @@ internal static class IdentityWorkflowHost
             var businessRecoveryCompletion=new VerifiedRecoveryCompletion(Required("RECOVERY_COMPLETION_CONNECTION"),businessRecoveryProvider,customerProvider);
             var adminRecoveryCompletion=new VerifiedRecoveryCompletion(Required("RECOVERY_COMPLETION_CONNECTION"),adminRecoveryProvider,administratorProvider);
 
+            var journalSource=Required("JOURNAL_SOURCE_CONNECTION");
+            var journalAccess=Required("JOURNAL_ACCESS_CONNECTION");
+            var businessJournal=new ProviderSecurityJournal(journalSource,journalAccess,business,readOnly:true);
+            var adminJournal=new ProviderSecurityJournal(journalSource,journalAccess,central,readOnly:true);
+
             var builder=WebApplication.CreateBuilder(new WebApplicationOptions{Args=[],EnvironmentName="Development"});
             // Discard external URL/endpoint/logging configuration. Fixed loopback
             // binding; no diagnostics, access logs, swagger or request-body logs.
@@ -102,7 +107,28 @@ internal static class IdentityWorkflowHost
                 }
                 context.Response.Headers["Cache-Control"]="no-store";
                 context.Response.Headers["X-Content-Type-Options"]="nosniff";
-                try { await next(context); }
+                try
+                {
+                    // Local sign-out and signed backchannel receipts remain
+                    // available during an incident; they never grant access.
+                    var path=context.Request.Path.Value??"";
+                    var denialOnly=path=="/identity/callback/business/logout" ||
+                        path=="/identity/callback/platform-admin/logout" ||
+                        path=="/identity/platform-admin/sessions/logout" ||
+                        (path.StartsWith("/identity/business/",StringComparison.Ordinal) &&
+                         path.EndsWith("/sessions/logout",StringComparison.Ordinal) &&
+                         path.Split('/').Length==6 && Guid.TryParseExact(path.Split('/')[3],"D",out _));
+                    // Cross-realm privileged workflows depend on both streams.
+                    // Fail closed on missing source, lag, stale or quarantined
+                    // checkpoint. No route accepts a cached positive verdict.
+                    if(!denialOnly && (!await businessJournal.AccessReadyAsync(context.RequestAborted) ||
+                       !await adminJournal.AccessReadyAsync(context.RequestAborted)))
+                    {
+                        context.Response.StatusCode=503;
+                        return;
+                    }
+                    await next(context);
+                }
                 catch(Exception)
                 {
                     if(!context.Response.HasStarted) { context.Response.StatusCode=503; }

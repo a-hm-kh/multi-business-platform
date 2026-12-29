@@ -195,10 +195,44 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  ON r.id=s.realm_id AND r.name=s.realm_name WHERE r.id IS NULL)
  AND (SELECT count(*) FROM shift_security_journal.streams)=2
 $fn$;
+-- Provider table ownership is not authority to disable capture. Block
+-- ordinary DDL that removes/disables these triggers. Installation requires
+-- a separate disposable DBA with event-trigger creation privileges.
+CREATE FUNCTION shift_security_journal.guard_capture_ddl() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+BEGIN
+ IF NOT shift_security_journal.capture_healthy() THEN
+  RAISE EXCEPTION 'Security journal capture must remain installed';
+ END IF;
+END
+$fn$;
+CREATE EVENT TRIGGER shift_journal_capture_ddl ON ddl_command_end
+ EXECUTE FUNCTION shift_security_journal.guard_capture_ddl();
+-- Prevent truncate bypass of row-level security capture. Ordinary event
+-- retention DELETE remains supported; the independent journal is untouched.
+CREATE FUNCTION shift_security_journal.reject_truncate() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+BEGIN
+ RAISE EXCEPTION 'Security journal source truncate prohibited';
+END
+$fn$;
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.user_entity FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.credential FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.user_role_mapping FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.realm FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.client FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.authentication_flow FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.authentication_execution FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.authenticator_config FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.keycloak_role FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.keycloak_group FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.required_action_provider FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
 CREATE FUNCTION shift_security_journal.read_head(p_realm text)
 RETURNS TABLE(epoch uuid,head bigint,anchor uuid,healthy boolean)
 LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  SELECT s.epoch,s.head,s.anchor,shift_security_journal.capture_healthy()
+ AND EXISTS(SELECT 1 FROM pg_event_trigger t WHERE t.evtname='shift_journal_capture_ddl'
+ AND t.evtenabled IN ('O','A') AND t.evtfoid='shift_security_journal.guard_capture_ddl()'::regprocedure)
  AND (SELECT count(*) FROM shift_security_journal.entries e WHERE e.realm_id=s.realm_id)=s.head
  AND (s.head=0 OR EXISTS(SELECT 1 FROM shift_security_journal.entries e WHERE e.realm_id=s.realm_id AND e.seq=s.head AND e.entry_id=s.anchor))
  FROM shift_security_journal.streams s WHERE s.realm_name=p_realm

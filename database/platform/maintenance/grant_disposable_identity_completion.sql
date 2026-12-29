@@ -1,5 +1,5 @@
 -- Explicit disposable development database provisioning only.
--- Run as the migration owner AFTER 0047–0055, in the intended throwaway
+-- Run as the migration owner AFTER 0047–0057, in the intended throwaway
 -- platform_control database, with -v confirm_disposable=1.
 -- The operator first creates distinct least-privilege LOGIN roles with
 -- random externally managed passwords; no credentials or real scope grants
@@ -19,7 +19,7 @@ BEGIN
  FOREACH name IN ARRAY ARRAY[
  'platform_owner_designation_runtime','platform_owner_mfa_policy_runtime',
  'platform_customer_session_controls_runtime','platform_customer_reconciliation_runtime',
- 'platform_bound_handoff_runtime','platform_contact_approval_runtime','platform_security_gap_runtime','platform_recipient_owned_setup_runtime','platform_credential_setup_runtime','platform_local_activation_runtime','platform_recovery_dispatch_runtime','platform_provider_recovery_guard_runtime']
+ 'platform_bound_handoff_runtime','platform_contact_approval_runtime','platform_security_gap_runtime','platform_recipient_owned_setup_runtime','platform_credential_setup_runtime','platform_local_activation_runtime','platform_recovery_dispatch_runtime','platform_provider_recovery_guard_runtime','platform_journal_mirror_runtime','platform_journal_access_runtime','platform_journal_bootstrap_runtime','platform_journal_review_runtime','platform_journal_release_runtime']
  LOOP
   IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=name AND rolcanlogin AND NOT rolsuper
    AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolreplication AND NOT rolbypassrls)
@@ -31,7 +31,9 @@ $role$;
 GRANT USAGE ON SCHEMA control TO platform_owner_designation_runtime,platform_owner_mfa_policy_runtime,
  platform_customer_session_controls_runtime,platform_customer_reconciliation_runtime,platform_bound_handoff_runtime,
  platform_contact_approval_runtime,platform_security_gap_runtime,platform_recipient_owned_setup_runtime,
- platform_credential_setup_runtime,platform_local_activation_runtime,platform_recovery_dispatch_runtime,platform_provider_recovery_guard_runtime;
+ platform_credential_setup_runtime,platform_local_activation_runtime,platform_recovery_dispatch_runtime,platform_provider_recovery_guard_runtime,
+ platform_journal_mirror_runtime,platform_journal_access_runtime,platform_journal_bootstrap_runtime,
+ platform_journal_review_runtime,platform_journal_release_runtime;
 GRANT EXECUTE ON FUNCTION control.designate_owner_authentication(uuid,uuid,uuid,text,text,text,text,timestamptz)
  TO platform_owner_designation_runtime;
 GRANT EXECUTE ON FUNCTION control.resolve_owner_provider_mfa_target(uuid,uuid,text),
@@ -74,6 +76,16 @@ GRANT EXECUTE ON FUNCTION control.issue_provider_recovery_delivery(uuid,text,byt
  control.reconcile_provider_recovery_delivery(text) TO platform_recovery_dispatch_runtime;
 GRANT EXECUTE ON FUNCTION control.consume_provider_recovery_delivery(uuid,text,bytea),
  control.ack_provider_recovery_delivery(uuid,text,bytea) TO platform_provider_recovery_guard_runtime;
+GRANT EXECUTE ON FUNCTION control.read_provider_journal_checkpoint(text),
+ control.mirror_provider_journal_entry(text,uuid,bigint,uuid,uuid,text,text,timestamptz),
+ control.observe_provider_journal_head(text,uuid,bigint,uuid),control.record_journal_continuity_fault(text)
+ TO platform_journal_mirror_runtime;
+GRANT EXECUTE ON FUNCTION control.provider_journal_access_ready(text,uuid,bigint,uuid)
+ TO platform_journal_access_runtime;
+GRANT EXECUTE ON FUNCTION control.register_provider_journal(text,uuid) TO platform_journal_bootstrap_runtime;
+GRANT EXECUTE ON FUNCTION control.read_journal_review_state(text) TO platform_journal_review_runtime,platform_journal_release_runtime;
+GRANT EXECUTE ON FUNCTION control.propose_provider_journal_release(uuid,uuid,text,uuid,bigint,uuid,bytea) TO platform_journal_review_runtime;
+GRANT EXECUTE ON FUNCTION control.release_reviewed_provider_journal(uuid,text,uuid,bigint,uuid,bytea) TO platform_journal_release_runtime;
 COMMIT;
 \else
 \echo 'Explicit disposable confirmation is required.'

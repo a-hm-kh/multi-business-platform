@@ -82,7 +82,81 @@ CREATE FUNCTION control.mirror_provider_journal_entry(p_issuer text,p_epoch uuid
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
 DECLARE c control.provider_journal_checkpoints%ROWTYPE; v_email text; v_linked boolean; v_source text;
 BEGIN
- IF p_seq IS NULL OR p_seq<=0 OR p_id IS NULL OR p_id='00000000-0000-0000-0000-000000000000'
+ IF p_issuer IS NULL OR p_issuer !~ '/realms/(business|platform-admin) OR p_id IS NULL OR p_id='00000000-0000-0000-0000-000000000000'
+ OR p_prior IS NULL OR p_kind IS NULL OR p_kind NOT IN ('password_changed','recovery_contact_changed','provider_account_changed','policy_changed')
+ OR p_time IS NULL OR NOT isfinite(p_time) OR p_time>clock_timestamp() OR p_time<=timestamptz '1970-01-01'
+ OR (p_kind='policy_changed' AND p_subject IS NOT NULL)
+ OR (p_kind<>'policy_changed' AND (p_subject IS NULL OR p_subject !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))
+ THEN RETURN false; END IF;
+ -- Mirror and denial serialized with issuer release and issuance.
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_issuer,52446));
+ SELECT * INTO c FROM control.provider_journal_checkpoints WHERE issuer=p_issuer FOR UPDATE;
+ IF NOT FOUND OR c.epoch<>p_epoch THEN RETURN false; END IF;
+ IF p_seq<=c.head THEN
+  RETURN EXISTS(SELECT 1 FROM control.provider_journal_entries e WHERE e.issuer=p_issuer AND e.seq=p_seq
+   AND e.entry_id=p_id AND e.prior_anchor=p_prior AND e.subject IS NOT DISTINCT FROM p_subject
+   AND e.kind=p_kind AND e.occurred_at=p_time);
+ END IF;
+ IF p_seq<>c.head+1 OR c.anchor<>p_prior THEN RETURN false; END IF;
+ IF p_kind='policy_changed' THEN
+  IF NOT EXISTS(SELECT 1 FROM control.provider_event_gap_quarantines WHERE issuer=p_issuer) THEN
+   IF NOT control.ensure_provider_event_gap(p_issuer,'unverifiable_history') THEN RETURN false; END IF;
+   INSERT INTO control.provider_journal_reviewable_incidents(evidence_id,issuer,reason)
+   SELECT evidence_id,issuer,'journaled_policy' FROM control.provider_event_gap_quarantines WHERE issuer=p_issuer;
+  END IF;
+ ELSE
+  -- Inactive enrolled subjects and service accounts are still retained in
+  -- the journal. Only linked local identities get local notices/cutoffs.
+  -- No unknown subject can acquire a local identity through this function.
+  IF p_issuer ~ '/realms/business$' THEN
+   PERFORM 1 FROM control.external_identities e JOIN control.identity_accounts a ON a.id=e.account_id
+   WHERE e.issuer=p_issuer AND e.subject=p_subject FOR UPDATE OF a;
+  ELSE
+   PERFORM 1 FROM control.platform_administrator_grants g WHERE g.issuer=p_issuer AND g.subject=p_subject FOR UPDATE;
+  END IF;
+  v_linked:=FOUND;
+  IF v_linked THEN
+   SELECT email INTO v_email FROM control.identity_security_contacts WHERE issuer=p_issuer AND subject=p_subject;
+   PERFORM control.invalidate_security_subject(p_issuer,p_subject);
+   v_source:='provider-journal:'||p_id::text;
+   IF NOT control.append_security_notice(p_issuer,p_subject,v_source,p_kind,v_email) THEN
+    RAISE EXCEPTION 'Journal notice conflict'; END IF;
+  END IF;
+ END IF;
+ INSERT INTO control.provider_journal_entries(issuer,seq,entry_id,prior_anchor,subject,kind,occurred_at)
+ VALUES(p_issuer,p_seq,p_id,p_prior,p_subject,p_kind,p_time);
+ UPDATE control.provider_journal_checkpoints SET head=p_seq,anchor=p_id,observed_at=NULL WHERE issuer=p_issuer;
+ RETURN true;
+END
+$fn$;
+-- A checkpoint is fresh only after a healthy consistent provider snapshot
+-- has been read all the way to its exact head. No gap is cleared here.
+CREATE FUNCTION control.observe_provider_journal_head(p_issuer text,p_epoch uuid,p_head bigint,p_anchor uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+BEGIN
+ UPDATE control.provider_journal_checkpoints SET observed_at=clock_timestamp()
+ WHERE issuer=p_issuer AND epoch=p_epoch AND head=p_head AND anchor=p_anchor;
+ RETURN FOUND;
+END
+$fn$;
+CREATE FUNCTION control.provider_journal_access_ready(p_issuer text,p_epoch uuid,p_head bigint,p_anchor uuid)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT EXISTS(SELECT 1 FROM control.provider_journal_checkpoints c WHERE c.issuer=p_issuer AND c.epoch=p_epoch
+ AND c.head=p_head AND c.anchor=p_anchor AND c.observed_at>clock_timestamp()-interval '30 seconds'
+ AND NOT EXISTS(SELECT 1 FROM control.provider_event_gap_quarantines q WHERE q.issuer=p_issuer))
+$fn$;
+REVOKE ALL ON FUNCTION control.record_journal_continuity_fault(text),control.register_provider_journal(text,uuid),
+ control.read_provider_journal_checkpoint(text),
+ control.mirror_provider_journal_entry(text,uuid,bigint,uuid,uuid,text,text,timestamptz),
+ control.observe_provider_journal_head(text,uuid,bigint,uuid),
+ control.provider_journal_access_ready(text,uuid,bigint,uuid)
+ FROM PUBLIC,platform_runtime,platform_session_writer,platform_enrollment_writer;
+INSERT INTO control.schema_migrations(version,name) VALUES(56,'provider_security_journal');
+\endif
+COMMIT;
+
+ OR p_epoch IS NULL OR p_epoch='00000000-0000-0000-0000-000000000000'
+ OR p_seq IS NULL OR p_seq<=0 OR p_id IS NULL OR p_id='00000000-0000-0000-0000-000000000000'
  OR p_prior IS NULL OR p_kind IS NULL OR p_kind NOT IN ('password_changed','recovery_contact_changed','provider_account_changed','policy_changed')
  OR p_time IS NULL OR NOT isfinite(p_time) OR p_time>clock_timestamp() OR p_time<=timestamptz '1970-01-01'
  OR (p_kind='policy_changed' AND p_subject IS NOT NULL)
