@@ -24,13 +24,30 @@ internal sealed class ProviderSecurityJournal
         control=Validate(controlConnection,"platform_control",readOnly?"platform_journal_access_runtime":"platform_journal_mirror_runtime");
     }
 
-    private static string Validate(string value,string database,string user)
+    internal static string Validate(string value,string database,string user)
     {
         var b=new NpgsqlConnectionStringBuilder(value);
         if(b.Database!=database || b.Username!=user || string.IsNullOrWhiteSpace(b.Host) || string.IsNullOrWhiteSpace(b.Password))
             throw new InvalidOperationException("Dedicated security journal credential required.");
         b.Enlist=false;b.IncludeErrorDetail=false;b.PersistSecurityInfo=false;b.Timeout=5;b.CommandTimeout=10;
         return b.ConnectionString;
+    }
+
+    internal async Task<JournalHead?> ReadLiveHeadAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var limit=CancellationTokenSource.CreateLinkedTokenSource(timeout.Token,ct);
+            await using var db=new NpgsqlConnection(source);
+            await db.OpenAsync(limit.Token);
+            await using var tx=await db.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead,limit.Token);
+            var head=await ReadHeadAsync(db,tx,limit.Token);
+            await tx.CommitAsync(limit.Token);
+            return head is {Healthy:true}?head:null;
+        }
+        catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        {return null;}
     }
 
     private async Task<JournalHead?> ReadHeadAsync(NpgsqlConnection db,NpgsqlTransaction tx,CancellationToken ct)

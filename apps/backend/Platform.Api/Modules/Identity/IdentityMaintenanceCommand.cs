@@ -143,6 +143,16 @@ internal static class IdentityMaintenanceCommand
                     Console.WriteLine(accepted?"owner-provider-mfa observed":"owner-provider-mfa pending");
                     return accepted?0:1;
                 }
+                case "journal-register":
+                case "journal-propose-release":
+                case "journal-release":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit journal operator invocation required.");
+                    var result=await JournalReviewCommand.RunAsync(kind,connection,Required("JOURNAL_SOURCE_CONNECTION"),
+                        Required("JOURNAL_ACCESS_CONNECTION"),Required("AUTHORITY"),Required,stop.Token);
+                    Console.WriteLine(result==0?"journal operator operation recorded":"journal operator operation denied");
+                    return result;
+                }
                 case "provider-security-journal":
                 {
                     var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),connection,Required("AUTHORITY"));
