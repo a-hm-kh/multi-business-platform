@@ -6,6 +6,7 @@ namespace Platform.Api.Modules.Identity;
 internal sealed record JournalHead(Guid Epoch,long Head,Guid Anchor,bool Healthy);
 internal sealed record JournalEntry(long Sequence,Guid Id,Guid Prior,string? Subject,string Kind,DateTimeOffset Occurred);
 internal enum JournalCycle { Current, Backlog, Quarantined, Unavailable }
+internal enum WitnessPrefixResult { Denied, Backlog, RetainedPrefixReconciled }
 
 // Actual provider-side transaction journal is read by an independent,
 // read-only login. Control DB stores the separately retained high-water mark
@@ -185,6 +186,69 @@ internal sealed class ProviderSecurityJournal
         }
         catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
         {return await FaultAsync();}
+    }
+
+    // Offline readback only, used by signed archive verification. No positive
+    // eligibility is inferred from this tuple or from an archive signature.
+    internal async Task<JournalHead?> ReadControlHeadAsync(CancellationToken ct)
+    {
+        try
+        {
+            await using var db=new NpgsqlConnection(control);
+            await db.OpenAsync(ct);
+            return await CheckpointAsync(db,ct);
+        }
+        catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        {return null;}
+    }
+
+    // Explicit recovery of the exact independently retained journal prefix.
+    // The full source must still contain the same rows; event IDs alone
+    // cannot reconstruct credentials, grants or other control-side state.
+    // Quarantine is committed BEFORE any replay and never released here.
+    internal async Task<WitnessPrefixResult> ReconcileWitnessPrefixAsync(CancellationToken ct)
+    {
+        if(await FaultAsync()!=JournalCycle.Quarantined) return WitnessPrefixResult.Denied;
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(60));
+        try
+        {
+            await using var dest=new NpgsqlConnection(control);
+            await dest.OpenAsync(limit.Token);
+            var prior=await CheckpointAsync(dest,limit.Token);
+            var retained=await witness.ReadAsync(limit.Token);
+            if(prior is null || retained is null || prior.Epoch!=retained.Epoch || prior.Head>retained.Head)
+                return WitnessPrefixResult.Denied;
+            await using var db=new NpgsqlConnection(source);
+            await db.OpenAsync(limit.Token);
+            await using var tx=await db.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead,limit.Token);
+            var head=await ReadHeadAsync(db,tx,limit.Token);
+            if(head is not {Healthy:true} || head.Epoch!=retained.Epoch || head.Head<retained.Head ||
+               await AnchorAsync(db,tx,prior.Head,limit.Token)!=prior.Anchor ||
+               await AnchorAsync(db,tx,retained.Head,limit.Token)!=retained.Anchor)
+                return WitnessPrefixResult.Denied;
+            var entries=(await EntriesAsync(db,tx,prior.Head,limit.Token)).Where(e=>e.Sequence<=retained.Head).ToArray();
+            var seq=prior.Head;var anchor=prior.Anchor;
+            foreach(var e in entries)
+            {
+                if(e.Sequence!=seq+1 || e.Prior!=anchor || e.Id==Guid.Empty) return WitnessPrefixResult.Denied;
+                seq=e.Sequence;anchor=e.Id;
+                // Exact duplicate comparison in the independent witness;
+                // sequence is bounded by the previously retained head.
+                if(!await witness.RetainAsync(head.Epoch,e,limit.Token)) return WitnessPrefixResult.Denied;
+            }
+            if((seq<retained.Head && entries.Length!=128) || (seq==retained.Head && anchor!=retained.Anchor))
+                return WitnessPrefixResult.Denied;
+            await tx.CommitAsync(limit.Token);
+            foreach(var e in entries)
+                if(!await WriteAsync(dest,head,e,limit.Token)) return WitnessPrefixResult.Denied;
+            if(seq<retained.Head) return WitnessPrefixResult.Backlog;
+            var final=await CheckpointAsync(dest,limit.Token);
+            return final is not null && final.Epoch==retained.Epoch && final.Head==retained.Head && final.Anchor==retained.Anchor
+                ?WitnessPrefixResult.RetainedPrefixReconciled:WitnessPrefixResult.Denied;
+        }
+        catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        {return WitnessPrefixResult.Denied;}
     }
 
     // No positive result cached. The live source tuple must still match the

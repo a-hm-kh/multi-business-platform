@@ -143,6 +143,24 @@ internal static class IdentityMaintenanceCommand
                     Console.WriteLine(accepted?"owner-provider-mfa observed":"owner-provider-mfa pending");
                     return accepted?0:1;
                 }
+                case "witness-pin-archive":
+                case "witness-verify-archive":
+                case "witness-verify-restored-heads":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit offline archive verification required.");
+                    var verified=await IndependentArchiveEvidenceCommand.RunAsync(kind,connection,Required,stop.Token);
+                    Console.WriteLine(verified?"independent archive evidence verified; access unchanged":"independent archive evidence denied");
+                    return verified?0:1;
+                }
+                case "journal-reconcile-witness-prefix":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit quarantined prefix reconciliation required.");
+                    var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),connection,
+                        Required("AUTHORITY"),Required("JOURNAL_WITNESS_CONNECTION"));
+                    var result=await journal.ReconcileWitnessPrefixAsync(stop.Token);
+                    Console.WriteLine("witness-prefix "+result.ToString()+"; quarantine retained");
+                    return result==WitnessPrefixResult.RetainedPrefixReconciled?0:1;
+                }
                 case "witness-register":
                 {
                     if(!once) throw new InvalidOperationException("Explicit witness registration required.");

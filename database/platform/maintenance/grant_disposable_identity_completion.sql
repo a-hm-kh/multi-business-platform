@@ -80,7 +80,8 @@ GRANT EXECUTE ON FUNCTION control.read_provider_journal_checkpoint(text),
  control.mirror_provider_journal_entry(text,uuid,bigint,uuid,uuid,text,text,timestamptz),
  control.observe_provider_journal_head(text,uuid,bigint,uuid),control.record_journal_continuity_fault(text)
  TO platform_journal_mirror_runtime;
-GRANT EXECUTE ON FUNCTION control.provider_journal_access_ready(text,uuid,bigint,uuid)
+GRANT EXECUTE ON FUNCTION control.provider_journal_access_ready(text,uuid,bigint,uuid),
+ control.read_provider_journal_checkpoint(text)
  TO platform_journal_access_runtime;
 GRANT EXECUTE ON FUNCTION control.register_provider_journal(text,uuid) TO platform_journal_bootstrap_runtime;
 GRANT EXECUTE ON FUNCTION control.read_journal_review_state(text) TO platform_journal_review_runtime,platform_journal_release_runtime;
