@@ -13,7 +13,8 @@ internal enum JournalCycle { Current, Backlog, Quarantined, Unavailable }
 internal sealed class ProviderSecurityJournal
 {
     private readonly string source,control,issuer,realm;
-    internal ProviderSecurityJournal(string sourceConnection,string controlConnection,string authority,bool readOnly=false)
+    private readonly IndependentSecurityWitness witness;
+    internal ProviderSecurityJournal(string sourceConnection,string controlConnection,string authority,string witnessConnection,bool readOnly=false)
     {
         if(!Uri.TryCreate(authority,UriKind.Absolute,out var uri) || uri.Scheme!="http" || uri.Host!="127.0.0.1" ||
            uri.AbsolutePath is not ("/realms/business" or "/realms/platform-admin") ||
@@ -22,6 +23,7 @@ internal sealed class ProviderSecurityJournal
         issuer=authority;realm=uri.AbsolutePath.Split('/')[2];
         source=Validate(sourceConnection,"platform_identity","platform_identity_journal_reader");
         control=Validate(controlConnection,"platform_control",readOnly?"platform_journal_access_runtime":"platform_journal_mirror_runtime");
+        witness=new IndependentSecurityWitness(witnessConnection,issuer,readOnly?"platform_witness_reader":"platform_witness_mirror");
     }
 
     internal static string Validate(string value,string database,string user)
@@ -147,6 +149,11 @@ internal sealed class ProviderSecurityJournal
             await using var dest=new NpgsqlConnection(control);
             await dest.OpenAsync(limit.Token);
             var prior=await CheckpointAsync(dest,limit.Token);
+            var retained=await witness.ReadAsync(limit.Token);
+            // A mismatch may be an interrupted cross-database commit or a
+            // restore. Never assume which: durable quarantine is required.
+            if(prior is null || retained is null || !retained.Matches(prior))
+                return await FaultAsync();
             await using var db=new NpgsqlConnection(source);
             await db.OpenAsync(limit.Token);
             await using var tx=await db.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead,limit.Token);
@@ -167,8 +174,13 @@ internal sealed class ProviderSecurityJournal
                 return await FaultAsync();
             await tx.CommitAsync(limit.Token);
             foreach(var e in entries)
+            {
+                if(!await witness.RetainAsync(head.Epoch,e,limit.Token)) return await FaultAsync();
                 if(!await WriteAsync(dest,head,e,limit.Token)) return await FaultAsync();
+            }
             if(seq<head.Head) return JournalCycle.Backlog;
+            if(await witness.ReadAsync(limit.Token) is not { } current || !current.Matches(head))
+                return await FaultAsync();
             return await MatchAsync(dest,head,true,limit.Token)?JournalCycle.Current:JournalCycle.Backlog;
         }
         catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
@@ -192,7 +204,10 @@ internal sealed class ProviderSecurityJournal
             await tx.CommitAsync(limit.Token);
             await using var dest=new NpgsqlConnection(control);
             await dest.OpenAsync(limit.Token);
-            return await MatchAsync(dest,head,false,limit.Token);
+            if(await witness.ReadAsync(limit.Token) is not { } retained || !retained.Matches(head)) return false;
+            if(!await MatchAsync(dest,head,false,limit.Token)) return false;
+            // Recheck the independent fence after the local eligibility read.
+            return await witness.ReadAsync(limit.Token) is { } final && final.Matches(head);
         }
         catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
         {return false;}

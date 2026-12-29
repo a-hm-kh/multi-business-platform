@@ -10,12 +10,15 @@ namespace Platform.Api.Modules.Identity;
 // It cannot authorize release of lost or unverifiable history.
 internal static class JournalReviewCommand
 {
-    internal static async Task<int> RunAsync(string kind,string configuration,string source,string access,string issuer,
+    internal static async Task<int> RunAsync(string kind,string configuration,string source,string access,string issuer,string witnessConnection,
         Func<string,string> required,CancellationToken ct)
     {
-        var reader=new ProviderSecurityJournal(source,access,issuer,readOnly:true);
+        var reader=new ProviderSecurityJournal(source,access,issuer,witnessConnection,readOnly:true);
         var head=await reader.ReadLiveHeadAsync(ct);
         if(head is null) return 1;
+        var witness=new IndependentSecurityWitness(witnessConnection,issuer,"platform_witness_reader");
+        var retained=await witness.ReadAsync(ct);
+        if(retained is null || retained.Fenced || retained.Epoch!=head.Epoch || retained.Head>head.Head) return 1;
         string role=kind switch
         {
             "journal-register"=>"platform_journal_bootstrap_runtime",
@@ -28,6 +31,7 @@ internal static class JournalReviewCommand
         await db.OpenAsync(ct);
         if(kind=="journal-register")
         {
+            if(retained.Head!=0 || retained.Anchor!=Guid.Empty) return 1;
             // Start the mirror immediately after this explicit registration;
             // it does not clear the bootstrap quarantine.
             await using var register=new NpgsqlCommand("SELECT control.register_provider_journal(@iss,@epoch)",db);
@@ -35,6 +39,7 @@ internal static class JournalReviewCommand
             register.Parameters.AddWithValue("epoch",NpgsqlDbType.Uuid,head.Epoch);
             return await register.ExecuteScalarAsync(ct) is true?0:1;
         }
+        if(!retained.Matches(head)) return 1;
         if(!Guid.TryParseExact(required("REVIEW_ID"),"D",out var review) || review==Guid.Empty) return 2;
         byte[]? digest=null;
         try
@@ -56,7 +61,7 @@ internal static class JournalReviewCommand
             // Re-read the live provider just before submitting the review.
             // A concurrent mutation after this point is still blocked by
             // the host's per-request live source and checkpoint comparison.
-            if(await reader.ReadLiveHeadAsync(ct)!=head) return 1;
+            if(await reader.ReadLiveHeadAsync(ct)!=head || await witness.ReadAsync(ct) is not { } current || !current.Matches(head)) return 1;
             await using var cmd=new NpgsqlCommand(kind=="journal-propose-release"
                 ?"SELECT control.propose_provider_journal_release(@review,@incident,@iss,@epoch,@head,@anchor,@digest)"
                 :"SELECT control.release_reviewed_provider_journal(@review,@iss,@epoch,@head,@anchor,@digest)",db);

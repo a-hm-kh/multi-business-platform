@@ -74,8 +74,9 @@ internal static class IdentityWorkflowHost
 
             var journalSource=Required("JOURNAL_SOURCE_CONNECTION");
             var journalAccess=Required("JOURNAL_ACCESS_CONNECTION");
-            var businessJournal=new ProviderSecurityJournal(journalSource,journalAccess,business,readOnly:true);
-            var adminJournal=new ProviderSecurityJournal(journalSource,journalAccess,central,readOnly:true);
+            var journalWitness=Required("JOURNAL_WITNESS_CONNECTION");
+            var businessJournal=new ProviderSecurityJournal(journalSource,journalAccess,business,journalWitness,readOnly:true);
+            var adminJournal=new ProviderSecurityJournal(journalSource,journalAccess,central,journalWitness,readOnly:true);
 
             var builder=WebApplication.CreateBuilder(new WebApplicationOptions{Args=[],EnvironmentName="Development"});
             // Discard external URL/endpoint/logging configuration. Fixed loopback

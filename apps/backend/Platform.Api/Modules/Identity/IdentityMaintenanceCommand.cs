@@ -115,7 +115,7 @@ internal static class IdentityMaintenanceCommand
                 {
                     using var provider = new ProviderRecoveryDispatcher(Required("AUTHORITY"), Required("PROVIDER_SECRET"));
                     var worker = new IdentityRecoveryDispatchWorker(connection, provider);
-                    var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),Required("JOURNAL_ACCESS_CONNECTION"),provider.Authority,readOnly:true);
+                    var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),Required("JOURNAL_ACCESS_CONNECTION"),provider.Authority,Required("JOURNAL_WITNESS_CONNECTION"),readOnly:true);
                     return await Execute(async ct =>
                     {
                         if(!await journal.AccessReadyAsync(ct)) return MaintenanceStep.Pending;
@@ -143,19 +143,40 @@ internal static class IdentityMaintenanceCommand
                     Console.WriteLine(accepted?"owner-provider-mfa observed":"owner-provider-mfa pending");
                     return accepted?0:1;
                 }
+                case "witness-register":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit witness registration required.");
+                    var authority=Required("AUTHORITY");
+                    var reader=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),Required("JOURNAL_ACCESS_CONNECTION"),
+                        authority,Required("JOURNAL_WITNESS_CONNECTION"),readOnly:true);
+                    var head=await reader.ReadLiveHeadAsync(stop.Token);
+                    if(head is null || head.Head!=0 || head.Anchor!=Guid.Empty) return 1;
+                    var witness=new IndependentSecurityWitness(connection,authority,"platform_witness_bootstrap");
+                    var registered=await witness.RegisterAsync(head.Epoch,stop.Token);
+                    Console.WriteLine(registered?"witness registration recorded":"witness registration denied");
+                    return registered?0:1;
+                }
+                case "witness-fence":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit witness restore fence required.");
+                    var witness=new IndependentSecurityWitness(connection,Required("AUTHORITY"),"platform_witness_incident");
+                    var recorded=await witness.FenceAsync(Guid.Parse(Required("INCIDENT_ID")),Required("FENCE_REASON"),stop.Token);
+                    Console.WriteLine(recorded?"independent restore fence recorded":"independent restore fence denied");
+                    return recorded?0:1;
+                }
                 case "journal-register":
                 case "journal-propose-release":
                 case "journal-release":
                 {
                     if(!once) throw new InvalidOperationException("Explicit journal operator invocation required.");
                     var result=await JournalReviewCommand.RunAsync(kind,connection,Required("JOURNAL_SOURCE_CONNECTION"),
-                        Required("JOURNAL_ACCESS_CONNECTION"),Required("AUTHORITY"),Required,stop.Token);
+                        Required("JOURNAL_ACCESS_CONNECTION"),Required("AUTHORITY"),Required("JOURNAL_WITNESS_CONNECTION"),Required,stop.Token);
                     Console.WriteLine(result==0?"journal operator operation recorded":"journal operator operation denied");
                     return result;
                 }
                 case "provider-security-journal":
                 {
-                    var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),connection,Required("AUTHORITY"));
+                    var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),connection,Required("AUTHORITY"),Required("JOURNAL_WITNESS_CONNECTION"));
                     do
                     {
                         var cycle=await journal.RunOnceAsync(stop.Token);
