@@ -9,6 +9,9 @@
 - Major commercial, financial, accounting, legal, hosting, security architecture or paid-service decisions still require founder approval as applicable. Professional reviews, real hardware testing and production release approval remain mandatory.
 - For scheduling, target one usable vertical slice at a time; at two hours/day prioritize accepted functionality over PR count. Estimates are planning ranges, not dates or guarantees.
 
+## Delivery cadence approved 28 December 2026
+The founder approved functional-package implementation, grouped code and regression tests, explicit stopping criteria and requirement-based progress rather than repeated micro-increments. Use [Phase 1B acceptance ledger](docs/PHASE_1B_ACCEPTANCE.md) as the controlling closure checklist for the current branch. Do not add optional refinements after a package meets its mandatory exit conditions; do not defer a security prerequisite to manufacture completion. Keep full production release and integrated tenant/restore gates at their approved milestones. No change to approved architecture, product requirements or phase dependencies.
+
 ## Revised execution sequence
 
 | Milestone | Work and exit gate | Status |
@@ -47,7 +50,7 @@ PR #38 is the last verified code increment: merge ea514f2b27ae3858c45ce49995be10
 - Actual long-running employee operation, native client security, owner/admin MFA, no hidden idle logout, and financial-shift continuity remain acceptance gates. A simulated elapsed-time test is not a 24-hour operational test.
 
 ## Non-negotiable approved constraints
-Centralized online-only modular monolith; .NET/PostgreSQL and physically separate database per organization; organization-scoped individual identities with no shared accounts or cross-org linking; backend authorization and owner-controlled branch creation; five-minute access tokens, secure refresh, open-ended ordinary employee sessions under DEC-026 (no mandatory clock/idle cutoff), immediate revocation/suspension, mandatory owner/admin MFA; audited recovery and notification; DEC-027 retention unchanged; double-entry accounting, Arabic/English, all five templates, all three commercial models, Windows customer/admin, unified mobile, QR and e-commerce; no paid dependency or commercial deployment without applicable approval.
+Centralized online-only modular monolith; .NET/PostgreSQL and physically separate database per organization; organization-scoped individual identities with no shared accounts or cross-org linking; backend authorization and owner-controlled branch creation; five-minute access tokens, secure automatic rotating refresh with reuse detection, unified 12-hour absolute original-authentication session cap for every account under DEC-028, no idle logout, immediate revocation/suspension, mandatory owner/admin MFA; audited recovery and notification; DEC-027 retention unchanged; double-entry accounting, Arabic/English, all five templates, all three commercial models, Windows customer/admin, unified mobile, QR and e-commerce; no paid dependency or commercial deployment without applicable approval.
 
 ## Historical roadmap (preserved verbatim)
 
@@ -66,7 +69,8 @@ Centralized online-only modular monolith; .NET/PostgreSQL and physically separat
 Dependencies: core before shared operations; accounting/inventory before template sales; public API security before QR/storefront; hardware gate before final desktop commitment. Tests, localization and documentation continuous. No delivery dates committed.
 
 ## Current milestone
-Phase 1A passed. Phase 1B ongoing; Keycloak and internal session foundations verified through PR #26. DEC-020–025 approved; implement one organization per account, atomic suspension, 5-minute access token, open-ended ordinary employee operational sessions under DEC-026, no idle or fixed-clock logout, multiple devices, audited recovery and mandatory admin/owner MFA. Verify independent accounts and tenant isolation before operational access. Continue enrollment, provider/session writer, recovery, MFA, client flows, provisioning, branch and permission gates. Phase 1 as a whole remains open. No later scope has been removed.
+**21 December 2026: DEC-028 supersedes all earlier differing session durations; the historical milestone and CI evidence below do not change the new requirement.**
+Phase 1A passed. Phase 1B ongoing; Keycloak and internal session foundations verified through PR #26. DEC-020–025 approved; implement one organization per account, atomic suspension, 5-minute access token, uniform 12-hour absolute authentication deadline under DEC-028, no idle logout, no fixed business shift hours, multiple devices, audited recovery and mandatory admin/owner MFA. Verify independent accounts and tenant isolation before operational access. Continue enrollment, provider/session writer, recovery, MFA, client flows, provisioning, branch and permission gates. Phase 1 as a whole remains open. No later scope has been removed.
 
 Current correction: PR #13 closed unmerged; PR #14 verified open-ended internal sessions under DEC-026. PR #15 verified actual provider renewal/expiry/logout boundaries; PR #16 verified signed logout notification validation; PR #17 verified actual backchannel delivery; PR #18 verified durable replay receipts and targeted revocation; PR #19 adds verified event-to-database integration and concurrent tests. Complete provider renewal, verified logout delivery, secure client and privileged policy, then test continuous overnight operation and multiple shifts as applicable before production acceptance.
 

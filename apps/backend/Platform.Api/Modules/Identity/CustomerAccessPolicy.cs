@@ -36,9 +36,11 @@ public static class CustomerAccessPolicy
         if (!account.IsActive || !organization.IsActive || !membership.IsActive ||
             session.Audience != SessionAudience.Customer || session.RevokedAt.HasValue)
             return false;
-        // No implicit idle or duration limit. Explicit finite deadlines still fail closed.
-        if (session.IssuedAt > now || (session.ExpiresAt is { } deadline &&
-            (deadline <= now || deadline <= session.IssuedAt)))
+        // DEC-028: no idle deadline; a finite, non-extending absolute deadline is mandatory.
+        // The resolver and database additionally bind it to the original signed auth_time.
+        if (session.IssuedAt > now || session.ExpiresAt is not { } deadline ||
+            deadline <= now || deadline <= session.IssuedAt ||
+            deadline - session.IssuedAt > TimeSpan.FromHours(12))
             return false;
 
         // A request selector is never authoritative. Every identity and organization

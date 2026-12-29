@@ -25,7 +25,7 @@ BEGIN
  INSERT INTO control.external_identities(issuer,subject,account_id,is_active) VALUES(iss,'actor',actor,true);
  INSERT INTO control.enrollment_approver_grants(account_id,organization_id) VALUES(actor,org);
  INSERT INTO control.enrollment_activator_grants(account_id,organization_id) VALUES(actor,org);
- v_session:=control.issue_customer_session(iss,'actor','device',org);
+ v_session:=control.issue_customer_session(iss,'actor','device',org, date_trunc('second',transaction_timestamp()));
  IF v_session IS NULL THEN RAISE EXCEPTION 'Missing fixture actor session'; END IF;
  nonce:=control.reserve_provider_enrollment(req,org,iss,'actor','device');
  pending_nonce:=control.reserve_provider_enrollment(pending_req,org,iss,'actor','device');
@@ -85,7 +85,7 @@ BEGIN
  AND t.expires_at<=r.expires_at AND t.claimed_at=original_claim
  AND t.issued_session_id=v_session AND t.claimed_session_id=v_session)
  OR control.activate_customer_enrollment(req,org,iss,'actor','device')
- OR control.issue_customer_session(iss,v_subject::text,'target-device',org) IS NOT NULL
+ OR control.issue_customer_session(iss,v_subject::text,'target-device',org, date_trunc('second',transaction_timestamp())) IS NOT NULL
  OR EXISTS(SELECT 1 FROM control.identity_accounts WHERE id=v_account AND is_active)
  THEN RAISE EXCEPTION 'Credential setup evidence or inactive boundary failed'; END IF;
  UPDATE control.identity_accounts SET is_active=false WHERE id=actor;

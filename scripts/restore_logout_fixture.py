@@ -5,18 +5,18 @@ to reopen a restored database. No raw tokens are copied to the restore test.
 """
 import json
 
-def quarantined_restore(run, sql, issuer, subject, sid, organization, session):
+def quarantined_restore(run, sql, issuer, subject, sid, organization, session, auth):
     # All commands run inside the uniquely named disposable control Compose stack.
     # An unrelated device remains active to detect accidental broad revocation.
     other = sql("""SELECT control.issue_customer_session(
- :'issuer', :'subject', :'sid' || '-restore-other', :'org')::text;""")
+ :'issuer', :'subject', :'sid' || '-restore-other', :'org',to_timestamp(:'auth'::double precision))::text;""")
     if not other:
         raise RuntimeError('Restore fixture second session issuance failed')
 
     # Another independent account in the second organization, with two devices.
     # A third device of the original account exercises targeted admin revocation.
     admin_session = sql("""SELECT control.issue_customer_session(
- :'issuer', :'subject', :'sid' || '-restore-admin', :'org')::text;""")
+ :'issuer', :'subject', :'sid' || '-restore-admin', :'org',to_timestamp(:'auth'::double precision))::text;""")
     suspended_account = sql("""BEGIN;
 INSERT INTO control.identity_accounts(id,is_active)
 VALUES (gen_random_uuid(),true) RETURNING id AS suspend_id \\gset
@@ -28,7 +28,7 @@ SELECT :'suspend_id';
 COMMIT;""")
     suspension_org = sql("SELECT :'other_org';")
     suspension_sessions = sql("""SELECT control.issue_customer_session(
- :'issuer', :'subject' || '-restore-suspension', :'sid' || '-suspend-' || n, :'other_org')::text
+ :'issuer', :'subject' || '-restore-suspension', :'sid' || '-suspend-' || n, :'other_org',to_timestamp(:'auth'::double precision))::text
 FROM generate_series(1,2) n;""").splitlines()
     if not admin_session or not suspended_account or len(suspension_sessions) != 2 or not all(suspension_sessions):
         raise RuntimeError('Restore account denial fixture issuance failed')
@@ -41,7 +41,7 @@ FROM generate_series(1,2) n;""").splitlines()
                    '-v', 'sid=' + sid, '-v', 'org=' + organization, '-v', 'session=' + session,
                    '-v', 'other=' + other, '-v', 'admin_session=' + admin_session,
                    '-v', 'suspended_account=' + suspended_account,
-                   '-v', 'suspension_org=' + suspension_org, *values, input_text=statement)
+                   '-v', 'suspension_org=' + suspension_org, '-v', 'auth=' + str(auth), *values, input_text=statement)
 
     run('exec', '-T', 'postgres', 'sh', '-ec',
         'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -h 127.0.0.1 '
@@ -110,8 +110,8 @@ SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid',:'jti');
 SELECT control.apply_provider_logout_event(:'issuer',:'subject',:'sid',:'jti');
 RESET ROLE;
 SET ROLE platform_session_writer;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid',:'org') IS NULL;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org')=:'other'::uuid;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid',:'org',to_timestamp(:'auth'::double precision)) IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-other',:'org',to_timestamp(:'auth'::double precision))=:'other'::uuid;
 RESET ROLE;""", '-v', 'jti=' + event[3])
         if replayed.splitlines() != ['t', 't', 't', 't']:
             raise RuntimeError('Restore reconciliation or reissue isolation failed')
@@ -233,9 +233,9 @@ COMMIT;""", '-v', 'evidence=' + json.dumps(evidence, separators=(',', ':')))
         if after != '1|1|1|1|2|1|4':
             raise RuntimeError('Restored admin/suspension denial or audit mismatch')
         denied = restored("""SET ROLE platform_session_writer;
-SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-admin',:'org') IS NULL;
+SELECT control.issue_customer_session(:'issuer',:'subject',:'sid' || '-restore-admin',:'org',to_timestamp(:'auth'::double precision)) IS NULL;
 SELECT control.issue_customer_session(:'issuer',:'subject' || '-restore-suspension',:'sid' || '-new', 
- :'suspension_org') IS NULL;
+ :'suspension_org',to_timestamp(:'auth'::double precision)) IS NULL;
 RESET ROLE;""")
         if denied.splitlines() != ['t','t']:
             raise RuntimeError('Restored revoked or suspended account could be issued a session')

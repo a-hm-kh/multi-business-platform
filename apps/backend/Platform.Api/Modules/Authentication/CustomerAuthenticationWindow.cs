@@ -7,6 +7,11 @@ namespace Platform.Api.Modules.Authentication;
 public static class CustomerAuthenticationWindow
 {
     public static readonly TimeSpan MaximumToken = TimeSpan.FromMinutes(5);
+    // DEC-028: same absolute window for all account classes; no idle clock.
+    public static readonly TimeSpan MaximumSession = TimeSpan.FromHours(12);
+
+    public static bool AllowsSession(DateTimeOffset authenticatedAt, DateTimeOffset now) =>
+        authenticatedAt > DateTimeOffset.UnixEpoch && authenticatedAt <= now && now - authenticatedAt < MaximumSession;
 
     internal static bool TryReadInstant(ClaimsPrincipal principal, string name, out DateTimeOffset instant)
     {
@@ -21,7 +26,7 @@ public static class CustomerAuthenticationWindow
 
     public static bool AllowsToken(DateTimeOffset authenticatedAt, DateTimeOffset issuedAt,
         DateTimeOffset expiresAt, DateTimeOffset now)
-        => authenticatedAt > DateTimeOffset.UnixEpoch && authenticatedAt <= issuedAt &&
+        => AllowsSession(authenticatedAt, now) && authenticatedAt <= issuedAt &&
            issuedAt <= now && expiresAt > now && expiresAt > issuedAt &&
            expiresAt - issuedAt <= MaximumToken;
 }

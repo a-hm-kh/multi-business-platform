@@ -30,9 +30,22 @@ internal sealed class ControlDbContext : DbContext
 
     public DbSet<CustomerSessionBindingRecord> CustomerSessionBindings => Set<CustomerSessionBindingRecord>();
 
+    public DbSet<ProviderEventDenialRecord> ProviderEventDenials => Set<ProviderEventDenialRecord>();
+    public DbSet<OwnerProviderMfaEligibilityRecord> OwnerProviderMfaEligibility => Set<OwnerProviderMfaEligibilityRecord>();
+
     protected override void OnModelCreating(ModelBuilder model)
     {
         model.HasDefaultSchema("control");
+        var ownerPolicy = model.Entity<OwnerProviderMfaEligibilityRecord>();
+        ownerPolicy.HasNoKey().ToView("owner_provider_mfa_eligibility");
+        ownerPolicy.Property(x => x.AccountId).HasColumnName("account_id");
+        ownerPolicy.Property(x => x.Issuer).HasColumnName("issuer");
+        ownerPolicy.Property(x => x.Subject).HasColumnName("subject");
+        ownerPolicy.Property(x => x.DesignationAt).HasColumnName("designation_at");
+        ownerPolicy.Property(x => x.ObservedAt).HasColumnName("observed_at");
+        var denials = model.Entity<ProviderEventDenialRecord>();
+        denials.HasNoKey().ToView("active_provider_event_denials");
+        denials.Property(x => x.Issuer).HasColumnName("issuer");
         var migrations = model.Entity<SchemaMigration>();
         migrations.ToTable("schema_migrations").HasKey(x => x.Version);
         migrations.Property(x => x.Version).HasColumnName("version").ValueGeneratedNever();
@@ -71,6 +84,8 @@ internal sealed class ControlDbContext : DbContext
         accounts.ToTable("identity_accounts").HasKey(x => x.Id);
         accounts.Property(x => x.Id).HasColumnName("id").ValueGeneratedNever();
         accounts.Property(x => x.OrganizationId).HasColumnName("organization_id");
+        accounts.Property(x => x.OwnerMfaRequiredSince).HasColumnName("owner_mfa_required_since");
+        accounts.Property(x => x.CredentialReauthenticateAfter).HasColumnName("credential_reauthenticate_after");
         accounts.Property(x => x.IsActive).HasColumnName("is_active");
         accounts.Property(x => x.CreatedAt).HasColumnName("created_at");
 
@@ -92,6 +107,8 @@ internal sealed class ControlDbContext : DbContext
         sessions.Property(x => x.AccountId).HasColumnName("account_id");
         sessions.Property(x => x.OrganizationId).HasColumnName("organization_id");
         sessions.Property(x => x.IssuedAt).HasColumnName("issued_at");
+        sessions.Property(x => x.AuthenticatedAt).HasColumnName("authenticated_at");
+        sessions.Property(x => x.OwnerMfaVerified).HasColumnName("owner_mfa_verified");
         sessions.Property(x => x.ExpiresAt).HasColumnName("expires_at");
         sessions.Property(x => x.RevokedAt).HasColumnName("revoked_at");
         sessions.HasOne<OrganizationMembershipRecord>().WithMany()

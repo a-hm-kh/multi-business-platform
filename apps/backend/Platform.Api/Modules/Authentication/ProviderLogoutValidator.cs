@@ -12,13 +12,21 @@ internal static class ProviderLogoutValidator
 {
     internal const string EventName = "http://schemas.openid.net/event/backchannel-logout";
 
-    internal static async Task<VerifiedProviderLogout?> ValidateAsync(
+    internal static Task<VerifiedProviderLogout?> ValidateAsync(
         string? token, string trustedIssuer, IEnumerable<SecurityKey> trustedKeys, TimeProvider clock)
+        => ValidateCoreAsync(token, trustedIssuer, trustedKeys, clock, false);
+
+    internal static Task<VerifiedProviderLogout?> ValidateAdministratorAsync(
+        string? token, string trustedIssuer, IEnumerable<SecurityKey> trustedKeys, TimeProvider clock)
+        => ValidateCoreAsync(token, trustedIssuer, trustedKeys, clock, true);
+
+    private static async Task<VerifiedProviderLogout?> ValidateCoreAsync(
+        string? token, string trustedIssuer, IEnumerable<SecurityKey> trustedKeys, TimeProvider clock, bool administrator)
     {
         if (string.IsNullOrWhiteSpace(token) || token.Length > 16384 ||
             !Uri.TryCreate(trustedIssuer, UriKind.Absolute, out var uri) ||
             uri.Scheme != Uri.UriSchemeHttp || !uri.IsLoopback ||
-            uri.AbsolutePath != "/realms/business" || uri.UserInfo.Length != 0 ||
+            uri.AbsolutePath != (administrator ? "/realms/platform-admin" : "/realms/business") || uri.UserInfo.Length != 0 ||
             uri.Query.Length != 0 || uri.Fragment.Length != 0 || trustedIssuer.EndsWith('/'))
             return null;
 
@@ -32,7 +40,7 @@ internal static class ProviderLogoutValidator
                     ? issuer : throw new SecurityTokenInvalidIssuerException("Unexpected issuer."),
             ValidateAudience = true,
             RequireAudience = true,
-            ValidAudience = CustomerBearerAuthentication.NativeClient,
+            ValidAudience = administrator ? PlatformAdministratorAuthentication.NativeClient : CustomerBearerAuthentication.NativeClient,
             IgnoreTrailingSlashWhenValidatingAudience = false,
             RequireSignedTokens = true,
             ValidateIssuerSigningKey = true,

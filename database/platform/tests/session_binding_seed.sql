@@ -21,13 +21,14 @@ INSERT INTO control.external_identities(issuer,subject,account_id,is_active)
 SELECT CASE WHEN i=10 THEN 'https://other.invalid/business' ELSE 'https://fixture.invalid/business' END,
        'Subject-' || CASE WHEN i=10 THEN 1 ELSE i END,
        ('00000000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid, i<>3 FROM generate_series(1,10) i;
-INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,revoked_at)
+INSERT INTO control.customer_sessions(id,account_id,organization_id,issued_at,expires_at,revoked_at,authenticated_at)
 SELECT ('20000000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid,
        ('00000000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid,
        ('10000000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid,
-       CASE WHEN i=8 THEN now()+interval '1 hour' WHEN i=1 THEN now()-interval '72 hours' ELSE now()-interval '2 hours' END,
-       CASE WHEN i=6 THEN now()-interval '1 hour' WHEN i=1 THEN NULL ELSE now()+interval '3 hours' END,
-       CASE WHEN i=7 THEN now()-interval '1 minute' ELSE NULL END
+       CASE WHEN i=8 THEN now()+interval '1 hour' ELSE date_trunc('second',now()-interval '2 hours') END,
+       CASE WHEN i=6 THEN now()-interval '1 hour' ELSE now()+interval '3 hours' END,
+       CASE WHEN i=7 THEN now()-interval '1 minute' ELSE NULL END,
+       date_trunc('second',now()-interval '2 hours')
 FROM generate_series(1,10) i;
 INSERT INTO control.customer_session_bindings(issuer,subject,provider_session_id,account_id,session_id)
 SELECT CASE WHEN i=10 THEN 'https://other.invalid/business' ELSE 'https://fixture.invalid/business' END,

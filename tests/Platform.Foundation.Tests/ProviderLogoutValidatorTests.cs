@@ -18,7 +18,7 @@ public sealed class ProviderLogoutValidatorTests : IDisposable
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private string Token(string variation)
+    private string Token(string variation, bool administrator = false)
     {
         var claims = new Dictionary<string, object>
         {
@@ -52,9 +52,12 @@ public sealed class ProviderLogoutValidatorTests : IDisposable
         var key = new RsaSecurityKey(variation == "wrong-key" ? other : signer) { KeyId = "fixture" };
         return new JsonWebTokenHandler { SetDefaultTimesOnTokenCreation = false }.CreateToken(new SecurityTokenDescriptor
         {
-            Issuer = variation == "wrong-issuer" ? Issuer.Replace("business", "platform-admin") : Issuer,
+            Issuer = administrator ? Issuer.Replace("business", "platform-admin") :
+                variation == "wrong-issuer" ? Issuer.Replace("business", "platform-admin") : Issuer,
             Audience = variation == "wrong-audience" ? CustomerBearerAuthentication.Audience :
-                variation == "audience-slash" ? CustomerBearerAuthentication.NativeClient + "/" : CustomerBearerAuthentication.NativeClient,
+                variation == "audience-slash" ? CustomerBearerAuthentication.NativeClient + "/" :
+                variation == "business-audience" ? CustomerBearerAuthentication.NativeClient :
+                administrator ? PlatformAdministratorAuthentication.NativeClient : CustomerBearerAuthentication.NativeClient,
             Claims = claims,
             IssuedAt = variation switch
             {
@@ -127,6 +130,25 @@ public sealed class ProviderLogoutValidatorTests : IDisposable
         Assert.Null(await Validate(new string('x', 16385)));
         Assert.Null(await Validate(Token("valid"), "http://example.invalid/realms/business"));
         Assert.Null(await Validate(Token("valid"), Issuer.Replace("business", "platform-admin")));
+    }
+
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("business-audience", false)]
+    [InlineData("wrong-audience", false)]
+    [InlineData("wrong-key", false)]
+    [InlineData("old-iat", false)]
+    [InlineData("nonce", false)]
+    [InlineData("no-sid", false)]
+    public async Task AdministrativeLogoutRequiresSeparateRealmAndNativeAudience(string variation, bool accepted)
+    {
+        var admin = Issuer.Replace("business", "platform-admin");
+        var keys = new[] { new RsaSecurityKey(signer) { KeyId = "fixture" } };
+        var token = Token(variation, administrator: true);
+        var verified = await ProviderLogoutValidator.ValidateAdministratorAsync(token, admin, keys, new FixedClock());
+        Assert.Equal(accepted, verified is not null);
+        Assert.Null(await Validate(token));
+        Assert.Null(await ProviderLogoutValidator.ValidateAdministratorAsync(Token("valid"), Issuer, keys, new FixedClock()));
     }
 
     public void Dispose()

@@ -2,12 +2,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 import subprocess
+import time
 import uuid
 
 def verify_logout_barrier(root):
     account, org = str(uuid.uuid4()), str(uuid.uuid4())
     issuer = 'https://logout-fixture.invalid'
     subject = 'fixture-' + uuid.uuid4().hex
+    auth = int(time.time())
     # Values interpolated below are internally generated UUIDs and fixed strings only.
     def sql(statement):
         result = subprocess.run(
@@ -26,7 +28,7 @@ def verify_logout_barrier(root):
         return sql('BEGIN; SET LOCAL ROLE platform_session_writer; SELECT '+expression+'; COMMIT;')
 
     def issue(sid):
-        return call(f"control.issue_customer_session('{issuer}','{subject}','{sid}','{org}')")
+        return call(f"control.issue_customer_session('{issuer}','{subject}','{sid}','{org}',to_timestamp({auth}))")
 
     def logout(sid):
         return call(f"control.record_provider_logout('{issuer}','{subject}','{sid}')")

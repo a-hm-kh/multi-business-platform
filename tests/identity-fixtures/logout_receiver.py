@@ -2,7 +2,7 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
 
-pending = []
+pending = {'/backchannel': [], '/admin-backchannel': []}
 
 
 class Receiver(BaseHTTPRequestHandler):
@@ -18,12 +18,12 @@ class Receiver(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_POST(self):
-        if self.path != '/backchannel' or self.headers.get_content_type() != 'application/x-www-form-urlencoded':
+        if self.path not in pending or self.headers.get_content_type() != 'application/x-www-form-urlencoded':
             self.reply(400)
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= 32768 or len(pending) >= 8:
+            if not 0 < length <= 32768 or len(pending[self.path]) >= 8:
                 self.reply(400)
                 return
             fields = parse_qs(self.rfile.read(length).decode('ascii'), strict_parsing=True)
@@ -31,7 +31,7 @@ class Receiver(BaseHTTPRequestHandler):
             if len(tokens) != 1 or not 0 < len(tokens[0]) <= 16384:
                 self.reply(400)
                 return
-            pending.append(tokens[0].encode('ascii'))
+            pending[self.path].append(tokens[0].encode('ascii'))
             self.reply(200)
         except (ValueError, UnicodeError):
             self.reply(400)
@@ -39,8 +39,10 @@ class Receiver(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/ready':
             self.reply(200, b'ready')
-        elif self.path == '/take' and pending:
-            self.reply(200, pending.pop(0))
+        elif self.path == '/take' and pending['/backchannel']:
+            self.reply(200, pending['/backchannel'].pop(0))
+        elif self.path == '/admin-take' and pending['/admin-backchannel']:
+            self.reply(200, pending['/admin-backchannel'].pop(0))
         else:
             self.reply(404)
 

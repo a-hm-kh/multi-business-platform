@@ -35,23 +35,42 @@ BEGIN
   RAISE EXCEPTION 'Provider identity shared across organizations';
  EXCEPTION WHEN unique_violation THEN NULL;
  END;
- s1 := control.issue_customer_session(iss,'person-A','device1',oa);
- s2 := control.issue_customer_session(iss,'person-A','device2',oa);
- s3 := control.issue_customer_session(iss,'person-B','device1',ob);
+ s1 := control.issue_customer_session(iss,'person-A','device1',oa, date_trunc('second',transaction_timestamp()));
+ s2 := control.issue_customer_session(iss,'person-A','device2',oa, date_trunc('second',transaction_timestamp()));
+ s3 := control.issue_customer_session(iss,'person-B','device1',ob, date_trunc('second',transaction_timestamp()));
  IF s1 IS NULL OR s2 IS NULL OR s3 IS NULL OR s1=s2 OR s1=s3 THEN RAISE EXCEPTION 'Independent/device issuance failed'; END IF;
- IF control.issue_customer_session(iss,'person-A','device3',ob) IS NOT NULL OR
-    control.issue_customer_session(iss,'person-B','device3',oa) IS NOT NULL THEN
+ IF control.issue_customer_session(iss,'person-A','device3',ob, date_trunc('second',transaction_timestamp())) IS NOT NULL OR
+    control.issue_customer_session(iss,'person-B','device3',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL THEN
   RAISE EXCEPTION 'Cross-organization issuance accepted';
  END IF;
- IF EXISTS (SELECT 1 FROM control.customer_sessions WHERE id IN (s1,s2,s3) AND expires_at IS NOT NULL) THEN
-  RAISE EXCEPTION 'New operational session unexpectedly has a fixed deadline';
+ IF EXISTS (SELECT 1 FROM control.customer_sessions WHERE id IN (s1,s2,s3)
+ AND (authenticated_at IS DISTINCT FROM date_trunc('second',transaction_timestamp()) OR expires_at IS DISTINCT FROM authenticated_at+interval '12 hours')) THEN
+  RAISE EXCEPTION 'Uniform original-authentication deadline missing';
  END IF;
- -- Simulated elapsed time; no wall-clock waiting or provider timeout claim.
- UPDATE control.customer_sessions SET issued_at=now()-interval '72 hours' WHERE id IN (s1,s2,s3);
- IF control.issue_customer_session(iss,'person-A','device1',oa) IS DISTINCT FROM s1 OR
-    control.issue_customer_session(iss,'person-B','device1',ob) IS DISTINCT FROM s3 THEN
-   RAISE EXCEPTION 'Open-ended sessions stopped after 72 hours';
+ IF control.issue_customer_session(iss,'person-A','device1',oa,date_trunc('second',transaction_timestamp())-interval '1 second') IS NOT NULL
+ OR control.issue_customer_session(iss,'person-A','expired',oa,clock_timestamp()-interval '12 hours') IS NOT NULL
+ OR control.issue_customer_session(iss,'person-A','future',oa,clock_timestamp()+interval '1 hour') IS NOT NULL THEN
+  RAISE EXCEPTION 'Changed, expired or future authentication accepted';
  END IF;
+ IF control.issue_customer_session(iss,'person-A','device1',oa,date_trunc('second',transaction_timestamp())) IS DISTINCT FROM s1
+ OR control.issue_customer_session(iss,'person-B','device1',ob,date_trunc('second',transaction_timestamp())) IS DISTINCT FROM s3 THEN
+  RAISE EXCEPTION 'Exact authenticated session retry failed';
+ END IF;
+ -- The old signature cannot create or renew any session.
+ IF control.issue_customer_session(iss,'person-A','legacy',oa) IS NOT NULL
+ OR has_function_privilege('platform_session_writer','control.issue_customer_session(text,text,text,uuid)','EXECUTE') THEN
+  RAISE EXCEPTION 'Legacy issuance bypass remains';
+ END IF;
+ BEGIN
+  UPDATE control.customer_sessions SET expires_at=expires_at+interval '1 second' WHERE id=s1;
+  RAISE EXCEPTION 'Deadline extension accepted';
+ EXCEPTION WHEN check_violation THEN NULL;
+ END;
+ BEGIN
+  UPDATE control.customer_sessions SET authenticated_at=authenticated_at+interval '1 second' WHERE id=s1;
+  RAISE EXCEPTION 'Original authentication was modified';
+ EXCEPTION WHEN check_violation THEN NULL;
+ END;
  UPDATE control.identity_accounts SET is_active=false WHERE id=a;
  IF (SELECT count(*) FROM control.customer_sessions WHERE id IN (s1,s2) AND revoked_at IS NOT NULL)<>2
  OR NOT EXISTS (SELECT 1 FROM control.customer_sessions WHERE id=s3 AND revoked_at IS NULL)
@@ -60,13 +79,13 @@ BEGIN
  OR EXISTS (SELECT 1 FROM control.account_state_audit WHERE account_id=b) THEN
   RAISE EXCEPTION 'Suspension isolation or audit failed';
  END IF;
- IF control.issue_customer_session(iss,'person-A','device4',oa) IS NOT NULL OR
-    control.issue_customer_session(iss,'person-B','device1',ob) IS DISTINCT FROM s3 THEN
+ IF control.issue_customer_session(iss,'person-A','device4',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL OR
+    control.issue_customer_session(iss,'person-B','device1',ob, date_trunc('second',transaction_timestamp())) IS DISTINCT FROM s3 THEN
   RAISE EXCEPTION 'Suspension affected incorrect account';
  END IF;
  UPDATE control.identity_accounts SET is_active=true WHERE id=a;
- IF control.issue_customer_session(iss,'person-A','device1',oa) IS NOT NULL OR
-    control.issue_customer_session(iss,'person-A','device2',oa) IS NOT NULL THEN
+ IF control.issue_customer_session(iss,'person-A','device1',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL OR
+    control.issue_customer_session(iss,'person-A','device2',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL THEN
   RAISE EXCEPTION 'Reactivation revived revoked sessions';
  END IF;
  IF NOT EXISTS (SELECT 1 FROM control.account_state_audit WHERE account_id=a AND event_type='reactivated') THEN

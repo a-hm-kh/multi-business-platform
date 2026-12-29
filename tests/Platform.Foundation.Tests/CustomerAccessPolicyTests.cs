@@ -118,14 +118,28 @@ public sealed class CustomerAccessPolicyTests
             Session with { IssuedAt = Now }, Organization, Membership, OrganizationId, Now));
 
     [Theory]
-    [InlineData(12)]
-    [InlineData(24)]
-    [InlineData(72)]
-    [InlineData(168)]
-    public void OpenEndedSessionDoesNotExpireFromElapsedTime(int hours) =>
-        Assert.True(CustomerAccessPolicy.AllowsOrganization(Account,
-            Session with { IssuedAt = Now.AddHours(-hours), ExpiresAt = null },
+    [InlineData(1, true)]
+    [InlineData(6, true)]
+    [InlineData(11, true)]
+    [InlineData(12, false)]
+    [InlineData(24, false)]
+    [InlineData(72, false)]
+    public void FiniteSessionUsesAbsoluteDeadlineWithoutIdleTimeout(int hours, bool expected)
+    {
+        var issued = Now.AddHours(-hours);
+        Assert.Equal(expected, CustomerAccessPolicy.AllowsOrganization(Account,
+            Session with { IssuedAt = issued, ExpiresAt = issued.AddHours(12) },
             Organization, Membership, OrganizationId, Now));
+    }
+
+    [Fact]
+    public void MissingOrExtendedDeadlineIsDenied()
+    {
+        Assert.False(CustomerAccessPolicy.AllowsOrganization(Account, Session with { ExpiresAt = null },
+            Organization, Membership, OrganizationId, Now));
+        Assert.False(CustomerAccessPolicy.AllowsOrganization(Account, Session with { ExpiresAt = Session.IssuedAt.AddHours(12).AddSeconds(1) },
+            Organization, Membership, OrganizationId, Now));
+    }
 
     [Fact]
     public void OldOpenEndedRevokedSessionRemainsDenied() =>

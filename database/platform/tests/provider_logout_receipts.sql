@@ -27,9 +27,9 @@ DECLARE
  ob uuid := '10000000-0000-4000-8000-000000000002';
  a uuid; b uuid; c uuid;
 BEGIN
- a := control.issue_customer_session(i,'subject-a','device-1',oa);
- b := control.issue_customer_session(i,'subject-a','device-2',oa);
- c := control.issue_customer_session(i,'subject-b','device-1',ob);
+ a := control.issue_customer_session(i,'subject-a','device-1',oa, date_trunc('second',transaction_timestamp()));
+ b := control.issue_customer_session(i,'subject-a','device-2',oa, date_trunc('second',transaction_timestamp()));
+ c := control.issue_customer_session(i,'subject-b','device-1',ob, date_trunc('second',transaction_timestamp()));
  IF a IS NULL OR b IS NULL OR c IS NULL THEN RAISE EXCEPTION 'Fixture issuance failed'; END IF;
  IF NOT control.apply_provider_logout_event(i,'subject-a','device-1','event-1')
  OR NOT control.apply_provider_logout_event(i,'subject-a','device-1','event-1') THEN
@@ -40,9 +40,9 @@ BEGIN
  OR control.apply_provider_logout_event(i,'subject-a','device-1',' ') THEN
   RAISE EXCEPTION 'Conflicting or invalid event accepted';
  END IF;
- IF control.issue_customer_session(i,'subject-a','device-1',oa) IS NOT NULL
- OR control.issue_customer_session(i,'subject-a','device-2',oa) IS DISTINCT FROM b
- OR control.issue_customer_session(i,'subject-b','device-1',ob) IS DISTINCT FROM c THEN
+ IF control.issue_customer_session(i,'subject-a','device-1',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL
+ OR control.issue_customer_session(i,'subject-a','device-2',oa, date_trunc('second',transaction_timestamp())) IS DISTINCT FROM b
+ OR control.issue_customer_session(i,'subject-b','device-1',ob, date_trunc('second',transaction_timestamp())) IS DISTINCT FROM c THEN
   RAISE EXCEPTION 'Targeted revocation or isolation failed';
  END IF;
  -- A second distinct event for the same session is harmless.
@@ -50,7 +50,7 @@ BEGIN
   RAISE EXCEPTION 'Repeated logout with distinct event id failed';
  END IF;
  IF NOT control.apply_provider_logout_event(i,'subject-a','before','event-3')
- OR control.issue_customer_session(i,'subject-a','before',oa) IS NOT NULL THEN
+ OR control.issue_customer_session(i,'subject-a','before',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL THEN
   RAISE EXCEPTION 'Logout-before-issuance failed';
  END IF;
  -- Roll back a successful event within a subtransaction; receipt and effects
@@ -62,7 +62,7 @@ BEGIN
   RAISE EXCEPTION 'Intentional rollback' USING ERRCODE='P9001';
  EXCEPTION WHEN SQLSTATE 'P9001' THEN NULL;
  END;
- IF control.issue_customer_session(i,'subject-a','device-2',oa) IS DISTINCT FROM b THEN
+ IF control.issue_customer_session(i,'subject-a','device-2',oa, date_trunc('second',transaction_timestamp())) IS DISTINCT FROM b THEN
   RAISE EXCEPTION 'Rolled back revocation persisted';
  END IF;
  BEGIN
@@ -110,18 +110,18 @@ DECLARE
  oa uuid := '10000000-0000-4000-8000-000000000001';
  ob uuid := '10000000-0000-4000-8000-000000000002';
 BEGIN
- IF control.issue_customer_session(i,'subject-a','device-1',oa) IS NOT NULL
- OR control.issue_customer_session(i,'subject-a','before',oa) IS NOT NULL THEN
+ IF control.issue_customer_session(i,'subject-a','device-1',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL
+ OR control.issue_customer_session(i,'subject-a','before',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL THEN
   RAISE EXCEPTION 'Removing receipt history revived a revoked or barred session';
  END IF;
- IF control.issue_customer_session(i,'subject-a','device-2',oa) IS NULL
- OR control.issue_customer_session(i,'subject-b','device-1',ob) IS NULL THEN
+ IF control.issue_customer_session(i,'subject-a','device-2',oa, date_trunc('second',transaction_timestamp())) IS NULL
+ OR control.issue_customer_session(i,'subject-b','device-1',ob, date_trunc('second',transaction_timestamp())) IS NULL THEN
   RAISE EXCEPTION 'Removing receipt history affected unrelated sessions';
  END IF;
  IF NOT control.apply_provider_logout_event(i,'subject-a','device-1','event-1')
  OR NOT control.apply_provider_logout_event(i,'subject-a','before','event-3')
- OR control.issue_customer_session(i,'subject-a','device-1',oa) IS NOT NULL
- OR control.issue_customer_session(i,'subject-a','before',oa) IS NOT NULL THEN
+ OR control.issue_customer_session(i,'subject-a','device-1',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL
+ OR control.issue_customer_session(i,'subject-a','before',oa, date_trunc('second',transaction_timestamp())) IS NOT NULL THEN
   RAISE EXCEPTION 'Replaying a previously processed event revived a session';
  END IF;
 END

@@ -17,12 +17,20 @@ internal sealed class ProviderTokenIntrospection : IDisposable
     private readonly Uri endpoint;
     private readonly HttpClient client;
     private readonly AuthenticationHeaderValue authorization;
+    private readonly bool administrative;
 
     internal ProviderTokenIntrospection(string authority, string secret, HttpMessageHandler? testHandler = null)
+        : this(authority, secret, false, testHandler) { }
+
+    internal static ProviderTokenIntrospection ForAdministrator(string authority, string secret, HttpMessageHandler? testHandler = null)
+        => new(authority, secret, true, testHandler);
+
+    private ProviderTokenIntrospection(string authority, string secret, bool administrative, HttpMessageHandler? testHandler)
     {
+        this.administrative = administrative;
         if (!Uri.TryCreate(authority, UriKind.Absolute, out var uri) ||
             uri.Scheme != "http" || uri.Host != "127.0.0.1" ||
-            uri.AbsolutePath != "/realms/business" || uri.UserInfo.Length != 0 ||
+            uri.AbsolutePath != (administrative ? "/realms/platform-admin" : "/realms/business") || uri.UserInfo.Length != 0 ||
             uri.Query.Length != 0 || uri.Fragment.Length != 0 || authority.EndsWith('/') ||
             secret.Length is < 32 or > 512 ||
             secret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.' or '~')))
@@ -30,7 +38,7 @@ internal sealed class ProviderTokenIntrospection : IDisposable
         issuer = authority;
         endpoint = new Uri(authority + "/protocol/openid-connect/token/introspect");
         authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(
-            Encoding.ASCII.GetBytes(CustomerBearerAuthentication.Audience + ":" + secret)));
+            Encoding.ASCII.GetBytes((administrative ? PlatformAdministratorAuthentication.Audience : CustomerBearerAuthentication.Audience) + ":" + secret)));
         client = new HttpClient(testHandler ?? new HttpClientHandler
         {
             AllowAutoRedirect = false,
@@ -39,10 +47,33 @@ internal sealed class ProviderTokenIntrospection : IDisposable
         client.Timeout = TimeSpan.FromSeconds(5);
     }
 
-    internal async Task<ProviderTokenState> CheckAsync(string token, VerifiedExternalIdentity identity,
+    internal Task<ProviderTokenState> CheckAsync(string token, VerifiedExternalIdentity identity,
         CancellationToken cancellationToken)
+        => administrative ? Task.FromResult(ProviderTokenState.Inactive)
+            : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId, null, cancellationToken);
+
+    // Recovery requires the exact original authentication even for an
+    // ordinary account; MFA assurance is checked separately when present.
+    internal Task<ProviderTokenState> CheckRecoveryAsync(string token, VerifiedExternalIdentity identity, bool mfa,
+        CancellationToken cancellationToken)
+        => administrative ? Task.FromResult(ProviderTokenState.Inactive)
+            : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId,
+                identity.AuthenticatedAt, cancellationToken, requireMfa: mfa);
+
+    internal Task<ProviderTokenState> CheckOwnerAsync(string token, VerifiedExternalIdentity identity,
+        CancellationToken cancellationToken)
+        => administrative ? Task.FromResult(ProviderTokenState.Inactive)
+            : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId, identity.AuthenticatedAt, cancellationToken);
+
+    internal Task<ProviderTokenState> CheckAdministratorAsync(string token, VerifiedPlatformAdministratorIdentity identity,
+        CancellationToken cancellationToken)
+        => !administrative ? Task.FromResult(ProviderTokenState.Inactive)
+            : CheckCoreAsync(token, identity.Issuer, identity.Subject, identity.ProviderSessionId, identity.AuthenticatedAt, cancellationToken);
+
+    private async Task<ProviderTokenState> CheckCoreAsync(string token, string expectedIssuer, string subject, string sid,
+        DateTimeOffset? originalAuth, CancellationToken cancellationToken, bool requireMfa = true)
     {
-        if (identity.Issuer != issuer || string.IsNullOrWhiteSpace(token) || token.Length > 16384)
+        if (expectedIssuer != issuer || string.IsNullOrWhiteSpace(token) || token.Length > 16384)
             return ProviderTokenState.Inactive;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
@@ -79,8 +110,12 @@ internal sealed class ProviderTokenIntrospection : IDisposable
                 return ProviderTokenState.Unavailable;
             if (active.ValueKind == JsonValueKind.False) return ProviderTokenState.Inactive;
             if (active.ValueKind != JsonValueKind.True ||
-                !Matches("iss", identity.Issuer) || !Matches("sub", identity.Subject) ||
-                !Matches("sid", identity.ProviderSessionId))
+                !Matches("iss", expectedIssuer) || !Matches("sub", subject) ||
+                !Matches("sid", sid) ||
+                (originalAuth is { } auth &&
+                    (!payload.TryGetProperty("auth_time", out var instant) || instant.ValueKind != JsonValueKind.Number ||
+                     !instant.TryGetInt64(out var seconds) || seconds != auth.ToUnixTimeSeconds() ||
+                     (requireMfa && !Matches("acr", administrative ? PlatformAdministratorAuthentication.MfaAcr : CustomerBearerAuthentication.EnrollmentMfaAcr)))))
                 return ProviderTokenState.Unavailable;
             return ProviderTokenState.Active;
 

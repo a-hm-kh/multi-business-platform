@@ -107,3 +107,47 @@ Created documentation and source traceability register. Recorded founder develop
 
 - PR #26: verified independent PostgreSQL recovery after actual disposable source loss; merged.
 - PR #27: authenticated encrypted backup recovery and negative integrity checks submitted; CI pending. No production format or key management enabled.
+
+## Phase 1B — maintenance execution (21 December 2026, draft)
+- Both 524833c exact-head workflows passed (289 unit, 44 smoke, 174 live markers); actual administrator reconciliation and ordinary recovery fresh-login acceptance verified.
+- Added separate opt-in development maintenance process for four leased workers, bounded polling and CLI regression tests. No production service or authorization changes; new CI pending.
+
+- Added migration 0041 and automatic realm-scoped recovery dispatch selection for the separate development maintenance process. Pending uncertain cases are not resent. Actual recovery fixture now invokes the process without a case ID; acceptance pending.
+
+- Added migration 0042 and leased automatic suspension reconciliation with isolated credentials, outage/restart retry and no caller-selected request. Development-only; new acceptance pending.
+
+- 24 December: extended actual recovery fixture to organization owner, with prior MFA session, real action-link redemption, password-only denial and fresh MFA issuance. New tests pending; no production enablement.
+
+- Added disposable actual central administrator recovery acceptance through a separate MFA operator and verified start, recovery dispatch/completion and fresh session issuance. No production authorization; new CI pending.
+
+- Verified owner recovery with real MFA and exact fresh-session deadline in disposable CI. Submitted real expired-enablement compensation acceptance; no production change.
+
+- Added initial recovery contact proof prerequisite (0043): preapproved destination, one-shot SMTP challenge, exact fresh local session and required MFA; no contact replacement or production route. New tests pending.
+
+- Submitted live initial contact proof acceptance with actual SMTP, exact signed session and independent same-email subject isolation; candidate approval remains fixture-only.
+
+- Added separate development-only initial contact approval boundary (0044) with explicit scoped grant, actor-session evidence, exact provider profile readback and replay isolation. No production authorization; live acceptance pending.
+
+- Verified 0044 database and adapter tests and live SMTP proof (317/48/208). Submitted actual administrator contact approval and mailbox confirmation integration; new CI pending.
+
+- Added bounded development provider security event reader and durable atomic receipt prerequisite (0045) for password/email changes. No production exposure, no completeness assertion; CI pending.
+
+- Verified 0045 unit/database tests (330/49); submitted actual provider password event, view-events-only reader, replay after restart and SMTP notice acceptance. Live CI pending.
+
+- Added opt-in bounded development event maintenance execution, one observation per cycle with pending/overflow status and no leased-queue drain or production startup. Latest prior builds 330/49; live acceptance pending.
+
+- Verified actual scoped administrator contact approval and SMTP possession in both disposable CI runs (317/48/211). Expanded bounded event read to five overlapping pages (500 rows); strict boundary/overflow checks and unit regressions submitted. No completeness claim or production enablement.
+
+- Founder-approved functional-package execution and explicit acceptance ledger; consolidated provider-bound customer eligibility, exact MFA/original-auth checks and sanitized actual event failure diagnostics. New regression pending; no production enablement or merge.
+
+- Reordered existing actual event acceptance to surface the known receipt blocker earlier in the full regression, with independent disposable identity and SMTP restoration; no product-policy change or test removal. Prior builds verified 359/49; root cause and live acceptance pending.
+
+- Actual provider-event failure localized to opening the dedicated database connection, before SQL. Added bounded transient connection-open retry and fixed diagnostic classifications, not receipt-command retry. Root cause and exact-head integration acceptance remain pending.
+
+- Corrected disposable security-event restart connection handling: rediscover ephemeral loopback endpoint and update all scoped credentials' connection strings. Both older traces show first receipt committed and second ingest after restart failing; no acceptance assertion weakened. Full replay CI pending.
+
+- Verified both previous full workflows (363/49/217). Submitted grouped event reconciliation candidate: administrative user event reader, conservative notices, durable issuer gap quarantine and non-authorizing recovery correlation view, real admin mutation tests and rollback gate. Full regression pending; no operational completeness claim.
+
+- Added grouped 0047 identity integration coding candidate, guarded gap handling, owner MFA policy and bound recipient mail adapters, native interactive code flow; full implementation and tests not complete. Founder-directed deferred regression; no acceptance claim.
+
+Additional combined coding changes before publishing: owner SQL issuance and read-model resolution require exact provider-policy observation and auth strictly after it; revoke historical owner sessions without evidence; local activation requires the bound confirmed/delivered recipient channel. Added shared NativeOidcTokenVerifier using existing IdentityModel dependency family (explicit 8.19.2 free package reference), exact fixed discovery/JWKS, verified signatures, nonce, subject/session, original auth and lifetime. Existing owner/activation fixtures must be updated for stronger evidence during consolidated test stage; no test expectation weakened. Current code has not been built or executed. Full enrollment/recovery/provider drift wiring, independent missing-history evidence/release and integrated acceptance remain unfinished. No production service or merge.
