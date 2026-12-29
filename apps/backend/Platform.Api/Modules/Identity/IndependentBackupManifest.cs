@@ -82,7 +82,9 @@ internal static class IndependentBackupManifestVerifier
             using var one=ECDsa.Create();using var two=ECDsa.Create();
             one.ImportSubjectPublicKeyInfo(keyOne,out var readOne);
             two.ImportSubjectPublicKeyInfo(keyTwo,out var readTwo);
-            if(readOne!=keyOne.Length || readTwo!=keyTwo.Length || one.KeySize!=256 || two.KeySize!=256) return null;
+            if(readOne!=keyOne.Length || readTwo!=keyTwo.Length || one.KeySize!=256 || two.KeySize!=256 ||
+               one.ExportParameters(false).Curve.Oid.Value!="1.2.840.10045.3.1.7" ||
+               two.ExportParameters(false).Curve.Oid.Value!="1.2.840.10045.3.1.7") return null;
             // Compare canonical exported keys, not arbitrary supplied encodings.
             var oneId=SHA256.HashData(one.ExportSubjectPublicKeyInfo());
             var twoId=SHA256.HashData(two.ExportSubjectPublicKeyInfo());

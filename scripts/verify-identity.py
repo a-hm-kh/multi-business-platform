@@ -401,6 +401,10 @@ def main():
             recovered = wait_json(base + '/realms/business/.well-known/openid-configuration')
             require(recovered['issuer'] == business['issuer'], 'Realm did not recover')
             print('PASS: Keycloak restart and persisted realm')
+            # Same unchanged CI workflow invokes this new actual independent
+            # cluster regression after the existing live provider gates.
+            from independent_witness_fixture import verify_independent_witness
+            verify_independent_witness(ROOT)
         finally:
             if started:
                 run('down', '-v', '--remove-orphans')
