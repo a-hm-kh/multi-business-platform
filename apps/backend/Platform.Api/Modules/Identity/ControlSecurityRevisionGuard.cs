@@ -85,6 +85,14 @@ internal sealed class ControlSecurityRevisionGuard
     }
     internal async Task<ControlRevisionCycle> RunOnceAsync(string incidentConnection,string authority,CancellationToken ct)
     {
+        // A misconfigured incident credential must not report a fence
+        // committed in a different witness cluster as local protection.
+        var expected=new NpgsqlConnectionStringBuilder(witness);
+        var incidentConfig=new NpgsqlConnectionStringBuilder(
+            ProviderSecurityJournal.Validate(incidentConnection,"platform_security_witness","platform_witness_incident"));
+        if(!string.Equals(expected.Host,incidentConfig.Host,StringComparison.OrdinalIgnoreCase) || expected.Port!=incidentConfig.Port ||
+           expected.Host.Contains(',') || incidentConfig.Host.Contains(','))
+            return ControlRevisionCycle.Unavailable;
         async Task<ControlRevisionCycle> FaultAsync()
         {
             try
