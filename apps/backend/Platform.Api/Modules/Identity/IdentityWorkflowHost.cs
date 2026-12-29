@@ -78,6 +78,8 @@ internal static class IdentityWorkflowHost
             var businessJournal=new ProviderSecurityJournal(journalSource,journalAccess,business,journalWitness,readOnly:true);
             var adminJournal=new ProviderSecurityJournal(journalSource,journalAccess,central,journalWitness,readOnly:true);
 
+            var controlRevisions=new ControlSecurityRevisionGuard(journalAccess,journalWitness);
+
             var builder=WebApplication.CreateBuilder(new WebApplicationOptions{Args=[],EnvironmentName="Development"});
             // Discard external URL/endpoint/logging configuration. Fixed loopback
             // binding; no diagnostics, access logs, swagger or request-body logs.
@@ -122,13 +124,38 @@ internal static class IdentityWorkflowHost
                     // Cross-realm privileged workflows depend on both streams.
                     // Fail closed on missing source, lag, stale or quarantined
                     // checkpoint. No route accepts a cached positive verdict.
-                    if(!denialOnly && (!await businessJournal.AccessReadyAsync(context.RequestAborted) ||
+                    if(!denialOnly && (!await controlRevisions.AccessReadyAsync(context.RequestAborted) ||
+                       !await businessJournal.AccessReadyAsync(context.RequestAborted) ||
                        !await adminJournal.AccessReadyAsync(context.RequestAborted)))
                     {
                         context.Response.StatusCode=503;
                         return;
                     }
-                    await next(context);
+                    // Buffer this bounded disposable identity response until
+                    // the committed local revision is independently retained.
+                    // Denial operations still run during outage; no false
+                    // successful acknowledgement when evidence is unavailable.
+                    var output=context.Response.Body;
+                    await using var pending=new MemoryStream();
+                    context.Response.Body=pending;
+                    try
+                    {
+                        await next(context);
+                        if(context.Response.StatusCode is >=200 and <300 &&
+                           !await controlRevisions.AwaitCurrentAsync(context.RequestAborted))
+                        {
+                            if(context.Response.HasStarted){context.Abort();return;}
+                            context.Response.StatusCode=503;
+                            context.Response.ContentType=null;
+                            context.Response.ContentLength=0;
+                            return;
+                        }
+                        if(pending.Length>256*1024){context.Abort();return;}
+                        pending.Position=0;
+                        context.Response.Body=output;
+                        await pending.CopyToAsync(output,context.RequestAborted);
+                    }
+                    finally{context.Response.Body=output;}
                 }
                 catch(Exception)
                 {

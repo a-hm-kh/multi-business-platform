@@ -1,5 +1,5 @@
 -- Explicit disposable development database provisioning only.
--- Run as the migration owner AFTER 0047–0059, in the intended throwaway
+-- Run as the migration owner AFTER 0047–0060, in the intended throwaway
 -- platform_control database, with -v confirm_disposable=1.
 -- The operator first creates distinct least-privilege LOGIN roles with
 -- random externally managed passwords; no credentials or real scope grants
@@ -92,6 +92,8 @@ GRANT EXECUTE ON FUNCTION control.record_owner_policy_audit(uuid,uuid,text,text,
 GRANT EXECUTE ON FUNCTION control.read_exact_restore_release_marker() TO platform_journal_access_runtime,platform_journal_mirror_runtime,platform_exact_restore_barrier_runtime;
 GRANT EXECUTE ON FUNCTION control.prepare_exact_restore_release(uuid,uuid,bytea,uuid,text,uuid,bigint,uuid,text,uuid,bigint,uuid)
  TO platform_exact_restore_barrier_runtime;
+GRANT EXECUTE ON FUNCTION control.read_security_revision_head(),control.read_security_revision_anchor(bigint),control.read_security_revisions(bigint)
+ TO platform_journal_access_runtime;
 COMMIT;
 \else
 \echo 'Explicit disposable confirmation is required.'

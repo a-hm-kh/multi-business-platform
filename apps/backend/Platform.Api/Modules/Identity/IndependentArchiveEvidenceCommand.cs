@@ -45,6 +45,11 @@ internal static class IndependentArchiveEvidenceCommand
             }
             if(requireState)
             {
+                // Both the signed full-state baseline and the independent
+                // local revision must agree. A planned fence does not bypass
+                // continuity checking or bless an older local-only state.
+                var local=new ControlSecurityRevisionGuard(controlReader!,Required("JOURNAL_WITNESS_CONNECTION"));
+                if(!await local.AccessReadyAsync(ct,allowFenced:true)) return false;
                 var controlOffline=required("CONTROL_OFFLINE_CONNECTION");
                 var providerOffline=required("PROVIDER_OFFLINE_CONNECTION");
                 if(!SameDatabase(controlOffline,controlReader!) || !SameDatabase(providerOffline,providerReader!)) return false;

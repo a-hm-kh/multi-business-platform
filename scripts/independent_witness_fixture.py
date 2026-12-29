@@ -28,7 +28,7 @@ def verify_independent_witness(root):
     roles = {role: secrets.token_hex(32) for role in (
         'platform_witness_reader', 'platform_witness_mirror',
         'platform_witness_bootstrap', 'platform_witness_incident',
-        'platform_witness_archive', 'platform_witness_restore_reviewer', 'platform_witness_restore_release')}
+        'platform_witness_archive', 'platform_witness_restore_reviewer', 'platform_witness_restore_release', 'platform_witness_control_revision_mirror')}
     env['POSTGRES_PASSWORD'] = password
     created = False
 
@@ -102,11 +102,24 @@ def verify_independent_witness(root):
         check(entry.replace(',1,', ',3,'), mirror, 'f')
         check(f"SELECT head,anchor,fenced FROM witness.read_head('{business}');", reader, f'1|{event}|f')
         check(f"SELECT head,anchor,fenced FROM witness.read_head('{admin}');", reader, f'0|{empty}|f')
+        # Control-only changes have their own append-only chain and do not
+        # advance either provider head. Exact retained retries only.
+        control_epoch, revision = str(uuid.uuid4()), str(uuid.uuid4())
+        revision_role='platform_witness_control_revision_mirror'
+        check(f"SELECT witness.register_control_revision('{control_epoch}');", bootstrap, 't')
+        rev=f"SELECT witness.retain_control_revision('{control_epoch}',1,'{revision}','{empty}','{occurred}'::timestamptz);"
+        check(rev, revision_role, 't')
+        check(rev, revision_role, 't')
+        check(rev.replace(',1,',',3,'), revision_role, 'f')
+        sql(rev, mirror, expect_failure=True)
+        check("SELECT head,anchor,healthy FROM witness.read_control_revision_head();",reader,f'1|{revision}|t')
         docker(['restart', name], timeout=60)
         wait()
         check(f"SELECT head,anchor,fenced FROM witness.read_head('{business}');", reader, f'1|{event}|f')
         sql(f"SELECT witness.open_restore_fence('{incident}','planned_restore');", mirror, expect_failure=True)
         check(f"SELECT witness.open_restore_fence('{incident}','planned_restore');", incident_role, 't')
+        check("SELECT fenced FROM witness.read_control_revision_head();",reader,'t')
+        check(rev.replace(',1,',',2,').replace(revision,str(uuid.uuid4())).replace(empty,revision),revision_role,'f')
         check(f"SELECT head,anchor,fenced FROM witness.read_head('{business}');", reader, f'1|{event}|t')
         check(f"SELECT head,anchor,fenced FROM witness.read_head('{admin}');", reader, f'0|{empty}|t')
         check(entry, mirror, 't')  # exact retained replay remains available

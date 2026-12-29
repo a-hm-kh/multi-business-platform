@@ -118,7 +118,8 @@ internal static class IdentityMaintenanceCommand
                     var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),Required("JOURNAL_ACCESS_CONNECTION"),provider.Authority,Required("JOURNAL_WITNESS_CONNECTION"),readOnly:true);
                     return await Execute(async ct =>
                     {
-                        if(!await journal.AccessReadyAsync(ct)) return MaintenanceStep.Pending;
+                        var revisions=new ControlSecurityRevisionGuard(Required("JOURNAL_ACCESS_CONNECTION"),Required("JOURNAL_WITNESS_CONNECTION"));
+                        if(!await journal.AccessReadyAsync(ct) || !await revisions.AccessReadyAsync(ct)) return MaintenanceStep.Pending;
                         return (await worker.RunNextAsync(ct)) switch
                         {
                             RecoveryWorkOutcome.NoClaim => MaintenanceStep.Empty,
@@ -174,6 +175,26 @@ internal static class IdentityMaintenanceCommand
                     var result=await journal.ReconcileWitnessPrefixAsync(stop.Token);
                     Console.WriteLine("witness-prefix "+result.ToString()+"; quarantine retained");
                     return result==WitnessPrefixResult.RetainedPrefixReconciled?0:1;
+                }
+                case "control-revision-register":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit independent control revision registration required.");
+                    var guard=new ControlSecurityRevisionGuard(Required("JOURNAL_ACCESS_CONNECTION"),connection,"platform_witness_bootstrap");
+                    var accepted=await guard.RegisterAsync(stop.Token);
+                    Console.WriteLine(accepted?"control revision registered":"control revision registration denied");
+                    return accepted?0:1;
+                }
+                case "control-revision-monitor":
+                {
+                    var guard=new ControlSecurityRevisionGuard(Required("JOURNAL_ACCESS_CONNECTION"),connection,"platform_witness_control_revision_mirror");
+                    do
+                    {
+                        var cycle=await guard.RunOnceAsync(Required("WITNESS_INCIDENT_CONNECTION"),Required("AUTHORITY"),stop.Token);
+                        Console.WriteLine("control-revision "+cycle.ToString());
+                        if(once) return cycle==ControlRevisionCycle.Current?0:1;
+                        await Task.Delay(TimeSpan.FromMilliseconds(cycle==ControlRevisionCycle.Backlog?250:500),stop.Token);
+                    }while(!stop.IsCancellationRequested);
+                    return 0;
                 }
                 case "witness-register":
                 {

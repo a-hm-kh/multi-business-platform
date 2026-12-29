@@ -1,13 +1,13 @@
 -- Dedicated independently retained witness database. NEVER restore this
 -- database from the same recovery set as control or Keycloak.
--- Disposable only. Create the seven separate LOGIN roles outside this file.
+-- Disposable only. Create the eight separate LOGIN roles outside this file.
 \set ON_ERROR_STOP on
 BEGIN;
 DO $guard$
 DECLARE role_name text;
 BEGIN
  IF current_database()<>'platform_security_witness' THEN RAISE EXCEPTION 'Wrong witness database'; END IF;
- FOREACH role_name IN ARRAY ARRAY['platform_witness_reader','platform_witness_mirror','platform_witness_bootstrap','platform_witness_incident','platform_witness_archive','platform_witness_restore_reviewer','platform_witness_restore_release']
+ FOREACH role_name IN ARRAY ARRAY['platform_witness_reader','platform_witness_mirror','platform_witness_bootstrap','platform_witness_incident','platform_witness_archive','platform_witness_restore_reviewer','platform_witness_restore_release','platform_witness_control_revision_mirror']
  LOOP
   IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=role_name AND rolcanlogin AND NOT rolsuper
    AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolreplication AND NOT rolbypassrls)
@@ -288,6 +288,64 @@ BEGIN
 END
 $fn$;
 
+
+-- Separate control-only continuity: provider events cannot account for
+-- local suspensions, targeted revocations, receipts or grant changes.
+CREATE TABLE witness.control_revision_state(
+ singleton boolean PRIMARY KEY CHECK(singleton),
+ epoch uuid NOT NULL,
+ head bigint NOT NULL DEFAULT 0 CHECK(head>=0),
+ anchor uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+ CHECK((head=0)=(anchor='00000000-0000-0000-0000-000000000000'))
+);
+CREATE TABLE witness.control_revision_entries(
+ seq bigint PRIMARY KEY CHECK(seq>0),
+ entry_id uuid NOT NULL UNIQUE,
+ prior_anchor uuid NOT NULL,
+ occurred_at timestamptz NOT NULL,
+ retained_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE FUNCTION witness.register_control_revision(p_epoch uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+BEGIN
+ IF session_user<>'platform_witness_bootstrap' OR p_epoch IS NULL OR p_epoch='00000000-0000-0000-0000-000000000000' THEN RETURN false; END IF;
+ PERFORM pg_advisory_xact_lock(99325001);
+ IF EXISTS(SELECT 1 FROM witness.restore_fences) THEN RETURN false; END IF;
+ INSERT INTO witness.control_revision_state(singleton,epoch) VALUES(true,p_epoch) ON CONFLICT DO NOTHING;
+ RETURN EXISTS(SELECT 1 FROM witness.control_revision_state WHERE singleton AND epoch=p_epoch);
+END
+$fn$;
+CREATE FUNCTION witness.read_control_revision_head()
+RETURNS TABLE(epoch uuid,head bigint,anchor uuid,fenced boolean,healthy boolean)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT s.epoch,s.head,s.anchor,witness.active_restore_fence(),
+ (SELECT count(*) FROM witness.control_revision_entries)=s.head
+ AND (s.head=0 OR EXISTS(SELECT 1 FROM witness.control_revision_entries e WHERE e.seq=s.head AND e.entry_id=s.anchor))
+ FROM witness.control_revision_state s WHERE s.singleton
+$fn$;
+CREATE FUNCTION witness.retain_control_revision(p_epoch uuid,p_seq bigint,p_id uuid,p_prior uuid,p_time timestamptz)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+DECLARE s witness.control_revision_state%ROWTYPE;
+BEGIN
+ IF session_user<>'platform_witness_control_revision_mirror' OR p_epoch IS NULL OR p_seq IS NULL OR p_seq<=0
+ OR p_id IS NULL OR p_id='00000000-0000-0000-0000-000000000000' OR p_prior IS NULL
+ OR p_time IS NULL OR NOT isfinite(p_time) OR p_time>clock_timestamp() OR p_time<=timestamptz '1970-01-01'
+ THEN RETURN false; END IF;
+ PERFORM pg_advisory_xact_lock_shared(99325001);
+ SELECT * INTO s FROM witness.control_revision_state WHERE singleton FOR UPDATE;
+ IF NOT FOUND OR s.epoch<>p_epoch THEN RETURN false; END IF;
+ IF p_seq<=s.head THEN
+  RETURN EXISTS(SELECT 1 FROM witness.control_revision_entries e WHERE e.seq=p_seq AND e.entry_id=p_id
+   AND e.prior_anchor=p_prior AND e.occurred_at=p_time);
+ END IF;
+ IF p_seq<>s.head+1 OR s.anchor<>p_prior OR witness.active_restore_fence() THEN RETURN false; END IF;
+ INSERT INTO witness.control_revision_entries(seq,entry_id,prior_anchor,occurred_at) VALUES(p_seq,p_id,p_prior,p_time);
+ UPDATE witness.control_revision_state SET head=p_seq,anchor=p_id WHERE singleton;
+ RETURN true;
+END
+$fn$;
+REVOKE ALL ON TABLE witness.control_revision_state,witness.control_revision_entries FROM PUBLIC;
+
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA witness FROM PUBLIC;
 GRANT CONNECT ON DATABASE platform_security_witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident,platform_witness_archive,platform_witness_restore_reviewer,platform_witness_restore_release;
 GRANT USAGE ON SCHEMA witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident,platform_witness_archive,platform_witness_restore_reviewer,platform_witness_restore_release;
@@ -303,4 +361,9 @@ GRANT EXECUTE ON FUNCTION witness.read_exact_restore_release_marker() TO platfor
 GRANT EXECUTE ON FUNCTION witness.propose_exact_restore_release(uuid,uuid,uuid,bytea) TO platform_witness_restore_reviewer;
 GRANT EXECUTE ON FUNCTION witness.exact_restore_approval_ready(uuid,uuid,uuid,bytea),
  witness.complete_exact_restore_release(uuid,uuid,uuid,bytea) TO platform_witness_restore_release;
+GRANT CONNECT ON DATABASE platform_security_witness TO platform_witness_control_revision_mirror;
+GRANT USAGE ON SCHEMA witness TO platform_witness_control_revision_mirror;
+GRANT EXECUTE ON FUNCTION witness.register_control_revision(uuid) TO platform_witness_bootstrap;
+GRANT EXECUTE ON FUNCTION witness.read_control_revision_head() TO platform_witness_reader,platform_witness_control_revision_mirror,platform_witness_bootstrap;
+GRANT EXECUTE ON FUNCTION witness.retain_control_revision(uuid,bigint,uuid,uuid,timestamptz) TO platform_witness_control_revision_mirror;
 COMMIT;
