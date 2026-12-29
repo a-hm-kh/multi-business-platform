@@ -40,6 +40,36 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
     internal Task<bool> EnforceAsync(Guid organization,Guid account,CancellationToken ct)=>ExecuteAsync(organization,account,false,ct);
     internal Task<bool> AuditAsync(Guid organization,Guid account,CancellationToken ct)=>ExecuteAsync(organization,account,true,ct);
 
+    internal async Task<MaintenanceStep> AuditDueAsync(CancellationToken ct)
+    {
+        try
+        {
+            var due=new List<(Guid Organization,Guid Account)>();
+            await using(var db=new NpgsqlConnection(connection))
+            {
+                await db.OpenAsync(ct);
+                await using var q=new NpgsqlCommand("SELECT organization_id,account_id FROM control.list_due_owner_policy_audits(@iss)",db);
+                q.Parameters.AddWithValue("iss",NpgsqlDbType.Text,authority);
+                await using var rows=await q.ExecuteReaderAsync(ct);
+                while(await rows.ReadAsync(ct))
+                {
+                    if(due.Count>=16) return MaintenanceStep.Pending;
+                    due.Add((rows.GetGuid(0),rows.GetGuid(1)));
+                }
+            }
+            if(due.Count==0) return MaintenanceStep.Empty;
+            var failed=false;
+            foreach(var target in due)
+            {
+                ct.ThrowIfCancellationRequested();
+                if(!await AuditAsync(target.Organization,target.Account,ct)) failed=true;
+            }
+            return failed?MaintenanceStep.Pending:MaintenanceStep.Completed;
+        }
+        catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        {return MaintenanceStep.Pending;}
+    }
+
     private async Task<bool> ExecuteAsync(Guid organization,Guid account,bool auditOnly,CancellationToken ct)
     {
         if(organization==Guid.Empty || account==Guid.Empty) return false;
@@ -131,7 +161,7 @@ internal sealed class OwnerProviderMfaProvisioner : IDisposable
             if(auditOnly)
             {
                 if(present!=true) return false;
-                await using var existing=new NpgsqlCommand("SELECT control.matches_owner_provider_mfa_observation(@org,@account,@iss,@sub,@designation,@role)",db);
+                await using var existing=new NpgsqlCommand("SELECT control.record_owner_policy_audit(@org,@account,@iss,@sub,@designation,@role)",db);
                 Bind(existing);
                 existing.Parameters.AddWithValue("sub",NpgsqlDbType.Text,subject);
                 existing.Parameters.AddWithValue("designation",NpgsqlDbType.TimestampTz,designation.ToUniversalTime());

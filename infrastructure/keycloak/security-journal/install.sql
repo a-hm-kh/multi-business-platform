@@ -201,13 +201,15 @@ $fn$;
 CREATE FUNCTION shift_security_journal.guard_capture_ddl() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
 BEGIN
- IF NOT shift_security_journal.capture_healthy() THEN
+ IF NOT shift_security_journal.capture_healthy() OR (SELECT count(*) FROM pg_trigger t
+ JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public' AND c.relname IN ('user_entity','credential','user_role_mapping','realm','client','authentication_flow','authentication_execution','authenticator_config','keycloak_role','keycloak_group','required_action_provider')
+ AND t.tgname='shift_journal_no_truncate' AND t.tgenabled IN ('O','A')
+ AND t.tgfoid='shift_security_journal.reject_truncate()'::regprocedure)<>11 THEN
   RAISE EXCEPTION 'Security journal capture must remain installed';
  END IF;
 END
 $fn$;
-CREATE EVENT TRIGGER shift_journal_capture_ddl ON ddl_command_end
- EXECUTE FUNCTION shift_security_journal.guard_capture_ddl();
 -- Prevent truncate bypass of row-level security capture. Ordinary event
 -- retention DELETE remains supported; the independent journal is untouched.
 CREATE FUNCTION shift_security_journal.reject_truncate() RETURNS trigger
@@ -227,6 +229,8 @@ CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.authenticator
 CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.keycloak_role FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
 CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.keycloak_group FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
 CREATE TRIGGER shift_journal_no_truncate BEFORE TRUNCATE ON public.required_action_provider FOR EACH STATEMENT EXECUTE FUNCTION shift_security_journal.reject_truncate();
+CREATE EVENT TRIGGER shift_journal_capture_ddl ON ddl_command_end
+ EXECUTE FUNCTION shift_security_journal.guard_capture_ddl();
 CREATE FUNCTION shift_security_journal.read_head(p_realm text)
 RETURNS TABLE(epoch uuid,head bigint,anchor uuid,healthy boolean)
 LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$

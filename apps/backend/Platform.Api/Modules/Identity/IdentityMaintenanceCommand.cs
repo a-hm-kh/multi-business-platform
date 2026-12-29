@@ -115,12 +115,22 @@ internal static class IdentityMaintenanceCommand
                 {
                     using var provider = new ProviderRecoveryDispatcher(Required("AUTHORITY"), Required("PROVIDER_SECRET"));
                     var worker = new IdentityRecoveryDispatchWorker(connection, provider);
-                    return await Execute(async ct => (await worker.RunNextAsync(ct)) switch
+                    var journal=new ProviderSecurityJournal(Required("JOURNAL_SOURCE_CONNECTION"),Required("JOURNAL_ACCESS_CONNECTION"),provider.Authority,readOnly:true);
+                    return await Execute(async ct =>
                     {
-                        RecoveryWorkOutcome.NoClaim => MaintenanceStep.Empty,
-                        RecoveryWorkOutcome.Dispatched => MaintenanceStep.Completed,
-                        _ => MaintenanceStep.Pending
+                        if(!await journal.AccessReadyAsync(ct)) return MaintenanceStep.Pending;
+                        return (await worker.RunNextAsync(ct)) switch
+                        {
+                            RecoveryWorkOutcome.NoClaim => MaintenanceStep.Empty,
+                            RecoveryWorkOutcome.Dispatched => MaintenanceStep.Completed,
+                            _ => MaintenanceStep.Pending
+                        };
                     });
+                }
+                case "owner-provider-mfa-monitor":
+                {
+                    using var worker=new OwnerProviderMfaProvisioner(connection,Required("AUTHORITY"),Required("PROVIDER_SECRET"));
+                    return await Execute(worker.AuditDueAsync);
                 }
                 case "owner-provider-mfa":
                 case "owner-provider-mfa-audit":
