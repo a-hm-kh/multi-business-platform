@@ -152,6 +152,8 @@ internal static class IdentityMaintenanceCommand
                     Console.WriteLine(Convert.ToHexString(digest));
                     return 0;
                 }
+                case "witness-review-exact-restore":
+                case "witness-release-exact-restore":
                 case "witness-verify-restored-state":
                 case "witness-pin-archive":
                 case "witness-verify-archive":
@@ -159,7 +161,9 @@ internal static class IdentityMaintenanceCommand
                 {
                     if(!once) throw new InvalidOperationException("Explicit offline archive verification required.");
                     var verified=await IndependentArchiveEvidenceCommand.RunAsync(kind,connection,Required,stop.Token);
-                    Console.WriteLine(verified?"independent archive evidence verified; access unchanged":"independent archive evidence denied");
+                    Console.WriteLine(!verified?"independent archive operation denied":
+                        kind=="witness-release-exact-restore"?"exact planned restore barrier and review release committed; live readiness required":
+                        "independent archive evidence verified; access unchanged");
                     return verified?0:1;
                 }
                 case "journal-reconcile-witness-prefix":

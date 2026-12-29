@@ -109,12 +109,21 @@ internal static class OfflineDatabaseFingerprint
     {
         // Never execute the dump. A fixed restrict key is intentionally used
         // solely for a deterministic hash of output, not for psql restore.
+        var versionStart=new ProcessStartInfo("pg_dump"){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+        versionStart.ArgumentList.Add("--version");
+        using(var version=Process.Start(versionStart)??throw new InvalidOperationException("pg_dump unavailable."))
+        {
+            var output=await version.StandardOutput.ReadToEndAsync(ct);
+            await version.WaitForExitAsync(ct);
+            if(version.ExitCode!=0 || !output.StartsWith("pg_dump (PostgreSQL) 17.12",StringComparison.Ordinal))
+                throw new InvalidOperationException("Pinned pg_dump 17.12 required.");
+        }
         var start=new ProcessStartInfo("pg_dump"){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
         foreach(var key in start.Environment.Keys.Where(k=>k.StartsWith("PG",StringComparison.Ordinal)).ToArray()) start.Environment.Remove(key);
         start.Environment["PGPASSWORD"]=b.Password;
         start.Environment["PGCLIENTENCODING"]="UTF8";
         foreach(var arg in new[]{"--host",b.Host,"--port",b.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            "--username",b.Username,"--dbname",b.Database,"--no-password","--schema-only","--format=plain",
+            "--username",b.Username,"--dbname",b.Database,"--no-password","--schema-only","--create","--format=plain",
             "--restrict-key=ShiftOfflineSchemaDigest1","--snapshot="+snapshot}) start.ArgumentList.Add(arg);
         using var process=Process.Start(start)??throw new InvalidOperationException("pg_dump unavailable.");
         using var stop=ct.Register(()=>{try{if(!process.HasExited)process.Kill(entireProcessTree:true);}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}});

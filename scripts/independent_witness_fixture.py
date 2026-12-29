@@ -127,6 +127,16 @@ def verify_independent_witness(root):
         check(match.replace(digest, provider), reader, 'f')
         sql('DELETE FROM witness.restore_fences;', archive_role, expect_failure=True)
         check(f"SELECT fenced FROM witness.read_head('{business}');", reader, 't')
+        # A v1 pin must never be accepted for release. Actual v2 signature
+        # and full-state verification remain separate from this SQL boundary.
+        review_role='platform_witness_restore_reviewer'
+        release_role='platform_witness_restore_release'
+        release_id=str(uuid.uuid4())
+        proposal=f"SELECT witness.propose_exact_restore_release('{release_id}','{incident}','{archive}',{digest});"
+        check(proposal, review_role, 'f')
+        sql(proposal, mirror, expect_failure=True)
+        check(f"SELECT witness.complete_exact_restore_release('{release_id}','{incident}','{archive}',{digest});", release_role, 'f')
+        check(f"SELECT fenced FROM witness.read_head('{business}');", reader, 't')
         print('PASS: independent PostgreSQL witness exact append/replay, isolation, restart, durable two-realm fence and archive pin boundary', flush=True)
     finally:
         if created:
