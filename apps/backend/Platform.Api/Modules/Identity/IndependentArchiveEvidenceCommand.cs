@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -27,7 +28,7 @@ internal static class IndependentArchiveEvidenceCommand
                !await IndependentBackupManifestVerifier.VerifyArtifactAsync(controlPath,m.ControlDigest,ct) ||
                !await IndependentBackupManifestVerifier.VerifyArtifactAsync(providerPath,m.ProviderDigest,ct)) return false;
             bool pin=kind=="witness-pin-archive";
-            if(pin || kind=="witness-verify-restored-heads")
+            if(pin || kind is "witness-verify-restored-heads" or "witness-verify-restored-state")
             {
                 // Both actual readbacks must match the signed tuple before
                 // pinning a planned, disconnected snapshot or checking a restore.
@@ -39,6 +40,14 @@ internal static class IndependentArchiveEvidenceCommand
                     if(!tuple.Matches(await journal.ReadLiveHeadAsync(ct)) ||
                        !tuple.Matches(await journal.ReadControlHeadAsync(ct))) return false;
                 }
+            }
+            if(kind=="witness-verify-restored-state" || (pin && m.ControlStateDigest is not null))
+            {
+                if(m.ControlStateDigest is null || m.ProviderStateDigest is null) return false;
+                var controlState=await OfflineDatabaseFingerprint.ComputeAsync(required("CONTROL_OFFLINE_CONNECTION"),"platform_control",ct);
+                var providerState=await OfflineDatabaseFingerprint.ComputeAsync(required("PROVIDER_OFFLINE_CONNECTION"),"platform_identity",ct);
+                if(!CryptographicOperations.FixedTimeEquals(controlState,m.ControlStateDigest) ||
+                   !CryptographicOperations.FixedTimeEquals(providerState,m.ProviderStateDigest)) return false;
             }
             await using var db=new NpgsqlConnection(ProviderSecurityJournal.Validate(connection,"platform_security_witness",
                 pin?"platform_witness_archive":"platform_witness_reader"));
@@ -60,7 +69,7 @@ internal static class IndependentArchiveEvidenceCommand
             }
             return await q.ExecuteScalarAsync(ct) is true;
         }
-        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or FormatException or NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException or ArgumentException)
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or FormatException or NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception)
         {return false;}
     }
     private static void BindTuple(NpgsqlCommand q,string prefix,ArchivedJournalTuple tuple)

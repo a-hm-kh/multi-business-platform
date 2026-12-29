@@ -1,6 +1,6 @@
 -- Dedicated independently retained witness database. NEVER restore this
 -- database from the same recovery set as control or Keycloak.
--- Disposable only. Create the four separate LOGIN roles outside this file.
+-- Disposable only. Create the five separate LOGIN roles outside this file.
 \set ON_ERROR_STOP on
 BEGIN;
 DO $guard$
@@ -181,7 +181,7 @@ $fn$;
 
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA witness FROM PUBLIC;
 GRANT CONNECT ON DATABASE platform_security_witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident,platform_witness_archive;
-GRANT USAGE ON SCHEMA witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident;
+GRANT USAGE ON SCHEMA witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident,platform_witness_archive;
 GRANT EXECUTE ON FUNCTION witness.read_head(text),witness.read_anchor(text,bigint) TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident;
 GRANT EXECUTE ON FUNCTION witness.register_stream(text,uuid) TO platform_witness_bootstrap;
 GRANT EXECUTE ON FUNCTION witness.retain_entry(text,uuid,bigint,uuid,uuid,text,text,timestamptz) TO platform_witness_mirror;

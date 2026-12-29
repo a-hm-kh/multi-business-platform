@@ -143,6 +143,16 @@ internal static class IdentityMaintenanceCommand
                     Console.WriteLine(accepted?"owner-provider-mfa observed":"owner-provider-mfa pending");
                     return accepted?0:1;
                 }
+                case "offline-state-fingerprint":
+                {
+                    if(!once) throw new InvalidOperationException("Explicit offline state verification required.");
+                    using var limit=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                    limit.CancelAfter(TimeSpan.FromMinutes(10));
+                    var digest=await OfflineDatabaseFingerprint.ComputeAsync(connection,Required("RESTORE_DATABASE"),limit.Token);
+                    Console.WriteLine(Convert.ToHexString(digest));
+                    return 0;
+                }
+                case "witness-verify-restored-state":
                 case "witness-pin-archive":
                 case "witness-verify-archive":
                 case "witness-verify-restored-heads":

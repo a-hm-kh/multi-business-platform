@@ -9,7 +9,7 @@ internal sealed record ArchivedJournalTuple(string Issuer,Guid Epoch,long Head,G
 }
 
 internal sealed record IndependentBackupManifest(Guid IncidentId,Guid ArchiveId,DateTimeOffset CreatedAt,
-    byte[] ControlDigest,byte[] ProviderDigest,ArchivedJournalTuple Business,ArchivedJournalTuple Administrator);
+    byte[] ControlDigest,byte[] ProviderDigest,ArchivedJournalTuple Business,ArchivedJournalTuple Administrator,byte[]? ControlStateDigest=null,byte[]? ProviderStateDigest=null);
 internal sealed record AuthenticatedBackupManifest(IndependentBackupManifest Manifest,byte[] ManifestDigest,byte[] SignerOne,byte[] SignerTwo);
 
 // Signatures cover the EXACT manifest bytes, not a reserialized document.
@@ -20,6 +20,7 @@ internal static class IndependentBackupManifestVerifier
 {
     internal const int MaximumManifestBytes=16384;
     private static readonly string[] RootFields=["version","incidentId","archiveId","createdAtUnixSeconds","controlSha256","providerSha256","business","administrator"];
+    private static readonly string[] FullStateFields=[..RootFields,"controlStateSha256","providerStateSha256"];
     private static readonly string[] TupleFields=["issuer","epoch","head","anchor"];
 
     private static bool Exact(JsonElement element,string[] names)
@@ -63,13 +64,15 @@ internal static class IndependentBackupManifestVerifier
         if(bytes.Length is 0 or >MaximumManifestBytes) throw new FormatException("Invalid archive manifest length.");
         using var doc=JsonDocument.Parse(bytes,new JsonDocumentOptions{MaxDepth=5,AllowTrailingCommas=false});
         var r=doc.RootElement;
-        if(!Exact(r,RootFields) || r.GetProperty("version").GetInt32()!=1) throw new FormatException("Invalid archive manifest.");
+        var version=r.GetProperty("version").GetInt32();
+        if(version is not (1 or 2) || !Exact(r,version==1?RootFields:FullStateFields)) throw new FormatException("Invalid archive manifest.");
         var created=DateTimeOffset.FromUnixTimeSeconds(r.GetProperty("createdAtUnixSeconds").GetInt64());
         if(created>now || created<=DateTimeOffset.UnixEpoch) throw new FormatException("Invalid archive time.");
         var control=Digest(r,"controlSha256");var provider=Digest(r,"providerSha256");
         if(CryptographicOperations.FixedTimeEquals(control,provider)) throw new FormatException("Independent artifacts required.");
         return new(Uuid(r,"incidentId"),Uuid(r,"archiveId"),created,control,provider,
-            Tuple(r.GetProperty("business"),"business"),Tuple(r.GetProperty("administrator"),"platform-admin"));
+            Tuple(r.GetProperty("business"),"business"),Tuple(r.GetProperty("administrator"),"platform-admin"),
+            version==2?Digest(r,"controlStateSha256"):null,version==2?Digest(r,"providerStateSha256"):null);
     }
 
     internal static AuthenticatedBackupManifest? Verify(byte[] manifest,byte[] signatureOne,byte[] signatureTwo,
@@ -93,7 +96,7 @@ internal static class IndependentBackupManifestVerifier
                !two.VerifyData(manifest,signatureTwo,HashAlgorithmName.SHA256,DSASignatureFormat.Rfc3279DerSequence)) return null;
             return new(Parse(manifest,now),SHA256.HashData(manifest),oneId,twoId);
         }
-        catch(Exception ex) when(ex is CryptographicException or JsonException or FormatException or InvalidOperationException or ArgumentException)
+        catch(Exception ex) when(ex is CryptographicException or JsonException or FormatException or InvalidOperationException or ArgumentException or KeyNotFoundException)
         {return null;}
     }
 
