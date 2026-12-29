@@ -1,5 +1,5 @@
 -- Explicit disposable development database provisioning only.
--- Run as the migration owner AFTER 0047–0058, in the intended throwaway
+-- Run as the migration owner AFTER 0047–0059, in the intended throwaway
 -- platform_control database, with -v confirm_disposable=1.
 -- The operator first creates distinct least-privilege LOGIN roles with
 -- random externally managed passwords; no credentials or real scope grants
@@ -19,7 +19,7 @@ BEGIN
  FOREACH name IN ARRAY ARRAY[
  'platform_owner_designation_runtime','platform_owner_mfa_policy_runtime',
  'platform_customer_session_controls_runtime','platform_customer_reconciliation_runtime',
- 'platform_bound_handoff_runtime','platform_contact_approval_runtime','platform_security_gap_runtime','platform_recipient_owned_setup_runtime','platform_credential_setup_runtime','platform_local_activation_runtime','platform_recovery_dispatch_runtime','platform_provider_recovery_guard_runtime','platform_journal_mirror_runtime','platform_journal_access_runtime','platform_journal_bootstrap_runtime','platform_journal_review_runtime','platform_journal_release_runtime']
+ 'platform_bound_handoff_runtime','platform_contact_approval_runtime','platform_security_gap_runtime','platform_recipient_owned_setup_runtime','platform_credential_setup_runtime','platform_local_activation_runtime','platform_recovery_dispatch_runtime','platform_provider_recovery_guard_runtime','platform_journal_mirror_runtime','platform_journal_access_runtime','platform_journal_bootstrap_runtime','platform_journal_review_runtime','platform_journal_release_runtime','platform_exact_restore_barrier_runtime']
  LOOP
   IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=name AND rolcanlogin AND NOT rolsuper
    AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolreplication AND NOT rolbypassrls)
@@ -33,7 +33,7 @@ GRANT USAGE ON SCHEMA control TO platform_owner_designation_runtime,platform_own
  platform_contact_approval_runtime,platform_security_gap_runtime,platform_recipient_owned_setup_runtime,
  platform_credential_setup_runtime,platform_local_activation_runtime,platform_recovery_dispatch_runtime,platform_provider_recovery_guard_runtime,
  platform_journal_mirror_runtime,platform_journal_access_runtime,platform_journal_bootstrap_runtime,
- platform_journal_review_runtime,platform_journal_release_runtime;
+ platform_journal_review_runtime,platform_journal_release_runtime,platform_exact_restore_barrier_runtime;
 GRANT EXECUTE ON FUNCTION control.designate_owner_authentication(uuid,uuid,uuid,text,text,text,text,timestamptz)
  TO platform_owner_designation_runtime;
 GRANT EXECUTE ON FUNCTION control.resolve_owner_provider_mfa_target(uuid,uuid,text),
@@ -89,6 +89,9 @@ GRANT EXECUTE ON FUNCTION control.propose_provider_journal_release(uuid,uuid,tex
 GRANT EXECUTE ON FUNCTION control.release_reviewed_provider_journal(uuid,text,uuid,bigint,uuid,bytea) TO platform_journal_release_runtime;
 GRANT EXECUTE ON FUNCTION control.record_owner_policy_audit(uuid,uuid,text,text,timestamptz,uuid),
  control.list_due_owner_policy_audits(text) TO platform_owner_mfa_policy_runtime;
+GRANT EXECUTE ON FUNCTION control.read_exact_restore_release_marker() TO platform_journal_access_runtime,platform_journal_mirror_runtime,platform_exact_restore_barrier_runtime;
+GRANT EXECUTE ON FUNCTION control.prepare_exact_restore_release(uuid,uuid,bytea,uuid,text,uuid,bigint,uuid,text,uuid,bigint,uuid)
+ TO platform_exact_restore_barrier_runtime;
 COMMIT;
 \else
 \echo 'Explicit disposable confirmation is required.'

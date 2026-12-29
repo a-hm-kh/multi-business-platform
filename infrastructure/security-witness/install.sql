@@ -1,13 +1,13 @@
 -- Dedicated independently retained witness database. NEVER restore this
 -- database from the same recovery set as control or Keycloak.
--- Disposable only. Create the five separate LOGIN roles outside this file.
+-- Disposable only. Create the seven separate LOGIN roles outside this file.
 \set ON_ERROR_STOP on
 BEGIN;
 DO $guard$
 DECLARE role_name text;
 BEGIN
  IF current_database()<>'platform_security_witness' THEN RAISE EXCEPTION 'Wrong witness database'; END IF;
- FOREACH role_name IN ARRAY ARRAY['platform_witness_reader','platform_witness_mirror','platform_witness_bootstrap','platform_witness_incident','platform_witness_archive']
+ FOREACH role_name IN ARRAY ARRAY['platform_witness_reader','platform_witness_mirror','platform_witness_bootstrap','platform_witness_incident','platform_witness_archive','platform_witness_restore_reviewer','platform_witness_restore_release']
  LOOP
   IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=role_name AND rolcanlogin AND NOT rolsuper
    AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolreplication AND NOT rolbypassrls)
@@ -46,6 +46,24 @@ CREATE TABLE witness.restore_fences(
  opened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  reason text NOT NULL CHECK(reason IN ('planned_restore','history_mismatch','unavailable_evidence'))
 );
+-- An append-only reviewed release, never DELETE or UPDATE of the fence.
+CREATE TABLE witness.exact_restore_releases(
+ generation bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ release_id uuid UNIQUE NOT NULL,
+ incident_id uuid UNIQUE NOT NULL REFERENCES witness.restore_fences(incident_id),
+ manifest_digest bytea NOT NULL CHECK(octet_length(manifest_digest)=32),
+ approved_by name NOT NULL,
+ released_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE FUNCTION witness.read_exact_restore_release_marker()
+RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT r.release_id FROM witness.exact_restore_releases r ORDER BY r.generation DESC LIMIT 1
+$fn$;
+CREATE FUNCTION witness.active_restore_fence()
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT EXISTS(SELECT 1 FROM witness.restore_fences f WHERE NOT EXISTS(
+ SELECT 1 FROM witness.exact_restore_releases r WHERE r.incident_id=f.incident_id))
+$fn$;
 REVOKE ALL ON ALL TABLES IN SCHEMA witness FROM PUBLIC;
 
 CREATE FUNCTION witness.register_stream(p_issuer text,p_epoch uuid)
@@ -63,9 +81,9 @@ BEGIN
 END
 $fn$;
 CREATE FUNCTION witness.read_head(p_issuer text)
-RETURNS TABLE(epoch uuid,head bigint,anchor uuid,fenced boolean)
+RETURNS TABLE(epoch uuid,head bigint,anchor uuid,fenced boolean,release_marker uuid)
 LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
- SELECT s.epoch,s.head,s.anchor,EXISTS(SELECT 1 FROM witness.restore_fences)
+ SELECT s.epoch,s.head,s.anchor,witness.active_restore_fence(),witness.read_exact_restore_release_marker()
  FROM witness.streams s WHERE s.issuer=p_issuer
 $fn$;
 CREATE FUNCTION witness.read_anchor(p_issuer text,p_seq bigint)
@@ -97,7 +115,7 @@ BEGIN
    AND e.entry_id=p_id AND e.prior_anchor=p_prior AND e.subject IS NOT DISTINCT FROM p_subject
    AND e.kind=p_kind AND e.occurred_at=p_time);
  END IF;
- IF p_seq<>s.head+1 OR s.anchor<>p_prior OR EXISTS(SELECT 1 FROM witness.restore_fences) THEN RETURN false; END IF;
+ IF p_seq<>s.head+1 OR s.anchor<>p_prior OR witness.active_restore_fence() THEN RETURN false; END IF;
  INSERT INTO witness.entries(issuer,seq,entry_id,prior_anchor,subject,kind,occurred_at)
  VALUES(p_issuer,p_seq,p_id,p_prior,p_subject,p_kind,p_time);
  UPDATE witness.streams SET head=p_seq,anchor=p_id WHERE issuer=p_issuer;
@@ -179,13 +197,110 @@ RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  AND (SELECT count(*) FROM witness.archive_manifest_streams a WHERE a.archive_id=p.archive_id)=2)
 $fn$;
 
+
+-- Version 2 extends the signed artifact pin with complete logical-state
+-- fingerprints. Version 1 archives are never eligible for this release.
+CREATE TABLE witness.full_state_archive_pins(
+ archive_id uuid PRIMARY KEY REFERENCES witness.archive_manifest_pins(archive_id),
+ control_state bytea NOT NULL CHECK(octet_length(control_state)=32),
+ provider_state bytea NOT NULL CHECK(octet_length(provider_state)=32)
+);
+CREATE FUNCTION witness.pin_full_state_archive(p_incident uuid,p_archive uuid,p_digest bytea,p_signer_one bytea,p_signer_two bytea,
+ p_control bytea,p_provider bytea,p_created timestamptz,
+ p_business text,p_business_epoch uuid,p_business_head bigint,p_business_anchor uuid,
+ p_admin text,p_admin_epoch uuid,p_admin_head bigint,p_admin_anchor uuid,p_control_state bytea,p_provider_state bytea)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+BEGIN
+ IF session_user<>'platform_witness_archive' OR p_control_state IS NULL OR octet_length(p_control_state)<>32
+ OR p_provider_state IS NULL OR octet_length(p_provider_state)<>32 THEN RETURN false; END IF;
+ IF NOT witness.pin_archive_manifest(p_incident,p_archive,p_digest,p_signer_one,p_signer_two,p_control,p_provider,p_created,
+ p_business,p_business_epoch,p_business_head,p_business_anchor,p_admin,p_admin_epoch,p_admin_head,p_admin_anchor)
+ THEN RETURN false; END IF;
+ INSERT INTO witness.full_state_archive_pins(archive_id,control_state,provider_state) VALUES(p_archive,p_control_state,p_provider_state);
+ RETURN true;
+END
+$fn$;
+CREATE FUNCTION witness.matches_full_state_archive(p_incident uuid,p_archive uuid,p_digest bytea,p_signer_one bytea,p_signer_two bytea,
+ p_control_state bytea,p_provider_state bytea)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT witness.matches_archive_manifest(p_incident,p_archive,p_digest,p_signer_one,p_signer_two)
+ AND EXISTS(SELECT 1 FROM witness.full_state_archive_pins f WHERE f.archive_id=p_archive
+ AND f.control_state=p_control_state AND f.provider_state=p_provider_state)
+$fn$;
+CREATE TABLE witness.exact_restore_reviews(
+ release_id uuid PRIMARY KEY CHECK(release_id<>'00000000-0000-0000-0000-000000000000'),
+ incident_id uuid NOT NULL REFERENCES witness.restore_fences(incident_id),
+ archive_id uuid NOT NULL REFERENCES witness.full_state_archive_pins(archive_id),
+ manifest_digest bytea NOT NULL CHECK(octet_length(manifest_digest)=32),
+ previous_marker uuid,
+ proposed_by name NOT NULL,
+ proposed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON TABLE witness.full_state_archive_pins,witness.exact_restore_reviews FROM PUBLIC;
+
+-- Only the single outstanding PLANNED fence with a full-state pin can be
+-- reviewed. Unknown history and every unrelated open incident stay fenced.
+CREATE FUNCTION witness.exact_restore_reviewable(p_incident uuid,p_archive uuid,p_digest bytea)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT EXISTS(SELECT 1 FROM witness.restore_fences f
+ JOIN witness.archive_manifest_pins p ON p.incident_id=f.incident_id
+ JOIN witness.full_state_archive_pins a ON a.archive_id=p.archive_id
+ WHERE f.incident_id=p_incident AND f.reason='planned_restore' AND p.archive_id=p_archive
+ AND p.manifest_digest=p_digest AND NOT EXISTS(SELECT 1 FROM witness.exact_restore_releases r WHERE r.incident_id=f.incident_id))
+ AND (SELECT count(*) FROM witness.restore_fences f WHERE NOT EXISTS(
+ SELECT 1 FROM witness.exact_restore_releases r WHERE r.incident_id=f.incident_id))=1
+ AND (SELECT count(*) FROM witness.streams)=2
+ AND (SELECT count(*) FROM witness.archive_manifest_streams a JOIN witness.streams s ON s.issuer=a.issuer
+ WHERE a.archive_id=p_archive AND a.epoch=s.epoch AND a.head=s.head AND a.anchor=s.anchor)=2
+$fn$;
+CREATE FUNCTION witness.propose_exact_restore_release(p_release uuid,p_incident uuid,p_archive uuid,p_digest bytea)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+BEGIN
+ IF session_user<>'platform_witness_restore_reviewer' OR p_release IS NULL OR p_release='00000000-0000-0000-0000-000000000000' THEN RETURN false; END IF;
+ PERFORM pg_advisory_xact_lock(99325001);
+ IF NOT witness.exact_restore_reviewable(p_incident,p_archive,p_digest) THEN RETURN false; END IF;
+ INSERT INTO witness.exact_restore_reviews(release_id,incident_id,archive_id,manifest_digest,previous_marker,proposed_by)
+ VALUES(p_release,p_incident,p_archive,p_digest,witness.read_exact_restore_release_marker(),session_user) ON CONFLICT DO NOTHING;
+ RETURN FOUND;
+END
+$fn$;
+CREATE FUNCTION witness.exact_restore_approval_ready(p_release uuid,p_incident uuid,p_archive uuid,p_digest bytea)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT witness.exact_restore_reviewable(p_incident,p_archive,p_digest)
+ AND EXISTS(SELECT 1 FROM witness.exact_restore_reviews r WHERE r.release_id=p_release AND r.incident_id=p_incident
+ AND r.archive_id=p_archive AND r.manifest_digest=p_digest AND r.proposed_by='platform_witness_restore_reviewer'
+ AND r.previous_marker IS NOT DISTINCT FROM witness.read_exact_restore_release_marker()
+ AND r.proposed_at>clock_timestamp()-interval '30 minutes')
+$fn$;
+-- The separate trusted release process MUST independently repeat full-state
+-- verification and commit control.prepare_exact_restore_release first.
+-- If this role invokes SQL out of order, host access still requires the
+-- exact durable control marker. Neither role can reset either checkpoint.
+CREATE FUNCTION witness.complete_exact_restore_release(p_release uuid,p_incident uuid,p_archive uuid,p_digest bytea)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+BEGIN
+ IF session_user<>'platform_witness_restore_release' THEN RETURN false; END IF;
+ PERFORM pg_advisory_xact_lock(99325001);
+ IF NOT witness.exact_restore_approval_ready(p_release,p_incident,p_archive,p_digest) THEN RETURN false; END IF;
+ INSERT INTO witness.exact_restore_releases(release_id,incident_id,manifest_digest,approved_by)
+ VALUES(p_release,p_incident,p_digest,session_user);
+ RETURN true;
+END
+$fn$;
+
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA witness FROM PUBLIC;
-GRANT CONNECT ON DATABASE platform_security_witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident,platform_witness_archive;
-GRANT USAGE ON SCHEMA witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident,platform_witness_archive;
+GRANT CONNECT ON DATABASE platform_security_witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident,platform_witness_archive,platform_witness_restore_reviewer,platform_witness_restore_release;
+GRANT USAGE ON SCHEMA witness TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident,platform_witness_archive,platform_witness_restore_reviewer,platform_witness_restore_release;
 GRANT EXECUTE ON FUNCTION witness.read_head(text),witness.read_anchor(text,bigint) TO platform_witness_reader,platform_witness_mirror,platform_witness_bootstrap,platform_witness_incident;
 GRANT EXECUTE ON FUNCTION witness.register_stream(text,uuid) TO platform_witness_bootstrap;
 GRANT EXECUTE ON FUNCTION witness.retain_entry(text,uuid,bigint,uuid,uuid,text,text,timestamptz) TO platform_witness_mirror;
 GRANT EXECUTE ON FUNCTION witness.open_restore_fence(uuid,text) TO platform_witness_incident;
 GRANT EXECUTE ON FUNCTION witness.pin_archive_manifest(uuid,uuid,bytea,bytea,bytea,bytea,bytea,timestamptz,text,uuid,bigint,uuid,text,uuid,bigint,uuid) TO platform_witness_archive;
 GRANT EXECUTE ON FUNCTION witness.matches_archive_manifest(uuid,uuid,bytea,bytea,bytea) TO platform_witness_reader,platform_witness_archive;
+GRANT EXECUTE ON FUNCTION witness.pin_full_state_archive(uuid,uuid,bytea,bytea,bytea,bytea,bytea,timestamptz,text,uuid,bigint,uuid,text,uuid,bigint,uuid,bytea,bytea) TO platform_witness_archive;
+GRANT EXECUTE ON FUNCTION witness.matches_full_state_archive(uuid,uuid,bytea,bytea,bytea,bytea,bytea) TO platform_witness_reader,platform_witness_archive,platform_witness_restore_reviewer,platform_witness_restore_release;
+GRANT EXECUTE ON FUNCTION witness.read_exact_restore_release_marker() TO platform_witness_restore_release;
+GRANT EXECUTE ON FUNCTION witness.propose_exact_restore_release(uuid,uuid,uuid,bytea) TO platform_witness_restore_reviewer;
+GRANT EXECUTE ON FUNCTION witness.exact_restore_approval_ready(uuid,uuid,uuid,bytea),
+ witness.complete_exact_restore_release(uuid,uuid,uuid,bytea) TO platform_witness_restore_release;
 COMMIT;

@@ -3,7 +3,7 @@ using NpgsqlTypes;
 
 namespace Platform.Api.Modules.Identity;
 
-internal sealed record WitnessHead(Guid Epoch,long Head,Guid Anchor,bool Fenced)
+internal sealed record WitnessHead(Guid Epoch,long Head,Guid Anchor,bool Fenced,Guid? ReleaseMarker=null)
 {
     internal bool Matches(JournalHead h)=>!Fenced && h.Healthy && Epoch==h.Epoch && Head==h.Head && Anchor==h.Anchor;
 }
@@ -23,11 +23,11 @@ internal sealed class IndependentSecurityWitness
     {
         await using var db=new NpgsqlConnection(connection);
         await db.OpenAsync(ct);
-        await using var q=new NpgsqlCommand("SELECT epoch,head,anchor,fenced FROM witness.read_head(@iss)",db);
+        await using var q=new NpgsqlCommand("SELECT epoch,head,anchor,fenced,release_marker FROM witness.read_head(@iss)",db);
         q.Parameters.AddWithValue("iss",NpgsqlDbType.Text,issuer);
         await using var r=await q.ExecuteReaderAsync(ct);
         if(!await r.ReadAsync(ct)) return null;
-        var h=new WitnessHead(r.GetGuid(0),r.GetInt64(1),r.GetGuid(2),r.GetBoolean(3));
+        var h=new WitnessHead(r.GetGuid(0),r.GetInt64(1),r.GetGuid(2),r.GetBoolean(3),r.IsDBNull(4)?null:r.GetGuid(4));
         if(await r.ReadAsync(ct) || h.Epoch==Guid.Empty || h.Head<0 || (h.Head==0)!=(h.Anchor==Guid.Empty)) return null;
         return h;
     }

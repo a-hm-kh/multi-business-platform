@@ -74,6 +74,12 @@ internal sealed class ProviderSecurityJournal
         return await rows.ReadAsync(ct)?null:result;
     }
 
+    private static async Task<Guid?> ReleaseMarkerAsync(NpgsqlConnection db,CancellationToken ct)
+    {
+        await using var q=new NpgsqlCommand("SELECT control.read_exact_restore_release_marker()",db);
+        return await q.ExecuteScalarAsync(ct) is Guid marker?marker:null;
+    }
+
     private async Task<Guid?> AnchorAsync(NpgsqlConnection db,NpgsqlTransaction tx,long seq,CancellationToken ct)
     {
         await using var q=new NpgsqlCommand("SELECT shift_security_journal.read_anchor(@realm,@seq)",db,tx);
@@ -153,7 +159,7 @@ internal sealed class ProviderSecurityJournal
             var retained=await witness.ReadAsync(limit.Token);
             // A mismatch may be an interrupted cross-database commit or a
             // restore. Never assume which: durable quarantine is required.
-            if(prior is null || retained is null || !retained.Matches(prior))
+            if(prior is null || retained is null || !retained.Matches(prior) || retained.ReleaseMarker!=await ReleaseMarkerAsync(dest,limit.Token))
                 return await FaultAsync();
             await using var db=new NpgsqlConnection(source);
             await db.OpenAsync(limit.Token);
@@ -180,7 +186,7 @@ internal sealed class ProviderSecurityJournal
                 if(!await WriteAsync(dest,head,e,limit.Token)) return await FaultAsync();
             }
             if(seq<head.Head) return JournalCycle.Backlog;
-            if(await witness.ReadAsync(limit.Token) is not { } current || !current.Matches(head))
+            if(await witness.ReadAsync(limit.Token) is not { } current || !current.Matches(head) || current.ReleaseMarker!=await ReleaseMarkerAsync(dest,limit.Token))
                 return await FaultAsync();
             return await MatchAsync(dest,head,true,limit.Token)?JournalCycle.Current:JournalCycle.Backlog;
         }
@@ -268,10 +274,10 @@ internal sealed class ProviderSecurityJournal
             await tx.CommitAsync(limit.Token);
             await using var dest=new NpgsqlConnection(control);
             await dest.OpenAsync(limit.Token);
-            if(await witness.ReadAsync(limit.Token) is not { } retained || !retained.Matches(head)) return false;
+            if(await witness.ReadAsync(limit.Token) is not { } retained || !retained.Matches(head) || retained.ReleaseMarker!=await ReleaseMarkerAsync(dest,limit.Token)) return false;
             if(!await MatchAsync(dest,head,false,limit.Token)) return false;
             // Recheck the independent fence after the local eligibility read.
-            return await witness.ReadAsync(limit.Token) is { } final && final.Matches(head);
+            return await witness.ReadAsync(limit.Token) is { } final && final.Matches(head) && final.ReleaseMarker==retained.ReleaseMarker && final.ReleaseMarker==await ReleaseMarkerAsync(dest,limit.Token);
         }
         catch(Exception ex) when(ex is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
         {return false;}

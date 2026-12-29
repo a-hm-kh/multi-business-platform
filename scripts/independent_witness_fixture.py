@@ -28,7 +28,7 @@ def verify_independent_witness(root):
     roles = {role: secrets.token_hex(32) for role in (
         'platform_witness_reader', 'platform_witness_mirror',
         'platform_witness_bootstrap', 'platform_witness_incident',
-        'platform_witness_archive')}
+        'platform_witness_archive', 'platform_witness_restore_reviewer', 'platform_witness_restore_release')}
     env['POSTGRES_PASSWORD'] = password
     created = False
 
